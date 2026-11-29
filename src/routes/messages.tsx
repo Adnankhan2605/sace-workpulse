@@ -256,7 +256,7 @@ function formatDateHeader(iso: string): string {
 }
 
 function MessagesPage() {
-  const { state, me, canEditModule, update, notify, log } = useApp();
+  const { state, me, ready, canEditModule, update, notify, log } = useApp();
   const isAdmin = me?.role === "super_admin" || me?.role === "admin";
   const canEditMessages = canEditModule("messages_tickets");
 
@@ -317,42 +317,53 @@ function MessagesPage() {
     };
   }, [attachMenuOpen]);
 
-  // Ensure initial channels exist if empty
+  // Ensure initial channels exist if empty (wait for initial server load first)
   React.useEffect(() => {
-    if (canEditMessages && state.conversations.length === 0) {
-      update((d) => {
-        d.conversations.push(
-          {
-            id: "c-announcements",
-            name: "Company Announcements",
-            kind: "announcement",
-            participantIds: state.users.map((u) => u.id),
-          },
-          {
-            id: "c-general",
-            name: "general-chat",
-            kind: "group",
-            participantIds: state.users.map((u) => u.id),
-          },
-        );
+    if (!ready || !me || !canEditMessages || state.conversations.length > 0) return;
+    update((d) => {
+      const userIds = state.users.map((u) => u.id);
+      if (!d.conversations.some((c) => c.id === "c-announcements")) {
+        d.conversations.push({
+          id: "c-announcements",
+          name: "Company Announcements",
+          kind: "announcement",
+          participantIds: userIds,
+        });
+      }
+      if (!d.conversations.some((c) => c.id === "c-general")) {
+        d.conversations.push({
+          id: "c-general",
+          name: "general-chat",
+          kind: "group",
+          participantIds: userIds,
+        });
+      }
+      if (!d.messages.some((m) => m.conversationId === "c-announcements")) {
         d.messages.push({
           id: newId(),
           conversationId: "c-announcements",
-          senderId: state.users[0]?.id ?? "u-hakeem",
+          senderId: state.users[0]?.id ?? me.id,
           body: "Welcome to SACE Team Inbox & Messaging! Keep track of all departmental channels and direct messages right here.",
           at: isoNow(),
-          readBy: [state.users[0]?.id ?? "u-hakeem"],
+          readBy: [state.users[0]?.id ?? me.id],
         });
-      });
-    }
-  }, [canEditMessages, state.conversations.length, state.users, update]);
+      }
+    });
+  }, [ready, me, canEditMessages, state.conversations.length, state.users, update]);
 
-  // All accessible conversations for current user (strict participant scoping)
+  // All accessible conversations for current user (strict participant scoping + unique ID guard)
   const mine = React.useMemo(() => {
     if (!me) return [];
-    return state.conversations.filter(
-      (c) => c.participantIds.includes(me.id) || c.kind === "announcement",
-    );
+    const seen = new Set<string>();
+    const result: Conversation[] = [];
+    for (const c of state.conversations) {
+      if (!c?.id || seen.has(c.id)) continue;
+      if (c.participantIds.includes(me.id) || c.kind === "announcement") {
+        seen.add(c.id);
+        result.push(c);
+      }
+    }
+    return result;
   }, [state.conversations, me]);
 
   // Calculations for last message, unread count & sorting
@@ -449,8 +460,13 @@ function MessagesPage() {
   // Active thread
   const thread = React.useMemo(() => {
     if (!active) return [];
+    const seenMsgIds = new Set<string>();
     return state.messages
-      .filter((m) => m.conversationId === active.id)
+      .filter((m) => {
+        if (!m?.id || m.conversationId !== active.id || seenMsgIds.has(m.id)) return false;
+        seenMsgIds.add(m.id);
+        return true;
+      })
       .sort((a, b) => a.at.localeCompare(b.at));
   }, [state.messages, active]);
 

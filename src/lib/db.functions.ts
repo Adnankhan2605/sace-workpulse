@@ -172,14 +172,55 @@ function scopeStateForCaller(
     };
   });
 
+  const dedupeConversations = (list: Conversation[]): Conversation[] => {
+    const map = new Map<string, Conversation>();
+    for (const c of list) {
+      if (!c?.id) continue;
+      const prev = map.get(c.id);
+      if (!prev) {
+        map.set(c.id, {
+          ...c,
+          participantIds: Array.from(new Set(c.participantIds ?? [])),
+        });
+      } else {
+        map.set(c.id, {
+          ...prev,
+          ...c,
+          participantIds: Array.from(
+            new Set([...(prev.participantIds ?? []), ...(c.participantIds ?? [])]),
+          ),
+        });
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  const dedupeMessages = (list: Message[]): Message[] => {
+    const map = new Map<string, Message>();
+    for (const m of list) {
+      if (!m?.id) continue;
+      const prev = map.get(m.id);
+      if (!prev) {
+        map.set(m.id, m);
+      } else {
+        map.set(m.id, {
+          ...prev,
+          ...m,
+          readBy: Array.from(new Set([...(prev.readBy ?? []), ...(m.readBy ?? [])])),
+        });
+      }
+    }
+    return Array.from(map.values());
+  };
+
   const allowedConvIds = new Set<string>();
-  const scopedConversations = (fullState.conversations ?? []).filter((c) => {
+  const scopedConversations = dedupeConversations(fullState.conversations ?? []).filter((c) => {
     const allowed = c.kind === "announcement" || c.participantIds?.includes(callerId);
     if (allowed) allowedConvIds.add(c.id);
     return allowed;
   });
 
-  const scopedMessages = (fullState.messages ?? []).filter((m) =>
+  const scopedMessages = dedupeMessages(fullState.messages ?? []).filter((m) =>
     allowedConvIds.has(m.conversationId),
   );
 
@@ -515,18 +556,43 @@ export const saveScopedPortalState = createServerFn({ method: "POST" })
       return out;
     };
 
-    // 5. Conversations & Messages: enforce membership
+    // 5. Conversations & Messages: enforce membership and deduplicate by ID
+    const dedupeConvs = (list: Conversation[]): Conversation[] => {
+      const map = new Map<string, Conversation>();
+      for (const c of list) {
+        if (!c?.id) continue;
+        const prev = map.get(c.id);
+        if (!prev) {
+          map.set(c.id, {
+            ...c,
+            participantIds: Array.from(new Set(c.participantIds ?? [])),
+          });
+        } else {
+          map.set(c.id, {
+            ...prev,
+            ...c,
+            participantIds: Array.from(
+              new Set([...(prev.participantIds ?? []), ...(c.participantIds ?? [])]),
+            ),
+          });
+        }
+      }
+      return Array.from(map.values());
+    };
+
     const allowedConvIds = new Set<string>();
-    const mergedConvs: Conversation[] = isPrivileged
-      ? incoming.conversations
-      : [
-          ...(existing.conversations ?? []).filter(
-            (c) => c.kind !== "announcement" && !c.participantIds?.includes(callerId),
-          ),
-          ...incoming.conversations.filter(
-            (c) => c.kind === "announcement" || c.participantIds?.includes(callerId),
-          ),
-        ];
+    const mergedConvs: Conversation[] = dedupeConvs(
+      isPrivileged
+        ? incoming.conversations
+        : [
+            ...(existing.conversations ?? []).filter(
+              (c) => c.kind !== "announcement" && !c.participantIds?.includes(callerId),
+            ),
+            ...incoming.conversations.filter(
+              (c) => c.kind === "announcement" || c.participantIds?.includes(callerId),
+            ),
+          ],
+    );
     for (const c of mergedConvs) {
       if (c.kind === "announcement" || c.participantIds?.includes(callerId)) {
         allowedConvIds.add(c.id);
@@ -534,7 +600,7 @@ export const saveScopedPortalState = createServerFn({ method: "POST" })
     }
 
     const existingMsgMap = new Map((existing.messages ?? []).map((m) => [m.id, m]));
-    const mergedMessages: Message[] = [
+    const rawMergedMessages: Message[] = [
       ...(existing.messages ?? []).filter((m) => !allowedConvIds.has(m.conversationId)),
       ...incoming.messages.filter((m) => {
         if (!allowedConvIds.has(m.conversationId)) return false;
@@ -542,6 +608,22 @@ export const saveScopedPortalState = createServerFn({ method: "POST" })
         return prev ? true : m.senderId === callerId;
       }),
     ];
+    const mergedMsgMap = new Map<string, Message>();
+    for (const m of rawMergedMessages) {
+      if (!m?.id) continue;
+      const prev = mergedMsgMap.get(m.id);
+      mergedMsgMap.set(
+        m.id,
+        prev
+          ? {
+              ...prev,
+              ...m,
+              readBy: Array.from(new Set([...(prev.readBy ?? []), ...(m.readBy ?? [])])),
+            }
+          : m,
+      );
+    }
+    const mergedMessages: Message[] = Array.from(mergedMsgMap.values());
 
     // 6. Tickets: preserve hidden internal comments & other users' tickets for members
     const mergedTickets: Ticket[] = isPrivileged
