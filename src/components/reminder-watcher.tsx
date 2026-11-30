@@ -1,6 +1,6 @@
 import * as React from "react";
 import { BellRing, Check, Clock, Volume2, VolumeX } from "lucide-react";
-import { toast } from "sonner";
+import { toast, useSonner } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
   fetchNotesApi,
@@ -14,9 +14,57 @@ import {
   installAudioUnlockListeners,
   isGlobalReminderSoundEnabled,
   playReminderChime,
+  playUpdateNotificationSound,
   unlockReminderAudio,
 } from "@/lib/reminder-sound";
 import { useApp } from "@/lib/store";
+
+export function PortalSoundWatcher() {
+  const { me } = useApp();
+  const { toasts } = useSonner();
+  const seenToastTypesRef = React.useRef<Map<string | number, string | undefined>>(new Map());
+
+  React.useEffect(() => {
+    return installAudioUnlockListeners();
+  }, []);
+
+  React.useEffect(() => {
+    const activeIds = new Set<string | number>();
+    let shouldPlay = false;
+
+    for (const t of toasts) {
+      activeIds.add(t.id);
+      if (t.delete) continue;
+      const hadPrev = seenToastTypesRef.current.has(t.id);
+      const prevType = seenToastTypesRef.current.get(t.id);
+      const nextType = t.type;
+
+      if (!hadPrev) {
+        seenToastTypesRef.current.set(t.id, nextType);
+        if (nextType !== "loading" && nextType !== "error") {
+          shouldPlay = true;
+        }
+      } else if (prevType !== nextType) {
+        seenToastTypesRef.current.set(t.id, nextType);
+        if (prevType === "loading" && nextType && nextType !== "error" && nextType !== "loading") {
+          shouldPlay = true;
+        }
+      }
+    }
+
+    for (const id of Array.from(seenToastTypesRef.current.keys())) {
+      if (!activeIds.has(id)) {
+        seenToastTypesRef.current.delete(id);
+      }
+    }
+
+    if (shouldPlay) {
+      void playUpdateNotificationSound(me?.id);
+    }
+  }, [toasts, me?.id]);
+
+  return null;
+}
 
 const WATCHER_INTERVAL_MS = 10_000;
 const SERVER_SYNC_INTERVAL_MS = 30_000;

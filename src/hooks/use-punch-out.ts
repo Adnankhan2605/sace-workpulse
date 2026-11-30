@@ -3,7 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { useApp, dateKey } from "@/lib/store";
 import { isMonthlyReviewDayToday } from "@/lib/cadence";
-import { getTodaysCompletedTasks } from "@/lib/eod-helpers";
+import { getTodaysAssignedTasks, getTodaysCompletedTasks } from "@/lib/eod-helpers";
 import {
   formatMinutesDuration,
   getEffectiveLogoutConstraint,
@@ -12,20 +12,25 @@ import {
 import { fmtTime } from "@/lib/format";
 
 export const PUNCH_OUT_TASK_PROOF_ERROR =
-  "You must submit proof for at least one completed task before punching out.";
+  "Submit today's task proof/update and write your daily EOD report before punching out.";
 
 /**
  * Unified punch-out validation hook used across Header, Sidebar Logout,
  * Member Dashboard, and Attendance Hub so every trigger enforces identical
- * late shift carry-over, task-completion/proof, and monthly-review gates.
+ * late shift carry-over, task-completion/proof, EOD report, and monthly-review gates.
  */
 export function usePunchOutGuard(onOpenEod: () => void) {
-  const { state, me } = useApp();
+  const { state, me, activePunchIn } = useApp();
   const navigate = useNavigate();
   const todayKey = dateKey(new Date());
   const [nowMs, setNowMs] = React.useState(() => Date.now());
 
-  const record = state.attendance.find((a) => a.userId === me?.id && a.date === todayKey);
+  const record =
+    activePunchIn?.record ??
+    state.attendance.find((a) => a.userId === me?.id && a.date === todayKey) ??
+    state.attendance.find(
+      (a) => a.userId === me?.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+    );
   const isPunchedIn = !!(record?.punchIn && !record?.punchOut);
   const isPunchedOut = !!(record?.punchIn && record?.punchOut);
 
@@ -40,13 +45,31 @@ export function usePunchOutGuard(onOpenEod: () => void) {
     [state.tasks, me?.id, todayKey],
   );
 
+  const assignedToday = React.useMemo(
+    () => getTodaysAssignedTasks(state.tasks, me?.id, todayKey),
+    [state.tasks, me?.id, todayKey],
+  );
+
+  const hasEodToday = React.useMemo(
+    () =>
+      state.eodReports.some(
+        (r) =>
+          r.userId === me?.id &&
+          r.date === todayKey &&
+          r.worked.trim().length >= 2 &&
+          r.completed.trim().length >= 2,
+      ),
+    [state.eodReports, me?.id, todayKey],
+  );
+
   const logoutConstraint: LogoutConstraint = React.useMemo(
     () => getEffectiveLogoutConstraint(record, state.officeGeofence, nowMs),
     [record, state.officeGeofence, nowMs],
   );
 
-  const isAdminOrSuperAdmin = me?.role === "admin" || me?.role === "super_admin";
-  const canPunchOutByTasks = isAdminOrSuperAdmin || completedToday.length > 0;
+  const isSuperAdmin = me?.role === "super_admin";
+  const canPunchOutByTasks =
+    isSuperAdmin || completedToday.length > 0 || assignedToday.length === 0;
   const canPunchOut = canPunchOutByTasks && !logoutConstraint.blocked;
 
   const handlePunchOutClick = React.useCallback(() => {
@@ -58,18 +81,6 @@ export function usePunchOutGuard(onOpenEod: () => void) {
       toast.error(
         `Late arrival carry-over (+${formatMinutesDuration(liveConstraint.lateMinutes)}): Your logout time is shifted to ${fmtTime(liveConstraint.requiredLogoutAt)}. You can punch out in ${formatMinutesDuration(remainingMins)}.`,
       );
-      return false;
-    }
-
-    if (!isAdminOrSuperAdmin && completedToday.length === 0) {
-      toast.error(PUNCH_OUT_TASK_PROOF_ERROR, {
-        action: {
-          label: "Go to tasks",
-          onClick: () => {
-            void navigate({ to: "/tasks" });
-          },
-        },
-      });
       return false;
     }
 
@@ -90,24 +101,17 @@ export function usePunchOutGuard(onOpenEod: () => void) {
 
     onOpenEod();
     return true;
-  }, [
-    me,
-    record,
-    state.officeGeofence,
-    isAdminOrSuperAdmin,
-    completedToday.length,
-    state.holidays,
-    state.monthlyReviews,
-    navigate,
-    onOpenEod,
-  ]);
+  }, [me, record, state.officeGeofence, state.holidays, state.monthlyReviews, navigate, onOpenEod]);
 
   return {
     isPunchedIn,
     isPunchedOut,
-    isAdminOrSuperAdmin,
+    isSuperAdmin,
+    isAdminOrSuperAdmin: isSuperAdmin,
     canPunchOut,
     canPunchOutByTasks,
+    hasEodToday,
+    assignedTodayCount: assignedToday.length,
     logoutConstraint,
     completedToday,
     completedTodayCount: completedToday.length,

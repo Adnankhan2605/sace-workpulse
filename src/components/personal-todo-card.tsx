@@ -20,6 +20,13 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   createNoteApi,
   deleteNoteApi,
   fetchNotesApi,
@@ -41,11 +48,83 @@ import {
 } from "@/lib/reminder-sound";
 import { useApp } from "@/lib/store";
 
+type TodoPriority = "urgent" | "high" | "medium" | "low";
+
 interface TodoItem {
   id: string;
   text: string;
   completed: boolean;
+  priority?: TodoPriority;
   createdAt: string;
+}
+
+const TODO_PRIORITY_ORDER: Record<TodoPriority, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+const TODO_PRIORITIES: Array<{
+  value: TodoPriority;
+  label: string;
+  badgeClass: string;
+  dotClass: string;
+}> = [
+  {
+    value: "urgent",
+    label: "Urgent",
+    badgeClass: "border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300",
+    dotClass: "bg-rose-500",
+  },
+  {
+    value: "high",
+    label: "High",
+    badgeClass: "border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300",
+    dotClass: "bg-amber-500",
+  },
+  {
+    value: "medium",
+    label: "Medium",
+    badgeClass: "border-primary/30 bg-primary/10 text-primary",
+    dotClass: "bg-primary",
+  },
+  {
+    value: "low",
+    label: "Low",
+    badgeClass: "border-border bg-muted/70 text-muted-foreground",
+    dotClass: "bg-muted-foreground/60",
+  },
+];
+
+function normalizeTodoPriority(value: unknown): TodoPriority {
+  if (value === "urgent" || value === "high" || value === "medium" || value === "low") {
+    return value;
+  }
+  return "medium";
+}
+
+function getTodoPriorityMeta(priority?: TodoPriority) {
+  const normalized = normalizeTodoPriority(priority);
+  return TODO_PRIORITIES.find((p) => p.value === normalized) ?? TODO_PRIORITIES[2]!;
+}
+
+function sortTodosByPriority(items: TodoItem[]): TodoItem[] {
+  return [...items]
+    .map((item) => ({
+      ...item,
+      priority: normalizeTodoPriority(item.priority),
+    }))
+    .sort((a, b) => {
+      if (a.completed !== b.completed) {
+        return a.completed ? 1 : -1;
+      }
+      const pDiff =
+        TODO_PRIORITY_ORDER[normalizeTodoPriority(a.priority)] -
+        TODO_PRIORITY_ORDER[normalizeTodoPriority(b.priority)];
+      if (pDiff !== 0) return pDiff;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
 }
 
 interface LegacyNotepadPoint {
@@ -218,6 +297,7 @@ export default function PersonalTodoCard() {
   const [mode, setMode] = useState<"todo" | "notepad">("todo");
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [inputText, setInputText] = useState("");
+  const [inputPriority, setInputPriority] = useState<TodoPriority>("medium");
 
   // Notepad PostgreSQL-backed state
   const [notes, setNotes] = useState<PortalNote[]>([]);
@@ -258,22 +338,25 @@ export default function PersonalTodoCard() {
     try {
       const saved = localStorage.getItem(todoStorageKey);
       if (saved) {
-        setTodos(JSON.parse(saved));
+        const parsed = JSON.parse(saved);
+        setTodos(Array.isArray(parsed) ? sortTodosByPriority(parsed) : []);
       } else {
-        const initial: TodoItem[] = [
+        const initial: TodoItem[] = sortTodosByPriority([
           {
             id: "1",
             text: "Review daily schedule & team sync",
             completed: false,
+            priority: "medium",
             createdAt: new Date().toISOString(),
           },
           {
             id: "2",
             text: "Submit end-of-day report & proofs",
             completed: false,
+            priority: "high",
             createdAt: new Date().toISOString(),
           },
-        ];
+        ]);
         setTodos(initial);
         localStorage.setItem(todoStorageKey, JSON.stringify(initial));
       }
@@ -429,10 +512,11 @@ export default function PersonalTodoCard() {
   }, [loadNotes]);
 
   const saveTodos = (updated: TodoItem[]) => {
-    setTodos(updated);
+    const sorted = sortTodosByPriority(updated);
+    setTodos(sorted);
     if (!todoStorageKey) return;
     try {
-      localStorage.setItem(todoStorageKey, JSON.stringify(updated));
+      localStorage.setItem(todoStorageKey, JSON.stringify(sorted));
     } catch (e) {
       console.error(e);
     }
@@ -446,6 +530,7 @@ export default function PersonalTodoCard() {
       id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}`,
       text: inputText.trim(),
       completed: false,
+      priority: inputPriority,
       createdAt: new Date().toISOString(),
     };
     saveTodos([newItem, ...todos]);
@@ -454,6 +539,11 @@ export default function PersonalTodoCard() {
 
   const toggleTodo = (id: string) => {
     saveTodos(todos.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t)));
+  };
+
+  const updateTodoPriority = (id: string, priority: TodoPriority) => {
+    if (!canEditDashboard) return;
+    saveTodos(todos.map((t) => (t.id === id ? { ...t, priority } : t)));
   };
 
   const deleteTodo = (id: string) => {
@@ -735,66 +825,133 @@ export default function PersonalTodoCard() {
           <CardContent className="p-5 flex flex-col justify-between flex-1 space-y-4">
             <div className="space-y-4">
               {canEditDashboard && (
-                <form onSubmit={handleAddTodo} className="flex gap-2">
+                <form onSubmit={handleAddTodo} className="flex flex-wrap sm:flex-nowrap gap-2">
                   <Input
                     value={inputText}
                     onChange={(e) => setInputText(e.target.value)}
-                    placeholder="Add a new personal task..."
-                    className="text-xs h-9 flex-1"
+                    placeholder="Add upcoming personal task..."
+                    className="text-xs h-9 flex-1 min-w-[160px]"
                     maxLength={120}
                   />
+                  <Select
+                    value={inputPriority}
+                    onValueChange={(val) => setInputPriority(val as TodoPriority)}
+                  >
+                    <SelectTrigger
+                      aria-label="Task priority"
+                      className="h-9 w-[108px] text-xs shrink-0"
+                    >
+                      <SelectValue placeholder="Priority" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {TODO_PRIORITIES.map((p) => (
+                        <SelectItem key={p.value} value={p.value} className="text-xs">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className={`h-2 w-2 rounded-full ${p.dotClass}`} />
+                            {p.label}
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                   <Button type="submit" size="sm" className="h-9 px-3 text-xs gap-1 shrink-0">
                     <Plus className="h-3.5 w-3.5" /> Add
                   </Button>
                 </form>
               )}
 
-              <div className="space-y-2 max-h-[156px] overflow-y-auto pr-1 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/20">
+              <div className="space-y-2 max-h-[168px] overflow-y-auto pr-1 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/20">
                 {todos.length === 0 ? (
                   <p className="text-xs text-muted-foreground text-center py-4">
                     No personal tasks yet.
                   </p>
                 ) : (
-                  todos.map((item) => (
-                    <div
-                      key={item.id}
-                      className="group flex items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/30 px-3 py-2 text-xs transition-colors hover:bg-muted/50"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                        <button
-                          type="button"
-                          disabled={!canEditDashboard}
-                          onClick={() => toggleTodo(item.id)}
-                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
-                            item.completed
-                              ? "bg-primary border-primary text-primary-foreground"
-                              : "border-muted-foreground/40 bg-background hover:border-primary"
-                          } ${!canEditDashboard ? "opacity-70 cursor-not-allowed" : ""}`}
-                        >
-                          {item.completed && <Check className="h-3 w-3 stroke-[3]" />}
-                        </button>
-                        <span
-                          className={`truncate font-medium select-text ${
-                            item.completed
-                              ? "line-through text-muted-foreground"
-                              : "text-foreground"
-                          }`}
-                        >
-                          {item.text}
-                        </span>
+                  todos.map((item) => {
+                    const pMeta = getTodoPriorityMeta(item.priority);
+                    return (
+                      <div
+                        key={item.id}
+                        className="group flex items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/30 px-3 py-2 text-xs transition-colors hover:bg-muted/50"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <button
+                            type="button"
+                            disabled={!canEditDashboard}
+                            onClick={() => toggleTodo(item.id)}
+                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                              item.completed
+                                ? "bg-primary border-primary text-primary-foreground"
+                                : "border-muted-foreground/40 bg-background hover:border-primary"
+                            } ${!canEditDashboard ? "opacity-70 cursor-not-allowed" : ""}`}
+                          >
+                            {item.completed && <Check className="h-3 w-3 stroke-[3]" />}
+                          </button>
+                          <span
+                            className={`truncate font-medium select-text ${
+                              item.completed
+                                ? "line-through text-muted-foreground"
+                                : "text-foreground"
+                            }`}
+                          >
+                            {item.text}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {canEditDashboard ? (
+                            <Select
+                              value={normalizeTodoPriority(item.priority)}
+                              onValueChange={(val) =>
+                                updateTodoPriority(item.id, val as TodoPriority)
+                              }
+                            >
+                              <SelectTrigger
+                                aria-label={`Priority for ${item.text}`}
+                                className={`h-6 w-auto min-w-[78px] gap-1 rounded-full border px-2 py-0 text-[10px] font-semibold shadow-none focus:ring-1 ${
+                                  item.completed ? "opacity-60" : ""
+                                } ${pMeta.badgeClass}`}
+                              >
+                                <span className="inline-flex items-center gap-1">
+                                  <span className={`h-1.5 w-1.5 rounded-full ${pMeta.dotClass}`} />
+                                  {pMeta.label}
+                                </span>
+                              </SelectTrigger>
+                              <SelectContent align="end">
+                                {TODO_PRIORITIES.map((p) => (
+                                  <SelectItem key={p.value} value={p.value} className="text-xs">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span className={`h-2 w-2 rounded-full ${p.dotClass}`} />
+                                      {p.label}
+                                    </span>
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          ) : (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                item.completed ? "opacity-60" : ""
+                              } ${pMeta.badgeClass}`}
+                            >
+                              <span className={`h-1.5 w-1.5 rounded-full ${pMeta.dotClass}`} />
+                              {pMeta.label}
+                            </span>
+                          )}
+
+                          {canEditDashboard && (
+                            <button
+                              type="button"
+                              onClick={() => deleteTodo(item.id)}
+                              className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive transition-opacity shrink-0 p-1"
+                              title="Delete task"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      {canEditDashboard && (
-                        <button
-                          type="button"
-                          onClick={() => deleteTodo(item.id)}
-                          className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive transition-opacity shrink-0 p-1"
-                          title="Delete task"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>

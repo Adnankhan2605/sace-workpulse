@@ -216,6 +216,7 @@ export function clearPortalClientStorage(userId?: string | null): void {
   if (typeof window === "undefined") return;
   try {
     const exactLocalKeys = [
+      "workpulse_token",
       "sace-portal-state-v3",
       "sace_custom_vision",
       "sace_vision_date",

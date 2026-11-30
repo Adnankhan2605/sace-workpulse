@@ -1,7 +1,9 @@
 import * as React from "react";
+import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { Check, CheckCircle2, Clock, Sparkles } from "lucide-react";
+import { AlertCircle, ArrowRight, Check, CheckCircle2, Clock, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -15,7 +17,11 @@ import {
 import { useApp, dateKey, newId, isoNow } from "@/lib/store";
 import { fmtTime, getRecordActualHours, hoursLabel } from "@/lib/format";
 import { isMonthlyReviewDayToday } from "@/lib/cadence";
-import { buildEodPrefillFromTasks, getTodaysCompletedTasks } from "@/lib/eod-helpers";
+import {
+  buildEodPrefillFromTasks,
+  getTodaysAssignedTasks,
+  getTodaysCompletedTasks,
+} from "@/lib/eod-helpers";
 import type { EodReport } from "@/lib/types";
 
 export function EodLogoutDialog({
@@ -40,15 +46,27 @@ export function EodLogoutDialog({
   const [blockers, setBlockers] = React.useState("");
   const [hours, setHours] = React.useState("");
   const [showManualHours, setShowManualHours] = React.useState(false);
+  const [zeroTasksConfirmed, setZeroTasksConfirmed] = React.useState(false);
 
   const isEdit = mode === "edit";
   const isWrite = mode === "write";
-  const isAdminOrSuperAdmin = me?.role === "admin" || me?.role === "super_admin";
-  const optional = mode === "logout" && isAdminOrSuperAdmin;
-  const showSkipAndLogout = mode === "logout" && !isEdit;
+  const isSuperAdmin = me?.role === "super_admin";
+  const isPunchOutGate = mode === "logout" && !isEdit;
+  const optional = isPunchOutGate && isSuperAdmin;
+  const showSkipAndLogout = isPunchOutGate && isSuperAdmin;
 
   const targetUserId = reportToEdit?.userId ?? me?.id;
-  const record = state.attendance.find((a) => a.userId === targetUserId && a.date === date);
+  const record =
+    state.attendance.find((a) => a.userId === targetUserId && a.date === date) ??
+    (isPunchOutGate
+      ? state.attendance.find(
+          (a) =>
+            a.userId === targetUserId &&
+            Boolean(a.punchIn) &&
+            !a.punchOut &&
+            a.status !== "week_off",
+        )
+      : undefined);
   const existing =
     reportToEdit ?? state.eodReports.find((r) => r.userId === targetUserId && r.date === date);
 
@@ -72,6 +90,20 @@ export function EodLogoutDialog({
     () => getTodaysCompletedTasks(state.tasks, targetUserId, date),
     [state.tasks, targetUserId, date],
   );
+
+  const todaysAssignedTasks = React.useMemo(
+    () => getTodaysAssignedTasks(state.tasks, targetUserId, date),
+    [state.tasks, targetUserId, date],
+  );
+
+  const hasTasksSatisfied =
+    isSuperAdmin ||
+    todaysCompletedTasks.length > 0 ||
+    (todaysAssignedTasks.length === 0 && zeroTasksConfirmed);
+
+  const hasEodSatisfied = optional
+    ? worked.trim().length >= 2
+    : worked.trim().length >= 2 && completed.trim().length >= 2;
 
   const prefill = React.useMemo(
     () => buildEodPrefillFromTasks(todaysCompletedTasks, date),
@@ -108,6 +140,7 @@ export function EodLogoutDialog({
     const activeTasks = getTodaysCompletedTasks(state.tasks, targetUserId, activeDate);
     const activePrefill = buildEodPrefillFromTasks(activeTasks, activeDate);
 
+    setZeroTasksConfirmed(false);
     setDate(activeDate);
     if (activeExisting) {
       setWorked(activeExisting.worked ?? "");
@@ -140,9 +173,19 @@ export function EodLogoutDialog({
 
   const submit = () => {
     const isPunchingOutNow = !isWrite && !isEdit && !!record?.punchIn && !record?.punchOut;
-    if (isPunchingOutNow && !isAdminOrSuperAdmin && todaysCompletedTasks.length === 0) {
-      toast.error("You must submit proof for at least one completed task before punching out.");
-      onOpenChange(false);
+    if (isPunchingOutNow && !hasTasksSatisfied) {
+      toast.error(
+        todaysAssignedTasks.length > 0
+          ? "Please submit today's task status or proof in Tasks before punching out."
+          : "Please confirm you had zero tasks assigned today before punching out.",
+      );
+      return;
+    }
+
+    if (!hasEodSatisfied) {
+      toast.error(
+        "Please write what you worked on and what you completed in your daily EOD report.",
+      );
       return;
     }
 
@@ -164,8 +207,10 @@ export function EodLogoutDialog({
     const taskIds = todaysCompletedTasks.map((t) => t.id);
 
     update((d) => {
-      if (!isWrite && !isEdit && date === todayKey) {
-        const att = d.attendance.find((a) => a.userId === me!.id && a.date === todayKey);
+      if (!isWrite && !isEdit && me) {
+        const att =
+          (record ? d.attendance.find((a) => a.id === record.id) : undefined) ??
+          d.attendance.find((a) => a.userId === me.id && a.date === date);
         if (att && att.punchIn && !att.punchOut) {
           att.punchOut = isoNow();
           att.hours = getRecordActualHours(att);
@@ -222,16 +267,16 @@ export function EodLogoutDialog({
   };
 
   const handleSkipAndLogout = () => {
-    const hasActiveShift = !!(record?.punchIn && !record.punchOut);
-    if (hasActiveShift && !isAdminOrSuperAdmin && todaysCompletedTasks.length === 0) {
-      toast.error("You must submit proof for at least one completed task before punching out.");
-      onOpenChange(false);
+    if (!isSuperAdmin) {
+      toast.error("Task proof and daily EOD submission are required before punching out.");
       return;
     }
-
+    const hasActiveShift = !!(record?.punchIn && !record.punchOut);
     if (hasActiveShift) {
       update((d) => {
-        const att = d.attendance.find((a) => a.userId === me!.id && a.date === todayKey);
+        const att =
+          (record ? d.attendance.find((a) => a.id === record.id) : undefined) ??
+          d.attendance.find((a) => a.userId === me!.id && a.date === todayKey);
         if (att && att.punchIn && !att.punchOut) {
           att.punchOut = isoNow();
           att.hours = getRecordActualHours(att);
@@ -257,7 +302,7 @@ export function EodLogoutDialog({
               ? "Edit EOD report"
               : isWrite
                 ? "Write an EOD report"
-                : "Submit your EOD report & log out"}
+                : "Complete shift checklist & punch out"}
           </DialogTitle>
           <DialogDescription>
             {isEdit
@@ -265,12 +310,75 @@ export function EodLogoutDialog({
               : isWrite
                 ? "Record your shift achievements. Visible to you, your Admin and the Super Admin."
                 : optional
-                  ? "Optional for Admins & Super Admins — submit your EOD notes or skip & log out immediately."
-                  : "Summarize your daily progress before signing out, or click Skip & log out to punch out immediately."}
+                  ? "Optional for Super Admin — submit your EOD notes or skip & punch out immediately."
+                  : "Both your daily task update/proof and EOD report must be completed before punching out."}
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 pt-1">
+          {isPunchOutGate && !isSuperAdmin && (
+            <div className="rounded-xl border border-border bg-muted/40 p-3.5 space-y-2.5 text-xs">
+              <p className="font-semibold text-foreground">Mandatory Shift Completion Gate</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {hasTasksSatisfied ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+                  )}
+                  <span className="font-medium text-foreground">1. Task Status / Work Proof</span>
+                </div>
+                {todaysCompletedTasks.length > 0 ? (
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    {todaysCompletedTasks.length} task{todaysCompletedTasks.length === 1 ? "" : "s"}{" "}
+                    submitted
+                  </span>
+                ) : todaysAssignedTasks.length > 0 ? (
+                  <Link
+                    to="/tasks"
+                    onClick={() => onOpenChange(false)}
+                    className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-500/25 dark:text-amber-300"
+                  >
+                    Submit Today&apos;s Task Proof <ArrowRight className="h-3 w-3" />
+                  </Link>
+                ) : (
+                  <span className="text-[11px] text-muted-foreground">0 active tasks assigned</span>
+                )}
+              </div>
+
+              {todaysCompletedTasks.length === 0 && todaysAssignedTasks.length === 0 && (
+                <label className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 cursor-pointer">
+                  <Checkbox
+                    checked={zeroTasksConfirmed}
+                    onCheckedChange={(checked) => setZeroTasksConfirmed(checked === true)}
+                  />
+                  <span className="text-[11px] text-foreground">
+                    I confirm zero tasks were assigned to me for today&apos;s shift.
+                  </span>
+                </label>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {hasEodSatisfied ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+                  )}
+                  <span className="font-medium text-foreground">2. Daily EOD Report</span>
+                </div>
+                <span
+                  className={
+                    hasEodSatisfied
+                      ? "rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                      : "text-[11px] text-amber-700 dark:text-amber-300 font-medium"
+                  }
+                >
+                  {hasEodSatisfied ? "Ready to submit" : "Complete both fields below"}
+                </span>
+              </div>
+            </div>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="eod-date" className="text-xs">
@@ -422,16 +530,12 @@ export function EodLogoutDialog({
               <Button
                 type="button"
                 size="sm"
-                disabled={
-                  optional
-                    ? worked.trim().length < 2
-                    : worked.trim().length < 2 || completed.trim().length < 2
-                }
+                disabled={(isPunchOutGate && !hasTasksSatisfied) || !hasEodSatisfied}
                 onClick={submit}
                 className="gap-1.5"
               >
                 <Check className="h-4 w-4" />
-                {isEdit ? "Update report" : isWrite ? "Save report" : "Submit & log out"}
+                {isEdit ? "Update report" : isWrite ? "Save report" : "Submit & punch out"}
               </Button>
             </div>
           </div>

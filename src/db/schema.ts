@@ -25,6 +25,14 @@ export const users = pgTable("users", {
   department: text("department").notNull(),
   role: text("role").notNull().default("member"),
   reportingAdminId: text("reporting_admin_id"),
+  reportingAdminIds: jsonb("reporting_admin_ids").$type<string[]>().notNull().default([]),
+  reportingAdminAuthority: text("reporting_admin_authority")
+    .notNull()
+    .default("assign_and_monitor"),
+  reportingAdminAuthorities: jsonb("reporting_admin_authorities")
+    .$type<Record<string, "assign_and_monitor" | "monitor_only">>()
+    .notNull()
+    .default({}),
   active: boolean("active").notNull().default(true),
   dailyVision: text("daily_vision"),
   avatarColor: text("avatar_color").notNull().default("#8B5CF6"),
@@ -36,6 +44,8 @@ export const users = pgTable("users", {
   weekOffs: jsonb("week_offs").$type<string[] | null>(),
   workMode: text("work_mode").notNull().default("WFO"),
   geoFenceMandatory: boolean("geo_fence_mandatory").notNull().default(true),
+  lastLoginAt: text("last_login_at"),
+  lastActiveAt: text("last_active_at"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
 });
 
@@ -110,7 +120,11 @@ export const conversations = pgTable("conversations", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   kind: text("kind").notNull().default("direct"),
-  participantIds: jsonb("participant_ids").notNull().default([]),
+  participantIds: jsonb("participant_ids").$type<string[]>().notNull().default([]),
+  topic: text("topic"),
+  createdBy: text("created_by"),
+  createdAt: text("created_at"),
+  updatedAt: text("updated_at"),
 });
 
 export const messages = pgTable("messages", {
@@ -119,7 +133,8 @@ export const messages = pgTable("messages", {
   senderId: text("sender_id").notNull(),
   body: text("body").notNull(),
   at: text("at").notNull(),
-  readBy: jsonb("read_by").notNull().default([]),
+  readBy: jsonb("read_by").$type<string[]>().notNull().default([]),
+  attachment: jsonb("attachment"),
 });
 
 export const leads = pgTable("leads", {

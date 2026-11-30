@@ -27,6 +27,7 @@ import {
 import { AppShell, EmptyState, Initials, PageHeader } from "@/components/app-shell";
 import ProofReviewSection from "@/components/proof-review-section";
 import { WeeklyTaskPlanner } from "@/components/weekly-task-planner";
+import { isMonitorOnlyForViewer } from "@/lib/reporting";
 import {
   isSafeImageSrc,
   sanitizeExternalUrl,
@@ -1324,6 +1325,7 @@ function EditTaskDialog({
   teamMembers: User[];
 }) {
   const { update, log, notify, me } = useApp();
+  const isMonitorOnlyTarget = (u: User) => isMonitorOnlyForViewer(u, me);
   const [form, setForm] = React.useState({
     title: task.title,
     description: task.description,
@@ -1333,6 +1335,18 @@ function EditTaskDialog({
     dueDate: task.dueDate,
     requiredProof: task.requiredProof,
   });
+
+  React.useEffect(() => {
+    setForm({
+      title: task.title,
+      description: task.description,
+      assigneeId: task.assigneeId,
+      cadence: task.cadence,
+      priority: task.priority,
+      dueDate: task.dueDate,
+      requiredProof: task.requiredProof,
+    });
+  }, [task, open]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1354,11 +1368,18 @@ function EditTaskDialog({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {teamMembers.map((u) => (
-                  <SelectItem key={u.id} value={u.id}>
-                    {u.fullName} ({u.designation})
-                  </SelectItem>
-                ))}
+                {teamMembers.map((u) => {
+                  const monitorOnly = isMonitorOnlyTarget(u);
+                  return (
+                    <SelectItem
+                      key={u.id}
+                      value={u.id}
+                      disabled={monitorOnly && u.id !== task.assigneeId}
+                    >
+                      {u.fullName} ({u.designation}){monitorOnly ? " — Monitor Only" : ""}
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
           </div>
@@ -1469,6 +1490,13 @@ function EditTaskDialog({
               disabled={!form.title.trim()}
               onClick={() => {
                 const wasReassigned = form.assigneeId !== task.assigneeId;
+                const targetUser = teamMembers.find((u) => u.id === form.assigneeId);
+                if (wasReassigned && targetUser && isMonitorOnlyTarget(targetUser)) {
+                  toast.error(
+                    "Monitor Only authority: you cannot reassign tasks to this team member.",
+                  );
+                  return;
+                }
                 update((d) => {
                   const t = d.tasks.find((x) => x.id === task.id);
                   if (!t) return;
@@ -1513,6 +1541,7 @@ function NewTaskDialog({
   canAssignOthers: boolean;
 }) {
   const { me, update, log, notify } = useApp();
+  const isMonitorOnlyTarget = (u: User) => isMonitorOnlyForViewer(u, me);
   const [open, setOpen] = React.useState(false);
   const [form, setForm] = React.useState({
     title: "",
@@ -1554,11 +1583,15 @@ function NewTaskDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {teamMembers.map((u) => (
-                    <SelectItem key={u.id} value={u.id}>
-                      {u.fullName} {u.id === me!.id ? "(You)" : `(${u.designation})`}
-                    </SelectItem>
-                  ))}
+                  {teamMembers.map((u) => {
+                    const monitorOnly = isMonitorOnlyTarget(u);
+                    return (
+                      <SelectItem key={u.id} value={u.id} disabled={monitorOnly}>
+                        {u.fullName} {u.id === me!.id ? "(You)" : `(${u.designation})`}
+                        {monitorOnly ? " — Monitor Only" : ""}
+                      </SelectItem>
+                    );
+                  })}
                 </SelectContent>
               </Select>
             </div>
@@ -1704,6 +1737,13 @@ function NewTaskDialog({
             className="w-full mt-2"
             disabled={!form.title.trim()}
             onClick={() => {
+              const targetUser = teamMembers.find((u) => u.id === form.assigneeId);
+              if (targetUser && isMonitorOnlyTarget(targetUser)) {
+                toast.error(
+                  "Monitor Only authority: you cannot assign new tasks to this team member.",
+                );
+                return;
+              }
               update((d) => {
                 d.tasks.unshift({
                   id: newId(),

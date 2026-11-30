@@ -14,6 +14,10 @@ export const WEEKDAYS = [
   "Saturday",
 ] as const;
 
+export type ReportingAdminAuthority = "assign_and_monitor" | "monitor_only";
+
+export const REPORTING_ADMIN_AUTHORITY_VALUES = ["assign_and_monitor", "monitor_only"] as const;
+
 export interface User {
   id: string;
   fullName: string;
@@ -23,6 +27,9 @@ export interface User {
   department: string;
   role: Role;
   reportingAdminId: string | null;
+  reportingAdminIds?: string[];
+  reportingAdminAuthority?: ReportingAdminAuthority;
+  reportingAdminAuthorities?: Record<string, ReportingAdminAuthority>;
   active: boolean;
   dailyVision: string | null;
   avatarColor: string;
@@ -36,6 +43,8 @@ export interface User {
   weekOffs?: string[] | null;
   workMode?: WorkMode;
   geoFenceMandatory?: boolean;
+  lastLoginAt?: string | null;
+  lastActiveAt?: string | null;
 }
 
 export type AttendanceStatus =
@@ -92,6 +101,19 @@ export interface AttendanceRecord {
   matchedOfficeName?: string;
   lateMinutes?: number;
   requiredLogoutAt?: string | null;
+}
+
+export interface ActivePunchIn {
+  id: string;
+  date: string;
+  punchIn: string;
+  elapsedMs: number;
+  workMode: WorkMode;
+  matchedOfficeName: string | null;
+  geofenceStatus: GeofenceStatus | null;
+  lateMinutes: number;
+  requiredLogoutAt: string | null;
+  record: AttendanceRecord;
 }
 
 export type TaskStatus =
@@ -195,7 +217,7 @@ export interface MessageAttachment {
   size: number;
   url: string;
   kind: MessageAttachmentKind;
-  ext?: string;
+  ext?: string | undefined;
 }
 
 export interface Message {
@@ -213,6 +235,10 @@ export interface Conversation {
   name: string;
   kind: "direct" | "group" | "announcement";
   participantIds: string[];
+  topic?: string | null;
+  createdBy?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export type TicketStatus =

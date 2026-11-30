@@ -18,8 +18,34 @@ export function getTodaysCompletedTasks(
     if (t.assigneeId !== userId) return false;
     const hasProofToday = (t.proofs ?? []).some((p) => p.submittedAt.slice(0, 10) === dateStr);
     const isDoneStatus = DONE_STATUSES.has(t.status);
-    const isForDate = t.dueDate === dateStr || t.startDate === dateStr;
+    const isForDate =
+      t.dueDate === dateStr ||
+      t.startDate === dateStr ||
+      (t.completedAt ? t.completedAt.slice(0, 10) === dateStr : false);
     return hasProofToday || (isDoneStatus && isForDate);
+  });
+}
+
+/**
+ * Returns tasks assigned to `userId` that are active or scheduled for `dateStr`,
+ * so we can distinguish between "tasks pending proof" vs "zero tasks assigned today".
+ */
+export function getTodaysAssignedTasks(
+  tasks: Task[],
+  userId: string | undefined,
+  dateStr: string,
+): Task[] {
+  if (!userId) return [];
+
+  return tasks.filter((t) => {
+    if (t.assigneeId !== userId) return false;
+    const isForDate =
+      t.dueDate === dateStr ||
+      t.startDate === dateStr ||
+      (t.plannedDate ? t.plannedDate === dateStr : false);
+    const isActivePending =
+      t.status === "assigned" || t.status === "in_progress" || t.status === "revision_requested";
+    return isForDate || isActivePending;
   });
 }
 

@@ -41,7 +41,7 @@ import {
 } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { useApp, newId, isoNow, dateKey } from "@/lib/store";
+import { useApp, newId, dateKey } from "@/lib/store";
 import { getClientSessionToken } from "@/lib/portal-session-client";
 import { fmtDate, fmtTime } from "@/lib/format";
 import type {
@@ -256,7 +256,18 @@ function formatDateHeader(iso: string): string {
 }
 
 function MessagesPage() {
-  const { state, me, ready, canEditModule, update, notify, log } = useApp();
+  const {
+    state,
+    me,
+    canEditModule,
+    sendChatMessage,
+    startDirectChat,
+    createGroupChannel,
+    createAnnouncement,
+    addChannelMember,
+    markMessagesRead,
+    log,
+  } = useApp();
   const isAdmin = me?.role === "super_admin" || me?.role === "admin";
   const canEditMessages = canEditModule("messages_tickets");
 
@@ -316,40 +327,6 @@ function MessagesPage() {
       document.removeEventListener("keydown", handleEscape);
     };
   }, [attachMenuOpen]);
-
-  // Ensure initial channels exist if empty (wait for initial server load first)
-  React.useEffect(() => {
-    if (!ready || !me || !canEditMessages || state.conversations.length > 0) return;
-    update((d) => {
-      const userIds = state.users.map((u) => u.id);
-      if (!d.conversations.some((c) => c.id === "c-announcements")) {
-        d.conversations.push({
-          id: "c-announcements",
-          name: "Company Announcements",
-          kind: "announcement",
-          participantIds: userIds,
-        });
-      }
-      if (!d.conversations.some((c) => c.id === "c-general")) {
-        d.conversations.push({
-          id: "c-general",
-          name: "general-chat",
-          kind: "group",
-          participantIds: userIds,
-        });
-      }
-      if (!d.messages.some((m) => m.conversationId === "c-announcements")) {
-        d.messages.push({
-          id: newId(),
-          conversationId: "c-announcements",
-          senderId: state.users[0]?.id ?? me.id,
-          body: "Welcome to SACE Team Inbox & Messaging! Keep track of all departmental channels and direct messages right here.",
-          at: isoNow(),
-          readBy: [state.users[0]?.id ?? me.id],
-        });
-      }
-    });
-  }, [ready, me, canEditMessages, state.conversations.length, state.users, update]);
 
   // All accessible conversations for current user (strict participant scoping + unique ID guard)
   const mine = React.useMemo(() => {
@@ -475,40 +452,36 @@ function MessagesPage() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [thread.length, activeId]);
 
+  const markingRef = React.useRef<string | null>(null);
+  const unreadInActive = React.useMemo(() => {
+    if (!active || !me) return 0;
+    return state.messages.filter(
+      (m) => m.conversationId === active.id && !m.readBy?.includes(me.id),
+    ).length;
+  }, [active, me, state.messages]);
+
   // Auto-mark conversation as read when active
   React.useEffect(() => {
-    if (!canEditMessages || !active || !me) return;
-    const unreadMessages = state.messages.filter(
-      (m) => m.conversationId === active.id && !m.readBy?.includes(me.id),
-    );
-    if (unreadMessages.length > 0) {
-      update((d) => {
-        d.messages.forEach((m) => {
-          if (m.conversationId === active.id && !m.readBy?.includes(me.id)) {
-            m.readBy = [...(m.readBy || []), me.id];
-          }
-        });
-      });
-    }
-  }, [canEditMessages, active, me, thread.length, update, state.messages]);
-
-  const handleMarkAllAsRead = React.useCallback(() => {
-    if (!me || !canEditMessages) return;
-    update((d) => {
-      d.messages.forEach((m) => {
-        if (!m.readBy) m.readBy = [];
-        if (!m.readBy.includes(me.id)) {
-          m.readBy.push(me.id);
-        }
-      });
-      d.notifications.forEach((n) => {
-        if (n.userId === me.id && n.href?.startsWith("/messages")) {
-          n.read = true;
-        }
-      });
+    if (!canEditMessages || !active || !me || unreadInActive === 0) return;
+    const markKey = `${active.id}:${unreadInActive}`;
+    if (markingRef.current === markKey) return;
+    markingRef.current = markKey;
+    void markMessagesRead({ conversationId: active.id }).finally(() => {
+      if (markingRef.current === markKey) {
+        markingRef.current = null;
+      }
     });
+  }, [canEditMessages, active, me, unreadInActive, markMessagesRead]);
+
+  const handleMarkAllAsRead = React.useCallback(async () => {
+    if (!me || !canEditMessages) return;
+    const res = await markMessagesRead({ markAll: true });
+    if (!res.ok) {
+      toast.error(res.error ?? "Could not mark messages as read.");
+      return;
+    }
     toast.success("All messages marked as read");
-  }, [canEditMessages, me, update]);
+  }, [canEditMessages, me, markMessagesRead]);
 
   // Group messages by date
   const messageGroups = React.useMemo(() => {
@@ -634,115 +607,46 @@ function MessagesPage() {
     clearPendingAttachment();
 
     const newMsgId = newId();
-    update((d) => {
-      d.messages.push({
-        id: newMsgId,
-        conversationId: active.id,
-        senderId: me.id,
-        body,
-        at: isoNow(),
-        readBy: [me.id],
-        ...(uploadedAttachment ? { attachment: uploadedAttachment } : {}),
-      });
+    const sendRes = await sendChatMessage({
+      id: newMsgId,
+      conversationId: active.id,
+      body,
+      attachment: uploadedAttachment,
     });
 
-    const previewText = body
-      ? body.length > 60
-        ? `${body.substring(0, 57)}…`
-        : body
-      : uploadedAttachment
-        ? `📎 ${uploadedAttachment.name}`
-        : "New message";
-
-    // Notify other participants in direct or channel
-    active.participantIds.forEach((pid) => {
-      if (pid !== me.id) {
-        notify(
-          pid,
-          active.kind === "direct"
-            ? `New message from ${me.fullName}`
-            : `New message in #${active.name}`,
-          previewText,
-          "/messages",
-        );
-      }
-    });
+    if (!sendRes.ok) {
+      toast.error(sendRes.error ?? "Could not send message.");
+    }
   };
 
-  const handleStartDirectChat = (targetUser: User) => {
-    // Check if 1:1 direct chat already exists
-    const existing = state.conversations.find(
-      (c) =>
-        c.kind === "direct" &&
-        c.participantIds.length === 2 &&
-        c.participantIds.includes(me.id) &&
-        c.participantIds.includes(targetUser.id),
-    );
+  const handleStartDirectChat = async (targetUser: User) => {
+    const res = await startDirectChat(targetUser.id);
+    if (!res.ok || !res.conversation) {
+      toast.error(res.error ?? "Could not start direct conversation.");
+      return;
+    }
+    setActiveId(res.conversation.id);
+    setNewChatOpen(false);
+    if (!res.existed) {
+      toast.success(`Direct conversation started with ${targetUser.fullName}`);
+    }
+  };
 
-    if (existing) {
-      setActiveId(existing.id);
-      setNewChatOpen(false);
+  const handleCreateGroupChannel = async () => {
+    if (!groupName.trim()) return;
+    const channelCleanName = groupName.trim().replace(/^#+/, "").toLowerCase().replace(/\s+/g, "-");
+    const res = await createGroupChannel({
+      name: groupName.trim(),
+      topic: groupTopic.trim() || undefined,
+      participantIds: selectedGroupMemberIds,
+    });
+    if (!res.ok || !res.conversation) {
+      toast.error(res.error ?? "Could not create channel.");
       return;
     }
 
-    // Create new direct conversation
-    const newConvId = newId();
-    const newConv: Conversation = {
-      id: newConvId,
-      name: targetUser.fullName,
-      kind: "direct",
-      participantIds: [me.id, targetUser.id],
-    };
-
-    update((d) => {
-      d.conversations.unshift(newConv);
-    });
-
-    setActiveId(newConvId);
-    setNewChatOpen(false);
-    toast.success(`Direct conversation started with ${targetUser.fullName}`);
-  };
-
-  const handleCreateGroupChannel = () => {
-    if (!groupName.trim()) return;
-    const newConvId = newId();
-    const channelCleanName = groupName.trim().replace(/^#+/, "").toLowerCase().replace(/\s+/g, "-");
-    const participants = Array.from(new Set([me.id, ...selectedGroupMemberIds]));
-
-    const newConv: Conversation = {
-      id: newConvId,
-      name: channelCleanName,
-      kind: "group",
-      participantIds: participants,
-    };
-
-    update((d) => {
-      d.conversations.unshift(newConv);
-      d.messages.push({
-        id: newId(),
-        conversationId: newConvId,
-        senderId: me.id,
-        body: groupTopic.trim()
-          ? `🎉 Channel created. Topic: ${groupTopic.trim()}`
-          : `🎉 Channel #${channelCleanName} created by ${me.fullName}. Welcome!`,
-        at: isoNow(),
-        readBy: [me.id],
-      });
-    });
-
-    participants.forEach((pid) => {
-      if (pid !== me.id) {
-        notify(
-          pid,
-          `Invited to #${channelCleanName}`,
-          `${me.fullName} added you to the #${channelCleanName} team channel.`,
-          "/messages",
-        );
-      }
-    });
-
     log("channel_created", `Created channel #${channelCleanName}`);
-    setActiveId(newConvId);
+    setActiveId(res.conversation.id);
     setNewGroupOpen(false);
     setGroupName("");
     setGroupTopic("");
@@ -750,51 +654,26 @@ function MessagesPage() {
     toast.success(`Channel #${channelCleanName} created`);
   };
 
-  const handleCreateAnnouncement = () => {
+  const handleCreateAnnouncement = async () => {
     if (!announcementTitle.trim() || !announcementBody.trim()) return;
-    const newConvId = newId();
-    const allUserIds = state.users.filter((u) => u.active).map((u) => u.id);
-
-    const newConv: Conversation = {
-      id: newConvId,
-      name: `📢 ${announcementTitle.trim()}`,
-      kind: "announcement",
-      participantIds: allUserIds,
-    };
-
-    update((d) => {
-      d.conversations.unshift(newConv);
-      d.messages.push({
-        id: newId(),
-        conversationId: newConvId,
-        senderId: me.id,
-        body: announcementBody.trim(),
-        at: isoNow(),
-        readBy: [me.id],
-      });
+    const res = await createAnnouncement({
+      title: announcementTitle.trim(),
+      body: announcementBody.trim(),
     });
-
-    // Notify all active users
-    allUserIds.forEach((uid) => {
-      if (uid !== me.id) {
-        notify(
-          uid,
-          `Announcement: ${announcementTitle.trim()}`,
-          announcementBody.trim().substring(0, 80),
-          "/messages",
-        );
-      }
-    });
+    if (!res.ok || !res.conversation) {
+      toast.error(res.error ?? "Could not publish announcement.");
+      return;
+    }
 
     log("announcement_posted", announcementTitle.trim());
-    setActiveId(newConvId);
+    setActiveId(res.conversation.id);
     setNewAnnouncementOpen(false);
     setAnnouncementTitle("");
     setAnnouncementBody("");
     toast.success("Official company announcement published");
   };
 
-  const handleAddMemberToChannel = () => {
+  const handleAddMemberToChannel = async () => {
     if (!active || !memberToAdd) return;
     const targetUser = state.users.find((u) => u.id === memberToAdd);
     if (!targetUser) return;
@@ -804,27 +683,11 @@ function MessagesPage() {
       return;
     }
 
-    update((d) => {
-      const conv = d.conversations.find((c) => c.id === active.id);
-      if (conv) {
-        conv.participantIds.push(memberToAdd);
-      }
-      d.messages.push({
-        id: newId(),
-        conversationId: active.id,
-        senderId: me.id,
-        body: `${targetUser.fullName} was added to the channel by ${me.fullName}.`,
-        at: isoNow(),
-        readBy: [me.id],
-      });
-    });
-
-    notify(
-      memberToAdd,
-      `Added to channel #${active.name}`,
-      `${me.fullName} added you to #${active.name}`,
-      "/messages",
-    );
+    const res = await addChannelMember(active.id, memberToAdd);
+    if (!res.ok) {
+      toast.error(res.error ?? "Could not add teammate to channel.");
+      return;
+    }
 
     setMemberToAdd("");
     setAddMemberOpen(false);
@@ -832,14 +695,7 @@ function MessagesPage() {
   };
 
   const handleMarkAllRead = () => {
-    update((d) => {
-      d.messages.forEach((m) => {
-        if (!m.readBy?.includes(me.id)) {
-          m.readBy = [...(m.readBy || []), me.id];
-        }
-      });
-    });
-    toast.success("All messages marked as read");
+    void handleMarkAllAsRead();
   };
 
   return (

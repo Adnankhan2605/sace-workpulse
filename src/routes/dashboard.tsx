@@ -3,6 +3,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   AlarmClock,
   AlertTriangle,
+  Building2,
   CalendarCheck,
   Check,
   CheckCircle2,
@@ -12,10 +13,13 @@ import {
   Loader2,
   MapPin,
   MessageSquare,
+  Pencil,
   Plane,
+  ShieldCheck,
   TrendingUp,
   Trophy,
   UserCheck,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
@@ -29,12 +33,19 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { toast } from "sonner";
-import { AppShell, EmptyState, Initials, PageHeader } from "@/components/app-shell";
+import { AppShell, EmptyState, Initials, PageHeader, roleLabel } from "@/components/app-shell";
 import DailyVisionCard from "@/components/daily-vision-card";
 import PersonalTodoCard from "@/components/personal-todo-card";
 import DepartmentPerformanceWidget from "@/components/department-performance-widget";
 import { DualTimezoneClock } from "@/components/dual-timezone-clock";
 import { StatCard, StatusPill } from "@/components/portal-ui";
+import {
+  CreateUserDialog,
+  EditUserProfileDialog,
+  ReportingAdminsPicker,
+  ReportingAuthorityBadge,
+  type EditableProfileUser,
+} from "@/components/user-account-dialogs";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -44,10 +55,25 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
+import {
+  canRoleHaveReportingAdmins,
+  getDisplayAuthorityBadgeValue,
+  getReportingAuthorityForAdmin,
+  getUserReportingAdminIds,
+} from "@/lib/reporting";
+import type { ReportingAdminAuthority, User } from "@/lib/types";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
 import { useApp, dateKey } from "@/lib/store";
 import {
@@ -261,7 +287,7 @@ function MemberDashboard({
   dailyVision: string;
   onOpenVisionModal: () => void;
 }) {
-  const { state, me, punchInWithLocation, canEditModule, canViewModule } = useApp();
+  const { state, me, activePunchIn, punchInWithLocation, canEditModule, canViewModule } = useApp();
   const canEditAttendance = canEditModule("attendance");
   const canViewTasks = canViewModule("tasks");
   const canViewLeave = canViewModule("leave");
@@ -278,7 +304,9 @@ function MemberDashboard({
     radiusMeters?: number;
   } | null>(null);
 
-  const record = state.attendance.find((a) => a.userId === me!.id && a.date === todayKey);
+  const record =
+    activePunchIn?.record ??
+    state.attendance.find((a) => a.userId === me!.id && a.date === todayKey);
   const punchedIn = !!record?.punchIn && !record?.punchOut;
 
   // Real-time live hours count until logged out
@@ -508,7 +536,8 @@ function MemberDashboard({
               {!canPunchOutByTasks && punchedIn ? (
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-medium text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
                   <span>
-                    Submit proof for at least one completed task today before punching out.
+                    Complete today&apos;s task proof/update and daily EOD report before punching
+                    out.
                   </span>
                   <Link
                     to="/tasks"
@@ -711,14 +740,39 @@ function AdminDashboard({
     log,
   } = useApp();
   const canViewUserManagement = canViewModule("user_management");
+  const canEditUserManagement = me?.role === "super_admin" || canEditModule("user_management");
   const canViewEod = canViewModule("eod");
   const canViewLeave = canViewModule("leave");
   const canEditLeave = canEditModule("leave");
   const canViewAudit = canViewModule("audit");
+  const [createUserOpen, setCreateUserOpen] = React.useState(false);
+  const [profileTarget, setProfileTarget] = React.useState<EditableProfileUser | null>(null);
+  const [selectedRosterDept, setSelectedRosterDept] = React.useState<string>("all");
+  const admins = React.useMemo(
+    () =>
+      state.users.filter(
+        (u) => u.role !== "member" && u.email.toLowerCase() !== "superadmin@sace.com",
+      ),
+    [state.users],
+  );
   const today = new Date();
   const todayKey = dateKey(today);
   const team = visibleUsers().filter((u) => u.id !== me!.id);
   const teamIds = team.map((u) => u.id);
+
+  const rosterDepartmentCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of team) {
+      const dept = u.department?.trim() || "General";
+      counts.set(dept, (counts.get(dept) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [team]);
+
+  const filteredRosterTeam = React.useMemo(() => {
+    if (selectedRosterDept === "all") return team;
+    return team.filter((u) => (u.department?.trim() || "General") === selectedRosterDept);
+  }, [team, selectedRosterDept]);
 
   const todayAttendance = state.attendance.filter(
     (a) => a.date === todayKey && teamIds.includes(a.userId),
@@ -844,6 +898,207 @@ function AdminDashboard({
       />
 
       {(me?.role === "admin" || me?.role === "super_admin") && <DepartmentPerformanceWidget />}
+
+      {(me?.role === "admin" || me?.role === "super_admin") && (
+        <Card className="mt-5 rounded-2xl">
+          <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheck className="h-4 w-4 text-[#5B00A3]" />
+                Team Roster, Reporting Admin &amp; Task Authority
+              </CardTitle>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Edit profiles, assign teams, choose each member&apos;s reporting admin, and decide
+                whether the reporting admin can assign tasks &amp; monitor or only monitor.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {team.length > 0 && (
+                <Select value={selectedRosterDept} onValueChange={setSelectedRosterDept}>
+                  <SelectTrigger
+                    className="h-8 w-[210px] text-xs"
+                    aria-label="Filter team roster by department"
+                  >
+                    <Building2 className="mr-1.5 h-3.5 w-3.5 text-[#5B00A3]" />
+                    <SelectValue placeholder="All Departments" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Departments ({team.length})</SelectItem>
+                    {rosterDepartmentCounts.map(([dept, count]) => (
+                      <SelectItem key={dept} value={dept}>
+                        {dept} ({count})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+              {canEditUserManagement && (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => setCreateUserOpen(true)}
+                  className="gap-1.5 bg-[#5B00A3] text-white hover:bg-[#490083]"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Add Team Member
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {filteredRosterTeam.length === 0 ? (
+              <EmptyState
+                title={
+                  selectedRosterDept === "all"
+                    ? "No team members assigned yet"
+                    : `No team members in ${selectedRosterDept}`
+                }
+                action={
+                  selectedRosterDept !== "all" ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setSelectedRosterDept("all")}
+                    >
+                      Show all departments
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              filteredRosterTeam.map((u) => {
+                const reportingIds = getUserReportingAdminIds(u);
+                const reportingManagers = reportingIds
+                  .map((id) => state.users.find((x) => x.id === id))
+                  .filter((x): x is User => Boolean(x));
+                const authoritiesMap: Record<string, ReportingAdminAuthority> = {};
+                for (const id of reportingIds) {
+                  authoritiesMap[id] = getReportingAuthorityForAdmin(u, id);
+                }
+                const canEditThisMember =
+                  me?.role === "super_admin" || (canEditUserManagement && u.role === "member");
+                return (
+                  <div
+                    key={u.id}
+                    className="flex flex-col gap-3 rounded-xl border border-border p-3.5"
+                  >
+                    <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <Initials
+                          name={u.fullName}
+                          color={u.avatarColor}
+                          src={u.avatarUrl ?? null}
+                          size={38}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-semibold text-foreground truncate">
+                              {u.fullName}
+                            </p>
+                            <span className="rounded border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              {roleLabel(u.role)}
+                            </span>
+                            {(u.role === "member" ||
+                              (u.role === "admin" && reportingIds.length > 0)) && (
+                              <ReportingAuthorityBadge
+                                authority={getDisplayAuthorityBadgeValue(u, me)}
+                              />
+                            )}
+                          </div>
+                          <p className="text-xs text-muted-foreground truncate">
+                            {u.designation} · Team:{" "}
+                            <span className="font-medium text-foreground">{u.department}</span> ·{" "}
+                            {u.email}
+                          </p>
+                          {canRoleHaveReportingAdmins(u.role) && (
+                            <p className="text-xs text-muted-foreground">
+                              Reporting Admin{reportingManagers.length > 1 ? "s" : ""}:{" "}
+                              <span className="font-medium text-foreground">
+                                {reportingManagers.length > 0
+                                  ? reportingManagers
+                                      .map(
+                                        (m) =>
+                                          `${m.fullName} (${
+                                            getReportingAuthorityForAdmin(u, m.id) ===
+                                            "monitor_only"
+                                              ? "Monitor Only"
+                                              : "Assign & Monitor"
+                                          })`,
+                                      )
+                                      .join(", ")
+                                  : "Unassigned"}
+                              </span>
+                            </p>
+                          )}
+                          {u.dailyVision && (
+                            <p className="mt-1 text-xs italic text-muted-foreground line-clamp-2">
+                              Daily Vision: &ldquo;{u.dailyVision}&rdquo;
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-start gap-2">
+                        {canRoleHaveReportingAdmins(u.role) &&
+                          canEditThisMember &&
+                          u.id !== me?.id && (
+                            <div className="min-w-[260px] max-w-[360px] space-y-1">
+                              <Label className="text-[10px] text-muted-foreground block">
+                                Reporting Admins &amp; Authority
+                              </Label>
+                              <ReportingAdminsPicker
+                                compact
+                                admins={admins}
+                                selectedIds={reportingIds}
+                                authorities={authoritiesMap}
+                                excludeUserId={u.id}
+                                onChange={async (nextIds, nextAuth) => {
+                                  const primaryId = nextIds[0] ?? null;
+                                  const primaryAuth =
+                                    (primaryId ? nextAuth[primaryId] : undefined) ??
+                                    "assign_and_monitor";
+                                  const res = await saveUser({
+                                    userId: u.id,
+                                    reportingAdminId: primaryId,
+                                    reportingAdminIds: nextIds,
+                                    reportingAdminAuthority: primaryAuth,
+                                    reportingAdminAuthorities: nextAuth,
+                                  });
+                                  if (!res.ok) {
+                                    toast.error(res.error ?? "Could not update reporting admins.");
+                                    return;
+                                  }
+                                  log(
+                                    "reporting_admin",
+                                    `${u.fullName} → ${nextIds.join(", ") || "none"}`,
+                                  );
+                                  toast.success(`Updated reporting admins for ${u.fullName}`);
+                                }}
+                              />
+                            </div>
+                          )}
+
+                        {canEditThisMember && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setProfileTarget(u)}
+                            className="h-8 gap-1.5 text-xs"
+                          >
+                            <Pencil className="h-3.5 w-3.5 text-[#5B00A3]" />
+                            Edit Profile
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       <div className="mt-5 grid gap-5 lg:grid-cols-3">
         <Card className="rounded-2xl lg:col-span-2">
@@ -979,6 +1234,17 @@ function AdminDashboard({
           </Card>
         )}
       </div>
+
+      {canEditUserManagement && (
+        <CreateUserDialog open={createUserOpen} onOpenChange={setCreateUserOpen} />
+      )}
+      <EditUserProfileDialog
+        user={profileTarget}
+        open={Boolean(profileTarget)}
+        onOpenChange={(open) => {
+          if (!open) setProfileTarget(null);
+        }}
+      />
     </>
   );
 }

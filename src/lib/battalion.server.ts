@@ -13,6 +13,7 @@ import {
 } from "./battalion.ts";
 import { assertModuleAccess } from "./permissions.server.ts";
 import { assertRateLimit } from "./rate-limit.server.ts";
+import { publishBroadcast } from "./realtime.server.ts";
 import { createEmptyPortalState } from "./seed.ts";
 import type {
   AppState,
@@ -94,6 +95,7 @@ export async function saveUserPresenceRecord(
   };
 
   await persistPortalState(nextState);
+  publishBroadcast("portal:updated", { actorId: callerId, areas: ["battalion"] });
   return { ok: true, presence };
 }
 
@@ -190,6 +192,7 @@ export async function createBattalionRecord(
   };
 
   await persistPortalState(nextState);
+  publishBroadcast("portal:updated", { actorId: callerId, areas: ["battalion"] });
 
   const presenceMap = nextState.userPresence ?? {};
   const populatedMembers: BattalionMember[] = publicUsers
@@ -249,5 +252,6 @@ export async function deleteBattalionRecord(
   };
 
   await persistPortalState(nextState);
+  publishBroadcast("portal:updated", { actorId: callerId, areas: ["battalion"] });
   return { ok: true };
 }

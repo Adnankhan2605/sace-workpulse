@@ -10,6 +10,13 @@ import {
 } from "./auth.server.ts";
 import { assertModuleAccess, hasModuleAccess } from "./permissions.server.ts";
 import { assertRateLimit } from "./rate-limit.server.ts";
+import { publishBroadcast } from "./realtime.server.ts";
+import {
+  canRoleHaveReportingAdmins,
+  getReportingAuthorityForAdmin,
+  getUserReportingAdminIds,
+  isUserReportingToAdmin,
+} from "./reporting.ts";
 import {
   CreateAccountSchema,
   DeleteAccountSchema,
@@ -19,7 +26,7 @@ import {
   type CreateAccountInput,
   type SaveAccountInput,
 } from "./accounts.schemas.ts";
-import type { AppState, Role, User } from "./types.ts";
+import type { AppState, ReportingAdminAuthority, Role, User } from "./types.ts";
 
 const PORTAL_STATE_ID = "current_state";
 
@@ -51,14 +58,9 @@ async function syncUsersToPortalState(): Promise<void> {
 export async function listUsersRecord(caller: CallerContext): Promise<User[]> {
   await assertModuleAccess(caller.userId, caller.role, "user_management", "view");
   const rows = await db.select().from(schema.users);
-  const publicUsers = rows.map(toPublicUser);
-  if (caller.role === "super_admin") {
+  const publicUsers = stripCredentialsFromUsers(rows.map(toPublicUser));
+  if (caller.role === "super_admin" || caller.role === "admin") {
     return publicUsers;
-  }
-  if (caller.role === "admin") {
-    return publicUsers.filter(
-      (u) => u.reportingAdminId === caller.userId || u.id === caller.userId,
-    );
   }
   return publicUsers.filter((u) => u.id === caller.userId);
 }
@@ -73,8 +75,14 @@ export async function createAccountRecord(
   const isSuperAdmin = caller.role === "super_admin";
   if (!isSuperAdmin) {
     if (caller.role === "admin") {
+      const hasUserMgmtEdit = await hasModuleAccess(
+        caller.userId,
+        caller.role,
+        "user_management",
+        "edit",
+      );
       const adminPerms = await getAdminPermsFromState();
-      if (!adminPerms.includes("manage_users")) {
+      if (!hasUserMgmtEdit && !adminPerms.includes("manage_users")) {
         throw new Error("Forbidden: You do not have permission to create team accounts.");
       }
     }
@@ -109,36 +117,79 @@ export async function createAccountRecord(
   }
 
   let id = `u-${crypto.randomUUID().slice(0, 12)}`;
-  const reportingAdminId =
-    data.role === "member"
-      ? data.reportingAdminId?.trim() || (caller.role === "admin" ? caller.userId : null)
-      : null;
+  const supportsReporting = canRoleHaveReportingAdmins(data.role);
+
+  let requestedReportingIds: string[] = [];
+  if (supportsReporting) {
+    if (Array.isArray(data.reportingAdminIds)) {
+      requestedReportingIds = data.reportingAdminIds;
+    } else if (data.reportingAdminId?.trim()) {
+      requestedReportingIds = [data.reportingAdminId.trim()];
+    } else if (caller.role === "admin" && data.role === "member") {
+      requestedReportingIds = [caller.userId];
+    }
+  }
+
+  const dedupedRawReportingIds = Array.from(
+    new Set(requestedReportingIds.map((x) => x.trim()).filter((x) => x.length > 0 && x !== id)),
+  );
+  let validReportingAdminIds: string[] = [];
+  if (dedupedRawReportingIds.length > 0) {
+    const candidateAdmins = await db
+      .select({ id: schema.users.id, role: schema.users.role })
+      .from(schema.users);
+    const validAdminSet = new Set(
+      candidateAdmins
+        .filter((u) => u.role === "admin" || u.role === "super_admin")
+        .map((u) => u.id),
+    );
+    validReportingAdminIds = dedupedRawReportingIds.filter((aid) => validAdminSet.has(aid));
+  }
+
+  const defaultAuth: ReportingAdminAuthority =
+    data.reportingAdminAuthority === "monitor_only" ? "monitor_only" : "assign_and_monitor";
+  const reportingAdminAuthorities: Record<string, ReportingAdminAuthority> = {};
+  for (const adminId of validReportingAdminIds) {
+    const incomingVal = data.reportingAdminAuthorities?.[adminId];
+    reportingAdminAuthorities[adminId] =
+      incomingVal === "monitor_only" || incomingVal === "assign_and_monitor"
+        ? incomingVal
+        : defaultAuth;
+  }
+
+  const reportingAdminId = validReportingAdminIds[0] ?? null;
+  const reportingAdminAuthority: ReportingAdminAuthority =
+    validReportingAdminIds.length > 0
+      ? (reportingAdminAuthorities[validReportingAdminIds[0]!] ?? defaultAuth)
+      : defaultAuth;
 
   const { hasSupabaseAdminConfig } = await import("@/integrations/supabase/client.server");
   if (hasSupabaseAdminConfig()) {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const created = await supabaseAdmin.auth.admin.createUser({
-      email,
-      password: data.password,
-      email_confirm: true,
-    });
-    if (created.error || !created.data.user) {
-      throw new Error(created.error?.message ?? "Could not create the sign-in account.");
+    try {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const created = await supabaseAdmin.auth.admin.createUser({
+        email,
+        password: data.password,
+        email_confirm: true,
+      });
+      if (!created.error && created.data.user) {
+        id = created.data.user.id;
+        await supabaseAdmin.from("profiles").insert({
+          id,
+          email,
+          username,
+          full_name: data.fullName.trim(),
+          designation: data.designation.trim() || "Team Member",
+          department: data.department.trim() || "General",
+          reporting_admin_id: reportingAdminId,
+          avatar_color: data.avatarColor,
+          active: true,
+        } as never);
+        await supabaseAdmin.from("user_roles").insert({ user_id: id, role: data.role });
+      }
+    } catch (supaErr) {
+      console.warn("[Workpulse Accounts] Non-fatal Supabase sync error on create:", supaErr);
     }
-    id = created.data.user.id;
-
-    await supabaseAdmin.from("profiles").insert({
-      id,
-      email,
-      username,
-      full_name: data.fullName.trim(),
-      designation: data.designation.trim() || "Team Member",
-      department: data.department.trim() || "General",
-      reporting_admin_id: reportingAdminId,
-      avatar_color: data.avatarColor,
-      active: true,
-    } as never);
-    await supabaseAdmin.from("user_roles").insert({ user_id: id, role: data.role });
   }
 
   const skipSchedule = Boolean(data.skipSchedule);
@@ -164,6 +215,9 @@ export async function createAccountRecord(
     department: (data.department ?? "").trim() || "General",
     role: data.role,
     reportingAdminId,
+    reportingAdminIds: validReportingAdminIds,
+    reportingAdminAuthority,
+    reportingAdminAuthorities,
     active: true,
     dailyVision: null,
     avatarColor:
@@ -190,10 +244,12 @@ export async function createAccountRecord(
   }
 
   await syncUsersToPortalState();
+  const createdPublicUser = toPublicUser(persisted);
+  publishBroadcast("user:created", { user: createdPublicUser });
 
   return {
     ok: true as const,
-    user: toPublicUser(persisted),
+    user: createdPublicUser,
   };
 }
 
@@ -229,6 +285,9 @@ export async function saveAccountRecord(
     data.password === undefined &&
     data.role === undefined &&
     data.reportingAdminId === undefined &&
+    data.reportingAdminIds === undefined &&
+    data.reportingAdminAuthority === undefined &&
+    data.reportingAdminAuthorities === undefined &&
     data.casualBalance === undefined &&
     data.sickBalance === undefined &&
     !hasPolicyChange;
@@ -244,6 +303,9 @@ export async function saveAccountRecord(
     data.password === undefined &&
     data.role === undefined &&
     data.reportingAdminId === undefined &&
+    data.reportingAdminIds === undefined &&
+    data.reportingAdminAuthority === undefined &&
+    data.reportingAdminAuthorities === undefined &&
     data.shiftStartTime === undefined &&
     data.shiftEndTime === undefined &&
     data.weekOffs === undefined &&
@@ -265,7 +327,7 @@ export async function saveAccountRecord(
       );
     }
   } else if (isSelf) {
-    await assertModuleAccess(caller.userId, caller.role, "settings_integrations", "edit");
+    // Authenticated users are always permitted to update their own profile identity & password
   } else if (onlyLeaveBalanceChange) {
     const canLeaveEdit = await hasModuleAccess(caller.userId, caller.role, "leave", "edit");
     const canUserEdit = await hasModuleAccess(
@@ -300,16 +362,34 @@ export async function saveAccountRecord(
     throw new Error("Account not found.");
   }
 
+  if (data.email !== undefined) {
+    const normalizedEmail = data.email.trim().toLowerCase();
+    if (normalizedEmail !== targetUser.email.toLowerCase()) {
+      const conflict = await db
+        .select({ id: schema.users.id })
+        .from(schema.users)
+        .where(sql`lower(${schema.users.email}) = ${normalizedEmail}`)
+        .limit(1);
+      if (conflict.length > 0 && conflict[0]?.id !== targetUser.id) {
+        throw new Error("An account with this email already exists.");
+      }
+    }
+  }
+
   if (!isSuperAdmin) {
-    if (data.role !== undefined || data.reportingAdminId !== undefined) {
-      throw new Error("Forbidden: Only a Super Admin can change roles or reporting lines.");
+    if (data.role !== undefined && data.role !== targetUser.role) {
+      throw new Error("Forbidden: Only a Super Admin can change user roles.");
     }
 
     if (!isSelf) {
       const adminPerms = isAdmin ? await getAdminPermsFromState() : [];
       const canManageUsers =
-        (isAdmin && adminPerms.includes("manage_users")) || canManageUsersOverride;
+        (isAdmin && (adminPerms.includes("manage_users") || canManageUsersOverride)) ||
+        canManageUsersOverride;
       const canApproveLeave = isAdmin && adminPerms.includes("approve_leave");
+
+      const targetPublic = toPublicUser(targetUser);
+      const reportsToCaller = isUserReportingToAdmin(targetPublic, caller.userId);
 
       const onlyBalanceOrPolicyChange =
         data.fullName === undefined &&
@@ -319,13 +399,17 @@ export async function saveAccountRecord(
         data.dailyVision === undefined &&
         data.avatarUrl === undefined &&
         data.active === undefined &&
-        data.password === undefined;
+        data.password === undefined &&
+        data.reportingAdminId === undefined &&
+        data.reportingAdminIds === undefined &&
+        data.reportingAdminAuthority === undefined &&
+        data.reportingAdminAuthorities === undefined;
 
-      const isAuthorizedMemberEdit =
+      // Admins with user_management permission can edit any Team Member profile,
+      // team assignment, multiple reporting admins, and assign-vs-monitor authorities.
+      const isAuthorizedMemberProfileEdit =
         canManageUsers &&
         targetUser.role === "member" &&
-        (targetUser.reportingAdminId === caller.userId || canManageUsersOverride) &&
-        data.password === undefined &&
         data.dailyVision === undefined &&
         data.avatarUrl === undefined;
 
@@ -333,20 +417,23 @@ export async function saveAccountRecord(
         !(
           isAdmin &&
           onlyBalanceOrPolicyChange &&
-          (canApproveLeave || canManageUsers || targetUser.reportingAdminId === caller.userId)
+          (canApproveLeave || canManageUsers || reportsToCaller)
         ) &&
-        !isAuthorizedMemberEdit
+        !isAuthorizedMemberProfileEdit
       ) {
-        if (data.active !== undefined && !isAuthorizedMemberEdit) {
-          throw new Error(
-            "Forbidden: Only a Super Admin or an authorized Admin for their direct member reports can change active status.",
-          );
-        }
-        throw new Error("Forbidden: Insufficient permissions to modify another user's account.");
+        throw new Error("Forbidden: Insufficient permissions to modify this account.");
       }
     } else {
       if (data.active !== undefined) {
-        throw new Error("Forbidden: Only a Super Admin can change account active status.");
+        throw new Error("Forbidden: Only a Super Admin or Admin can change account active status.");
+      }
+      if (
+        data.reportingAdminId !== undefined ||
+        data.reportingAdminIds !== undefined ||
+        data.reportingAdminAuthority !== undefined ||
+        data.reportingAdminAuthorities !== undefined
+      ) {
+        throw new Error("Forbidden: You cannot modify your own reporting line or authority.");
       }
       if (data.casualBalance !== undefined || data.sickBalance !== undefined || hasPolicyChange) {
         throw new Error(
@@ -363,7 +450,76 @@ export async function saveAccountRecord(
   if (data.department !== undefined) dbPatch.department = data.department.trim();
   if (data.dailyVision !== undefined) dbPatch.dailyVision = data.dailyVision;
   if (data.avatarUrl !== undefined) dbPatch.avatarUrl = data.avatarUrl;
-  if (data.reportingAdminId !== undefined) dbPatch.reportingAdminId = data.reportingAdminId;
+
+  const targetPublicForReporting = toPublicUser(targetUser);
+  const effectiveNextRole: Role =
+    data.role !== undefined && isSuperAdmin ? data.role : (targetUser.role as Role) || "member";
+  const hasReportingUpdate =
+    data.reportingAdminIds !== undefined ||
+    data.reportingAdminId !== undefined ||
+    data.reportingAdminAuthorities !== undefined ||
+    data.reportingAdminAuthority !== undefined ||
+    (data.role !== undefined && isSuperAdmin && data.role === "super_admin");
+
+  if (hasReportingUpdate) {
+    let nextIds = getUserReportingAdminIds(targetPublicForReporting);
+    if (!canRoleHaveReportingAdmins(effectiveNextRole)) {
+      nextIds = [];
+    } else if (data.reportingAdminIds !== undefined) {
+      nextIds = Array.from(
+        new Set(
+          data.reportingAdminIds
+            .map((x) => x.trim())
+            .filter((x) => x.length > 0 && x !== targetUser.id),
+        ),
+      );
+    } else if (data.reportingAdminId !== undefined) {
+      const single = data.reportingAdminId?.trim() || "";
+      nextIds = single && single !== targetUser.id ? [single] : [];
+    }
+
+    if (nextIds.length > 0) {
+      const candidateAdmins = await db
+        .select({ id: schema.users.id, role: schema.users.role })
+        .from(schema.users);
+      const validAdminSet = new Set(
+        candidateAdmins
+          .filter((u) => (u.role === "admin" || u.role === "super_admin") && u.id !== targetUser.id)
+          .map((u) => u.id),
+      );
+      nextIds = nextIds.filter((aid) => validAdminSet.has(aid));
+    }
+
+    const fallbackAuthority: ReportingAdminAuthority =
+      data.reportingAdminAuthority ??
+      targetPublicForReporting.reportingAdminAuthority ??
+      "assign_and_monitor";
+    const nextAuthorities: Record<string, ReportingAdminAuthority> = {};
+    for (const adminId of nextIds) {
+      const fromMap = data.reportingAdminAuthorities?.[adminId];
+      if (fromMap === "monitor_only" || fromMap === "assign_and_monitor") {
+        nextAuthorities[adminId] = fromMap;
+      } else if (
+        data.reportingAdminAuthority !== undefined &&
+        data.reportingAdminAuthorities === undefined
+      ) {
+        nextAuthorities[adminId] = data.reportingAdminAuthority;
+      } else {
+        nextAuthorities[adminId] = getReportingAuthorityForAdmin(targetPublicForReporting, adminId);
+      }
+    }
+
+    dbPatch.reportingAdminIds = nextIds;
+    dbPatch.reportingAdminId = nextIds[0] ?? null;
+    dbPatch.reportingAdminAuthorities = nextAuthorities;
+    dbPatch.reportingAdminAuthority =
+      nextIds.length > 0
+        ? nextIds.every((id) => nextAuthorities[id] === "monitor_only")
+          ? "monitor_only"
+          : (nextAuthorities[nextIds[0]!] ?? fallbackAuthority)
+        : fallbackAuthority;
+  }
+
   if (data.casualBalance !== undefined) dbPatch.casualBalance = data.casualBalance;
   if (data.sickBalance !== undefined) dbPatch.sickBalance = data.sickBalance;
   if (data.shiftStartTime !== undefined) dbPatch.shiftStartTime = data.shiftStartTime;
@@ -374,7 +530,7 @@ export async function saveAccountRecord(
   if (data.workMode !== undefined) dbPatch.workMode = data.workMode;
   if (data.geoFenceMandatory !== undefined) dbPatch.geoFenceMandatory = data.geoFenceMandatory;
   if (data.active !== undefined) dbPatch.active = data.active;
-  if (data.role !== undefined) dbPatch.role = data.role;
+  if (data.role !== undefined && isSuperAdmin) dbPatch.role = data.role;
   if (data.password !== undefined) dbPatch.password = hashPassword(data.password);
 
   if (Object.keys(dbPatch).length > 0) {
@@ -384,35 +540,39 @@ export async function saveAccountRecord(
 
   const { hasSupabaseAdminConfig } = await import("@/integrations/supabase/client.server");
   if (hasSupabaseAdminConfig()) {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const patch: Record<string, unknown> = {};
-    if (data.fullName !== undefined) patch["full_name"] = data.fullName.trim();
-    if (data.email !== undefined) patch["email"] = data.email.trim().toLowerCase();
-    if (data.designation !== undefined) patch["designation"] = data.designation.trim();
-    if (data.department !== undefined) patch["department"] = data.department.trim();
-    if (data.dailyVision !== undefined) patch["daily_vision"] = data.dailyVision;
-    if (data.avatarUrl !== undefined) patch["avatar_url"] = data.avatarUrl;
-    if (data.reportingAdminId !== undefined) patch["reporting_admin_id"] = data.reportingAdminId;
-    if (data.casualBalance !== undefined) patch["casual_balance"] = data.casualBalance;
-    if (data.sickBalance !== undefined) patch["sick_balance"] = data.sickBalance;
-    if (data.active !== undefined) patch["active"] = data.active;
+    try {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const patch: Record<string, unknown> = {};
+      if (data.fullName !== undefined) patch["full_name"] = data.fullName.trim();
+      if (data.email !== undefined) patch["email"] = data.email.trim().toLowerCase();
+      if (data.designation !== undefined) patch["designation"] = data.designation.trim();
+      if (data.department !== undefined) patch["department"] = data.department.trim();
+      if (data.dailyVision !== undefined) patch["daily_vision"] = data.dailyVision;
+      if (data.avatarUrl !== undefined) patch["avatar_url"] = data.avatarUrl;
+      if (data.reportingAdminId !== undefined) patch["reporting_admin_id"] = data.reportingAdminId;
+      if (data.casualBalance !== undefined) patch["casual_balance"] = data.casualBalance;
+      if (data.sickBalance !== undefined) patch["sick_balance"] = data.sickBalance;
+      if (data.active !== undefined) patch["active"] = data.active;
 
-    if (Object.keys(patch).length > 0) {
-      patch["updated_at"] = new Date().toISOString();
-      await supabaseAdmin
-        .from("profiles")
-        .update(patch as never)
-        .eq("id", data.userId);
-    }
-    if (data.role) {
-      await supabaseAdmin.from("user_roles").delete().eq("user_id", data.userId);
-      await supabaseAdmin.from("user_roles").insert({ user_id: data.userId, role: data.role });
-    }
-    if (data.password) {
-      await supabaseAdmin.auth.admin.updateUserById(data.userId, {
-        password: data.password,
-        ...(data.email !== undefined ? { email: data.email.trim().toLowerCase() } : {}),
-      });
+      if (Object.keys(patch).length > 0) {
+        patch["updated_at"] = new Date().toISOString();
+        await supabaseAdmin
+          .from("profiles")
+          .update(patch as never)
+          .eq("id", data.userId);
+      }
+      if (data.role && isSuperAdmin) {
+        await supabaseAdmin.from("user_roles").delete().eq("user_id", data.userId);
+        await supabaseAdmin.from("user_roles").insert({ user_id: data.userId, role: data.role });
+      }
+      if (data.password) {
+        await supabaseAdmin.auth.admin.updateUserById(data.userId, {
+          password: data.password,
+          ...(data.email !== undefined ? { email: data.email.trim().toLowerCase() } : {}),
+        });
+      }
+    } catch (supaErr) {
+      console.warn("[Workpulse Accounts] Non-fatal Supabase sync error on save:", supaErr);
     }
   }
 
@@ -422,9 +582,14 @@ export async function saveAccountRecord(
     .where(eq(schema.users.id, data.userId))
     .limit(1);
 
+  const updatedPublicUser = refreshed[0] ? toPublicUser(refreshed[0]) : undefined;
+  if (updatedPublicUser) {
+    publishBroadcast("user:updated", { user: updatedPublicUser });
+  }
+
   return {
     ok: true as const,
-    ...(refreshed[0] ? { user: toPublicUser(refreshed[0]) } : {}),
+    ...(updatedPublicUser ? { user: updatedPublicUser } : {}),
   };
 }
 
@@ -460,7 +625,10 @@ export async function deleteAccountRecord(
     if (!adminPerms.includes("manage_users")) {
       throw new Error("Forbidden: You do not have permission to delete team accounts.");
     }
-    if (targetUser.role !== "member" || targetUser.reportingAdminId !== caller.userId) {
+    if (
+      targetUser.role !== "member" ||
+      !isUserReportingToAdmin(toPublicUser(targetUser), caller.userId)
+    ) {
       throw new Error(
         "Forbidden: Admins can only delete Team Member accounts that report directly to them.",
       );
@@ -470,19 +638,36 @@ export async function deleteAccountRecord(
   }
 
   await db.delete(schema.users).where(eq(schema.users.id, data.userId));
-  await db
-    .update(schema.users)
-    .set({ reportingAdminId: null })
-    .where(eq(schema.users.reportingAdminId, data.userId));
+  const remainingUsers = await db.select().from(schema.users);
+  for (const row of remainingUsers) {
+    const pub = toPublicUser(row);
+    const currentIds = getUserReportingAdminIds(pub);
+    if (currentIds.includes(data.userId) || row.reportingAdminId === data.userId) {
+      const nextIds = currentIds.filter((x) => x !== data.userId);
+      const nextAuthorities: Record<string, ReportingAdminAuthority> = {};
+      for (const id of nextIds) {
+        nextAuthorities[id] = getReportingAuthorityForAdmin(pub, id);
+      }
+      await db
+        .update(schema.users)
+        .set({
+          reportingAdminId: nextIds[0] ?? null,
+          reportingAdminIds: nextIds,
+          reportingAdminAuthorities: nextAuthorities,
+        })
+        .where(eq(schema.users.id, row.id));
+    }
+  }
 
   await syncUsersToPortalState();
+  publishBroadcast("user:deleted", { userId: data.userId });
 
   const { hasSupabaseAdminConfig } = await import("@/integrations/supabase/client.server");
   if (hasSupabaseAdminConfig()) {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    await supabaseAdmin.from("user_roles").delete().eq("user_id", data.userId);
-    await supabaseAdmin.from("profiles").delete().eq("id", data.userId);
     try {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      await supabaseAdmin.from("user_roles").delete().eq("user_id", data.userId);
+      await supabaseAdmin.from("profiles").delete().eq("id", data.userId);
       await supabaseAdmin.auth.admin.deleteUser(data.userId);
     } catch {
       /* ignore if missing in Supabase Auth */

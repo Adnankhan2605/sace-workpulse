@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   Mail,
+  Pencil,
   Plane,
   Plus,
   RefreshCw,
@@ -35,9 +36,13 @@ import {
 } from "@/components/app-shell";
 import {
   EditUserPolicyDialog,
+  EditUserProfileDialog,
+  ReportingAuthorityBadge,
   UserPolicyBadge,
   type EditablePolicyUser,
+  type EditableProfileUser,
 } from "@/components/user-account-dialogs";
+import { LiveAttendanceMonitor } from "@/components/live-attendance-monitor";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -92,6 +97,7 @@ import {
   type OwnerTodayAttendanceState,
 } from "@/lib/owner.schemas";
 import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getDisplayAuthorityBadgeValue, getUserReportingAdminIds } from "@/lib/reporting";
 import { useApp } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
@@ -373,7 +379,7 @@ const EMPTY_INITIATIVE_FORM: InitiativeFormState = {
 };
 
 function OwnerDashboardPage() {
-  const { me, canViewModule, canEditModule } = useApp();
+  const { state, me, canViewModule, canEditModule } = useApp();
   const canViewOwner = canViewModule("owner_dashboard") || canViewModule("companies_initiatives");
   const canEditCompanies = canEditModule("companies_initiatives");
   const canEditUserManagement = canEditModule("user_management");
@@ -416,6 +422,9 @@ function OwnerDashboardPage() {
   const [policyEditEmployee, setPolicyEditEmployee] = React.useState<EditablePolicyUser | null>(
     null,
   );
+  const [profileEditEmployee, setProfileEditEmployee] = React.useState<EditableProfileUser | null>(
+    null,
+  );
 
   const loadAnalytics = React.useCallback(async (isRefresh = false) => {
     if (isRefresh) {
@@ -446,6 +455,40 @@ function OwnerDashboardPage() {
       setLoading(false);
     }
   }, [canViewOwner, loadAnalytics]);
+
+  React.useEffect(() => {
+    if (!canViewOwner || typeof window === "undefined") return;
+    const handleRefreshEvent = () => {
+      void loadAnalytics(true);
+    };
+    window.addEventListener("workpulse:user-updated", handleRefreshEvent);
+    window.addEventListener("workpulse:portal-updated", handleRefreshEvent);
+    return () => {
+      window.removeEventListener("workpulse:user-updated", handleRefreshEvent);
+      window.removeEventListener("workpulse:portal-updated", handleRefreshEvent);
+    };
+  }, [canViewOwner, loadAnalytics]);
+
+  const toEditableProfileUser = React.useCallback(
+    (emp: OwnerEmployeeAnalytics): EditableProfileUser => {
+      const matched = state.users.find((u) => u.id === emp.id);
+      if (matched) return matched;
+      return {
+        id: emp.id,
+        fullName: emp.fullName,
+        email: emp.email,
+        designation: emp.designation,
+        department: emp.department,
+        role: emp.role,
+        reportingAdminId: emp.reportingAdminId ?? null,
+        reportingAdminIds: emp.reportingAdminIds ?? [],
+        reportingAdminAuthority: emp.reportingAdminAuthority ?? "assign_and_monitor",
+        reportingAdminAuthorities: emp.reportingAdminAuthorities ?? {},
+        active: emp.active,
+      };
+    },
+    [state.users],
+  );
 
   const employees = React.useMemo(() => data?.employees ?? [], [data?.employees]);
   const companies = React.useMemo(() => data?.companies ?? [], [data?.companies]);
@@ -917,6 +960,11 @@ function OwnerDashboardPage() {
               </CardContent>
             </Card>
           </section>
+
+          <LiveAttendanceMonitor
+            employees={employees}
+            onSelectEmployee={(uid) => setSelectedEmployeeId(uid)}
+          />
 
           {/* 2. COMPANIES & INITIATIVES MANAGEMENT SECTION */}
           <section aria-label="Companies and Initiatives" className="grid gap-6 xl:grid-cols-12">
@@ -1546,93 +1594,133 @@ function OwnerDashboardPage() {
                               <th className="px-3 py-3 text-right">Tasks Done</th>
                               <th className="px-3 py-3 text-right">Overdue</th>
                               <th className="px-3 py-3 text-right">EODs</th>
+                              {canEditUserManagement && (
+                                <th className="px-3 py-3 text-right">Actions</th>
+                              )}
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-border/60">
-                            {filteredEmployees.map((emp) => (
-                              <tr
-                                key={emp.id}
-                                onClick={() => setSelectedEmployeeId(emp.id)}
-                                className="cursor-pointer transition-colors hover:bg-muted/35"
-                              >
-                                <td className="px-4 py-3">
-                                  <div className="flex items-center gap-3">
-                                    <Initials
-                                      name={emp.fullName}
-                                      color={emp.avatarColor}
-                                      src={emp.avatarUrl}
-                                      size={34}
-                                    />
-                                    <div className="min-w-0">
-                                      <div className="flex items-center gap-2">
-                                        <p className="font-semibold text-foreground truncate">
-                                          {emp.fullName}
+                            {filteredEmployees.map((emp) => {
+                              const liveUser = state.users.find((u) => u.id === emp.id);
+                              return (
+                                <tr
+                                  key={emp.id}
+                                  onClick={() => setSelectedEmployeeId(emp.id)}
+                                  className="cursor-pointer transition-colors hover:bg-muted/35"
+                                >
+                                  <td className="px-4 py-3">
+                                    <div className="flex items-center gap-3">
+                                      <Initials
+                                        name={emp.fullName}
+                                        color={emp.avatarColor}
+                                        src={liveUser?.avatarUrl ?? emp.avatarUrl}
+                                        size={34}
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <p className="font-semibold text-foreground truncate">
+                                            {liveUser?.fullName ?? emp.fullName}
+                                          </p>
+                                          {!emp.active && (
+                                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                              Inactive
+                                            </span>
+                                          )}
+                                          {(emp.role === "member" ||
+                                            (emp.role === "admin" &&
+                                              getUserReportingAdminIds(liveUser ?? emp).length >
+                                                0)) && (
+                                            <ReportingAuthorityBadge
+                                              authority={getDisplayAuthorityBadgeValue(
+                                                liveUser ?? emp,
+                                                me,
+                                              )}
+                                            />
+                                          )}
+                                        </div>
+                                        <p className="text-xs text-muted-foreground truncate">
+                                          {liveUser?.designation ?? emp.designation} ·{" "}
+                                          {liveUser?.department ?? emp.department}
                                         </p>
-                                        {!emp.active && (
-                                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                                            Inactive
-                                          </span>
-                                        )}
                                       </div>
-                                      <p className="text-xs text-muted-foreground truncate">
-                                        {emp.designation} · {emp.department}
-                                      </p>
                                     </div>
-                                  </div>
-                                </td>
-                                <td className="px-3 py-3">
-                                  <UserPolicyBadge user={emp} />
-                                </td>
-                                <td className="px-3 py-3">
-                                  <LivePresenceBadge
-                                    status={emp.liveStatus}
-                                    expired={emp.liveExpired}
-                                  />
-                                </td>
-                                <td className="px-3 py-3">
-                                  <div className="space-y-0.5">
-                                    <TodayAttendanceBadge state={emp.todayAttendanceStatus} />
-                                    {emp.todayPunchIn && (
-                                      <p className="text-[11px] text-muted-foreground tabular-nums">
-                                        In {fmtTime(emp.todayPunchIn)}
-                                        {emp.todayLateMinutes > 0
-                                          ? ` (+${emp.todayLateMinutes}m)`
-                                          : ""}
-                                      </p>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="px-3 py-3 text-right font-medium text-foreground tabular-nums">
-                                  {emp.attendanceRatePct}%
-                                </td>
-                                <td className="px-3 py-3 text-right text-foreground tabular-nums">
-                                  <strong className="font-semibold">{emp.tasksCompleted}</strong>
-                                  <span className="text-muted-foreground"> / {emp.tasksTotal}</span>
-                                </td>
-                                <td className="px-3 py-3 text-right tabular-nums">
-                                  <span
-                                    className={cn(
-                                      "font-semibold",
-                                      emp.tasksOverdue > 0
-                                        ? "text-rose-600"
-                                        : "text-muted-foreground",
-                                    )}
-                                  >
-                                    {emp.tasksOverdue}
-                                  </span>
-                                </td>
-                                <td className="px-3 py-3 text-right tabular-nums">
-                                  <span className="font-medium text-foreground">
-                                    {emp.eodsSubmittedTotal}
-                                  </span>
-                                  {emp.eodSubmittedToday && (
-                                    <span className="ml-1.5 inline-block rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                      Today
+                                  </td>
+                                  <td className="px-3 py-3">
+                                    <UserPolicyBadge user={emp} />
+                                  </td>
+                                  <td className="px-3 py-3">
+                                    <LivePresenceBadge
+                                      status={emp.liveStatus}
+                                      expired={emp.liveExpired}
+                                    />
+                                  </td>
+                                  <td className="px-3 py-3">
+                                    <div className="space-y-0.5">
+                                      <TodayAttendanceBadge state={emp.todayAttendanceStatus} />
+                                      {emp.todayPunchIn && (
+                                        <p className="text-[11px] text-muted-foreground tabular-nums">
+                                          In {fmtTime(emp.todayPunchIn)}
+                                          {emp.todayLateMinutes > 0
+                                            ? ` (+${emp.todayLateMinutes}m)`
+                                            : ""}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-3 text-right font-medium text-foreground tabular-nums">
+                                    {emp.attendanceRatePct}%
+                                  </td>
+                                  <td className="px-3 py-3 text-right text-foreground tabular-nums">
+                                    <strong className="font-semibold">{emp.tasksCompleted}</strong>
+                                    <span className="text-muted-foreground">
+                                      {" "}
+                                      / {emp.tasksTotal}
                                     </span>
+                                  </td>
+                                  <td className="px-3 py-3 text-right tabular-nums">
+                                    <span
+                                      className={cn(
+                                        "font-semibold",
+                                        emp.tasksOverdue > 0
+                                          ? "text-rose-600"
+                                          : "text-muted-foreground",
+                                      )}
+                                    >
+                                      {emp.tasksOverdue}
+                                    </span>
+                                  </td>
+                                  <td className="px-3 py-3 text-right tabular-nums">
+                                    <span className="font-medium text-foreground">
+                                      {emp.eodsSubmittedTotal}
+                                    </span>
+                                    {emp.eodSubmittedToday && (
+                                      <span className="ml-1.5 inline-block rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                        Today
+                                      </span>
+                                    )}
+                                  </td>
+                                  {canEditUserManagement && (
+                                    <td
+                                      className="px-3 py-3 text-right"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() =>
+                                          setProfileEditEmployee(toEditableProfileUser(emp))
+                                        }
+                                        className="h-7 gap-1 px-2 text-xs"
+                                      >
+                                        <Pencil className="h-3 w-3 text-[#5B00A3]" />
+                                        Edit Profile
+                                      </Button>
+                                    </td>
                                   )}
-                                </td>
-                              </tr>
-                            ))}
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -2042,12 +2130,42 @@ function OwnerDashboardPage() {
                           <Mail className="h-3.5 w-3.5" />
                           {selectedEmployee.email}
                         </span>
-                        {selectedEmployee.reportingAdminName && (
-                          <span className="inline-flex items-center gap-1">
-                            <ShieldCheck className="h-3.5 w-3.5" />
-                            Reports to {selectedEmployee.reportingAdminName}
-                          </span>
-                        )}
+                        {(() => {
+                          const liveEmp = state.users.find((u) => u.id === selectedEmployee.id);
+                          const reportingIds = getUserReportingAdminIds(
+                            liveEmp ?? selectedEmployee,
+                          );
+                          const reportingNames =
+                            reportingIds.length > 0
+                              ? reportingIds.map(
+                                  (id) => state.users.find((u) => u.id === id)?.fullName ?? id,
+                                )
+                              : selectedEmployee.reportingAdminNames.length > 0
+                                ? selectedEmployee.reportingAdminNames
+                                : selectedEmployee.reportingAdminName
+                                  ? [selectedEmployee.reportingAdminName]
+                                  : [];
+                          return (
+                            <>
+                              {reportingNames.length > 0 && (
+                                <span className="inline-flex items-center gap-1">
+                                  <ShieldCheck className="h-3.5 w-3.5" />
+                                  Reports to {reportingNames.join(", ")}
+                                </span>
+                              )}
+                              {(selectedEmployee.role === "member" ||
+                                (selectedEmployee.role === "admin" && reportingIds.length > 0)) && (
+                                <ReportingAuthorityBadge
+                                  authority={getDisplayAuthorityBadgeValue(
+                                    liveEmp ?? selectedEmployee,
+                                    me,
+                                  )}
+                                  className="border-white/25 bg-white/15 text-white"
+                                />
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -2114,17 +2232,33 @@ function OwnerDashboardPage() {
                       </p>
                       <UserPolicyBadge user={selectedEmployee} />
                     </div>
-                    {canEditUserManagement && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setPolicyEditEmployee(selectedEmployee)}
-                        className="h-8 gap-1.5 text-xs"
-                      >
-                        <Edit3 className="h-3.5 w-3.5 text-[#5B00A3]" />
-                        Edit Schedule & Policy
-                      </Button>
+                    {(canEditUserManagement || me?.id === selectedEmployee.id) && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            setProfileEditEmployee(toEditableProfileUser(selectedEmployee))
+                          }
+                          className="h-8 gap-1.5 text-xs"
+                        >
+                          <Pencil className="h-3.5 w-3.5 text-[#5B00A3]" />
+                          Edit Profile
+                        </Button>
+                        {canEditUserManagement && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setPolicyEditEmployee(selectedEmployee)}
+                            className="h-8 gap-1.5 text-xs"
+                          >
+                            <Edit3 className="h-3.5 w-3.5 text-[#5B00A3]" />
+                            Edit Schedule & Policy
+                          </Button>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -2356,6 +2490,17 @@ function OwnerDashboardPage() {
         open={Boolean(policyEditEmployee)}
         onOpenChange={(open) => {
           if (!open) setPolicyEditEmployee(null);
+        }}
+        onSaved={() => {
+          void loadAnalytics(true);
+        }}
+      />
+
+      <EditUserProfileDialog
+        user={profileEditEmployee}
+        open={Boolean(profileEditEmployee)}
+        onOpenChange={(open) => {
+          if (!open) setProfileEditEmployee(null);
         }}
         onSaved={() => {
           void loadAnalytics(true);

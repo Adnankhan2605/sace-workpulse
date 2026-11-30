@@ -1,6 +1,7 @@
 import { createMiddleware } from "@tanstack/react-start";
 
 export const PORTAL_SESSION_STORAGE_KEY = "sace_portal_session_token";
+export const WORKPULSE_TOKEN_STORAGE_KEY = "workpulse_token";
 
 let inMemorySessionToken: string | null = null;
 
@@ -8,9 +9,24 @@ export function getClientSessionToken(): string | null {
   if (inMemorySessionToken) return inMemorySessionToken;
   if (typeof window === "undefined") return null;
   try {
+    const localStored = window.localStorage.getItem(WORKPULSE_TOKEN_STORAGE_KEY);
+    if (localStored) {
+      inMemorySessionToken = localStored;
+      try {
+        window.sessionStorage.setItem(PORTAL_SESSION_STORAGE_KEY, localStored);
+      } catch {
+        /* ignore sessionStorage sync error */
+      }
+      return localStored;
+    }
     const stored = window.sessionStorage.getItem(PORTAL_SESSION_STORAGE_KEY);
     if (stored) {
       inMemorySessionToken = stored;
+      try {
+        window.localStorage.setItem(WORKPULSE_TOKEN_STORAGE_KEY, stored);
+      } catch {
+        /* ignore localStorage sync error */
+      }
       return stored;
     }
   } catch {
@@ -24,8 +40,10 @@ export function setClientSessionToken(token: string | null): void {
   if (typeof window === "undefined") return;
   try {
     if (token) {
+      window.localStorage.setItem(WORKPULSE_TOKEN_STORAGE_KEY, token);
       window.sessionStorage.setItem(PORTAL_SESSION_STORAGE_KEY, token);
     } else {
+      window.localStorage.removeItem(WORKPULSE_TOKEN_STORAGE_KEY);
       window.sessionStorage.removeItem(PORTAL_SESSION_STORAGE_KEY);
     }
   } catch {

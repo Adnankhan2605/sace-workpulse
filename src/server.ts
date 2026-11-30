@@ -107,6 +107,7 @@ function withSecurityHeaders(response: Response): Response {
         "font-src 'self' https://fonts.gstatic.com data:",
         "img-src 'self' data: blob: https:",
         "media-src 'self' blob: data:",
+        "frame-src 'self' blob:",
         "connect-src 'self' https://*.supabase.co https://generativelanguage.googleapis.com",
         "object-src 'none'",
         "base-uri 'self'",
@@ -117,6 +118,36 @@ function withSecurityHeaders(response: Response): Response {
     status: response.status,
     statusText: response.statusText,
     headers,
+  });
+}
+
+async function handleManualPdfApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/manual/pdf" && url.pathname !== "/Workpulse-User-Manual.pdf") {
+    return null;
+  }
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(JSON.stringify({ ok: false, error: "Method not allowed." }), {
+      status: 405,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+
+  const { buildWorkpulseManualBytes } = await import("./lib/workpulse-manual.ts");
+  const pdfBytes = new Uint8Array(buildWorkpulseManualBytes());
+  const isDownload = url.searchParams.get("download") === "1";
+  const disposition = isDownload
+    ? 'attachment; filename="Workpulse-User-Manual.pdf"'
+    : 'inline; filename="Workpulse-User-Manual.pdf"';
+
+  return new Response(request.method === "HEAD" ? null : pdfBytes, {
+    status: 200,
+    headers: {
+      "content-type": "application/pdf",
+      "content-disposition": disposition,
+      "content-length": String(pdfBytes.byteLength),
+      "cache-control": "no-store",
+    },
   });
 }
 
@@ -236,6 +267,244 @@ async function handleMessagesUploadApi(request: Request): Promise<Response | nul
   return null;
 }
 
+async function handleRealtimeApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/realtime/stream") {
+    return null;
+  }
+
+  if (request.method !== "GET") {
+    return new Response(JSON.stringify({ ok: false, error: "Method not allowed." }), {
+      status: 405,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return new Response(
+      JSON.stringify({ ok: false, error: "PostgreSQL DATABASE_URL is not configured." }),
+      {
+        status: 503,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      },
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+      status: 401,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+
+  const { subscribeUserRealtime } = await import("./lib/realtime.server.ts");
+  const encoder = new TextEncoder();
+  let cleanup: (() => void) | undefined;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false;
+
+      const sendChunk = (raw: string) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(raw));
+        } catch {
+          closeStream();
+        }
+      };
+
+      const sendEvent = (eventName: string, data: unknown) => {
+        sendChunk(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const unsubscribe = subscribeUserRealtime(auth.userId, sendEvent);
+      const keepAliveTimer = setInterval(() => {
+        sendChunk(": ping\n\n");
+      }, 25_000);
+
+      const closeStream = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(keepAliveTimer);
+        unsubscribe();
+        try {
+          controller.close();
+        } catch {
+          /* already closed */
+        }
+      };
+
+      cleanup = closeStream;
+
+      if (request.signal) {
+        if (request.signal.aborted) {
+          closeStream();
+          return;
+        }
+        request.signal.addEventListener("abort", closeStream, { once: true });
+      }
+
+      sendEvent("ready", { ok: true, userId: auth.userId, at: new Date().toISOString() });
+    },
+    cancel() {
+      cleanup?.();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+async function handleMessagesApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const isMessagesRoot = path === "/api/messages";
+  const isMessagesRead = path === "/api/messages/read";
+  const isConvsRoot = path === "/api/conversations";
+  const convMemberMatch = path.match(/^\/api\/conversations\/([^/]+)\/members$/);
+
+  if (!isMessagesRoot && !isMessagesRead && !isConvsRoot && !convMemberMatch) {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  if (request.method !== "GET") {
+    const originHeader = request.headers.get("origin");
+    const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
+    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    if (originHeader && hostHeader && !hasSessionHeader) {
+      try {
+        if (new URL(originHeader).host !== hostHeader) {
+          return json({ ok: false, error: "Forbidden: Cross-origin request rejected." }, 403);
+        }
+      } catch {
+        return json({ ok: false, error: "Forbidden: Invalid origin header." }, 403);
+      }
+    }
+  }
+
+  try {
+    const caller = { userId: auth.userId, role: auth.role };
+
+    if (isMessagesRoot && request.method === "GET") {
+      const { assertModuleAccess } = await import("./lib/permissions.server.ts");
+      await assertModuleAccess(auth.userId, auth.role, "messages_tickets", "view");
+      const { listConversationsAndMessagesForUser } = await import("./lib/messages.server.ts");
+      const data = await listConversationsAndMessagesForUser(auth.userId);
+      return json({ ok: true, ...data }, 200);
+    }
+
+    if (isMessagesRoot && request.method === "POST") {
+      const payload = await request.json();
+      const { sendMessageRecord } = await import("./lib/messages.server.ts");
+      const result = await sendMessageRecord(caller, payload);
+      return json(result, 201);
+    }
+
+    if (isMessagesRead && request.method === "POST") {
+      const payload = await request.json();
+      const { markMessagesReadRecord } = await import("./lib/messages.server.ts");
+      const result = await markMessagesReadRecord(caller, payload);
+      return json(result, 200);
+    }
+
+    if (isConvsRoot && request.method === "POST") {
+      const payload = (await request.json()) as { kind?: unknown };
+      const kind = payload?.kind;
+      if (kind === "direct") {
+        const { startDirectConversationRecord } = await import("./lib/messages.server.ts");
+        const result = await startDirectConversationRecord(caller, payload);
+        return json(result, result.existed ? 200 : 201);
+      }
+      if (kind === "group") {
+        const { createGroupChannelRecord } = await import("./lib/messages.server.ts");
+        const result = await createGroupChannelRecord(caller, payload);
+        return json(result, 201);
+      }
+      if (kind === "announcement") {
+        const { createAnnouncementRecord } = await import("./lib/messages.server.ts");
+        const result = await createAnnouncementRecord(caller, payload);
+        return json(result, 201);
+      }
+      return json({ ok: false, error: "Unsupported conversation kind." }, 400);
+    }
+
+    if (convMemberMatch && request.method === "POST") {
+      const conversationId = decodeURIComponent(convMemberMatch[1] ?? "").trim();
+      const payload = (await request.json()) as Record<string, unknown>;
+      const { addChannelMemberRecord } = await import("./lib/messages.server.ts");
+      const result = await addChannelMemberRecord(caller, {
+        ...(payload && typeof payload === "object" ? payload : {}),
+        conversationId,
+      });
+      return json(result, 200);
+    }
+
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  } catch (err) {
+    console.error("[Messages API Error]", err);
+    let message = err instanceof Error ? err.message : "Messaging request failed.";
+    if (
+      err &&
+      typeof err === "object" &&
+      "issues" in err &&
+      Array.isArray((err as { issues?: Array<{ message?: string }> }).issues)
+    ) {
+      const firstIssue = (err as { issues: Array<{ message?: string }> }).issues[0];
+      if (firstIssue?.message) {
+        message = firstIssue.message;
+      }
+    }
+    const lower = message.toLowerCase();
+    const status = message.startsWith("Forbidden:")
+      ? 403
+      : lower.includes("not found")
+        ? 404
+        : lower.includes("too many requests")
+          ? 429
+          : message.startsWith("Database error:")
+            ? 503
+            : 400;
+    return json({ ok: false, error: message }, status);
+  }
+}
+
 async function handleMomApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -349,6 +618,8 @@ async function handleMomApi(request: Request): Promise<Response | null> {
       const payload = await request.json();
       const { saveMomDocumentRecord } = await import("./lib/mom.server.ts");
       const result = await saveMomDocumentRecord(auth.userId, auth.role, payload);
+      const { publishBroadcast } = await import("./lib/realtime.server.ts");
+      publishBroadcast("portal:updated", { actorId: auth.userId, areas: ["mom"] });
       return json(result, 200);
     }
 
@@ -356,6 +627,8 @@ async function handleMomApi(request: Request): Promise<Response | null> {
       const docId = path.slice("/api/mom/documents/".length);
       const { deleteMomDocumentRecord } = await import("./lib/mom.server.ts");
       const result = await deleteMomDocumentRecord(auth.userId, auth.role, docId);
+      const { publishBroadcast } = await import("./lib/realtime.server.ts");
+      publishBroadcast("portal:updated", { actorId: auth.userId, areas: ["mom"] });
       return json(result, 200);
     }
 
@@ -560,6 +833,145 @@ async function handleUsersApi(request: Request): Promise<Response | null> {
             : 400;
     return json({ ok: false, error: message }, status);
   }
+}
+
+async function handleProfileApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/profile") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  if (request.method === "GET") {
+    return json({ ok: true, user: auth.user }, 200);
+  }
+
+  if (request.method !== "PUT" && request.method !== "PATCH") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
+  const originHeader = request.headers.get("origin");
+  const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
+  const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+  if (originHeader && hostHeader && !hasSessionHeader) {
+    try {
+      if (new URL(originHeader).host !== hostHeader) {
+        return json({ ok: false, error: "Forbidden: Cross-origin request rejected." }, 403);
+      }
+    } catch {
+      return json({ ok: false, error: "Forbidden: Invalid origin header." }, 403);
+    }
+  }
+
+  try {
+    const rawBody = (await request.json()) as Record<string, unknown>;
+    const { saveAccountRecord } = await import("./lib/accounts.server.ts");
+    const result = await saveAccountRecord(
+      { userId: auth.userId, role: auth.role },
+      { ...(rawBody && typeof rawBody === "object" ? rawBody : {}), userId: auth.userId },
+    );
+    return json(result, 200);
+  } catch (err) {
+    let message = err instanceof Error ? err.message : "Profile update failed.";
+    if (
+      err &&
+      typeof err === "object" &&
+      "issues" in err &&
+      Array.isArray((err as { issues?: Array<{ message?: string }> }).issues)
+    ) {
+      const firstIssue = (err as { issues: Array<{ message?: string }> }).issues[0];
+      if (firstIssue?.message) {
+        message = firstIssue.message;
+      }
+    }
+    const status = message.startsWith("Forbidden:")
+      ? 403
+      : message.toLowerCase().includes("not found")
+        ? 404
+        : message.toLowerCase().includes("already exists")
+          ? 409
+          : message.startsWith("Database error:")
+            ? 503
+            : 400;
+    return json({ ok: false, error: message }, status);
+  }
+}
+
+async function handleAttendanceStatusApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/attendance/status") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "GET") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest, touchUserLastActive, getAttendanceStatusForUser } =
+    await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  const [, attendanceStatus] = await Promise.all([
+    touchUserLastActive(auth.userId),
+    getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+  ]);
+
+  return json(
+    {
+      ok: true,
+      activePunchIn: attendanceStatus.activePunchIn,
+      todayRecord: attendanceStatus.todayRecord,
+    },
+    200,
+  );
 }
 
 async function handleLeaveEmailDecisionApi(request: Request): Promise<Response | null> {
@@ -912,6 +1324,8 @@ async function handlePermissionsApi(request: Request): Promise<Response | null> 
       const payload = await request.json();
       const { savePermissionsUpdate } = await import("./lib/permissions.server.ts");
       const data = await savePermissionsUpdate({ userId: auth.userId, role: auth.role }, payload);
+      const { publishBroadcast } = await import("./lib/realtime.server.ts");
+      publishBroadcast("portal:updated", { actorId: auth.userId, areas: ["permissions"] });
       return json(data, 200);
     }
 
@@ -1056,6 +1470,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
     path !== "/api/auth/logout" &&
     path !== "/api/auth/session" &&
     path !== "/api/auth/me" &&
+    path !== "/api/auth/ping" &&
     path !== "/api/auth/bootstrap-status" &&
     path !== "/api/auth/setup-admin"
   ) {
@@ -1167,28 +1582,98 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       if (request.method !== "GET") {
         return json({ ok: false, error: "Method not allowed." }, 405);
       }
-      const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+      const {
+        resolveAuthenticatedUserFromRequest,
+        touchUserLastActive,
+        getAttendanceStatusForUser,
+      } = await import("./lib/auth.server.ts");
       const auth = await resolveAuthenticatedUserFromRequest(request);
       if (!auth) {
-        return json({ authenticated: false, user: null, permissions: null }, 200);
+        return json(
+          {
+            authenticated: false,
+            user: null,
+            permissions: null,
+            activePunchIn: null,
+            todayRecord: null,
+          },
+          200,
+        );
       }
       const { getEffectivePermissionsForUser } = await import("./lib/permissions.server.ts");
-      const permissions = await getEffectivePermissionsForUser(auth.userId, auth.role);
-      return json({ authenticated: true, user: auth.user, permissions }, 200);
+      const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
+        touchUserLastActive(auth.userId),
+        getEffectivePermissionsForUser(auth.userId, auth.role),
+        getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+      ]);
+      return json(
+        {
+          authenticated: true,
+          user: { ...auth.user, lastActiveAt },
+          permissions,
+          activePunchIn: attendanceStatus.activePunchIn,
+          todayRecord: attendanceStatus.todayRecord,
+        },
+        200,
+      );
     }
 
     if (path === "/api/auth/me") {
       if (request.method !== "GET") {
         return json({ ok: false, error: "Method not allowed." }, 405);
       }
-      const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+      const {
+        resolveAuthenticatedUserFromRequest,
+        touchUserLastActive,
+        getAttendanceStatusForUser,
+      } = await import("./lib/auth.server.ts");
       const auth = await resolveAuthenticatedUserFromRequest(request);
       if (!auth) {
         return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
       }
       const { getEffectivePermissionsForUser } = await import("./lib/permissions.server.ts");
-      const permissions = await getEffectivePermissionsForUser(auth.userId, auth.role);
-      return json({ ok: true, user: auth.user, permissions }, 200);
+      const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
+        touchUserLastActive(auth.userId),
+        getEffectivePermissionsForUser(auth.userId, auth.role),
+        getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+      ]);
+      return json(
+        {
+          ok: true,
+          user: { ...auth.user, lastActiveAt },
+          permissions,
+          activePunchIn: attendanceStatus.activePunchIn,
+          todayRecord: attendanceStatus.todayRecord,
+        },
+        200,
+      );
+    }
+
+    if (path === "/api/auth/ping") {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "Method not allowed." }, 405);
+      }
+      const originHeader = request.headers.get("origin");
+      const hostHeader =
+        request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
+      const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+      if (originHeader && hostHeader && !hasSessionHeader) {
+        try {
+          if (new URL(originHeader).host !== hostHeader) {
+            return json({ ok: false, error: "Forbidden: Cross-origin request rejected." }, 403);
+          }
+        } catch {
+          return json({ ok: false, error: "Forbidden: Invalid origin header." }, 403);
+        }
+      }
+      const { resolveAuthenticatedUserFromRequest, touchUserLastActive } =
+        await import("./lib/auth.server.ts");
+      const auth = await resolveAuthenticatedUserFromRequest(request);
+      if (!auth) {
+        return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+      }
+      const lastActiveAt = await touchUserLastActive(auth.userId, true);
+      return json({ ok: true, lastActiveAt }, 200);
     }
 
     return json({ ok: false, error: "Method not allowed." }, 405);
@@ -1256,6 +1741,10 @@ async function handleHealthApi(request: Request): Promise<Response | null> {
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const manualResponse = await handleManualPdfApi(request);
+      if (manualResponse) {
+        return withSecurityHeaders(manualResponse);
+      }
       const healthResponse = await handleHealthApi(request);
       if (healthResponse) {
         return withSecurityHeaders(healthResponse);
@@ -1288,6 +1777,14 @@ export default {
       if (smtpResponse) {
         return withSecurityHeaders(smtpResponse);
       }
+      const profileResponse = await handleProfileApi(request);
+      if (profileResponse) {
+        return withSecurityHeaders(profileResponse);
+      }
+      const attendanceStatusResponse = await handleAttendanceStatusApi(request);
+      if (attendanceStatusResponse) {
+        return withSecurityHeaders(attendanceStatusResponse);
+      }
       const usersResponse = await handleUsersApi(request);
       if (usersResponse) {
         return withSecurityHeaders(usersResponse);
@@ -1296,9 +1793,17 @@ export default {
       if (momResponse) {
         return withSecurityHeaders(momResponse);
       }
+      const realtimeResponse = await handleRealtimeApi(request);
+      if (realtimeResponse) {
+        return withSecurityHeaders(realtimeResponse);
+      }
       const messageUploadResponse = await handleMessagesUploadApi(request);
       if (messageUploadResponse) {
         return withSecurityHeaders(messageUploadResponse);
+      }
+      const messagesResponse = await handleMessagesApi(request);
+      if (messagesResponse) {
+        return withSecurityHeaders(messagesResponse);
       }
       const apiResponse = await handleBattalionApi(request);
       if (apiResponse) {

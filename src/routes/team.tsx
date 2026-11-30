@@ -1,7 +1,7 @@
 import * as React from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { CalendarClock, Trash2, UserPlus } from "lucide-react";
+import { Building2, CalendarClock, Pencil, Trash2, UserPlus } from "lucide-react";
 import {
   AppShell,
   EmptyState,
@@ -14,9 +14,13 @@ import { StatusPill } from "@/components/portal-ui";
 import {
   CreateUserDialog,
   EditUserPolicyDialog,
+  EditUserProfileDialog,
+  ReportingAuthorityBadge,
   UserPolicyBadge,
   type EditablePolicyUser,
+  type EditableProfileUser,
 } from "@/components/user-account-dialogs";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
@@ -38,6 +42,11 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import {
+  getDisplayAuthorityBadgeValue,
+  getUserReportingAdminIds,
+  isUserReportingToAdmin,
+} from "@/lib/reporting";
 import { useApp } from "@/lib/store";
 import type { Role } from "@/lib/types";
 
@@ -79,9 +88,38 @@ function TeamPage() {
   } = useApp();
   const [createOpen, setCreateOpen] = React.useState(false);
   const [policyUser, setPolicyUser] = React.useState<EditablePolicyUser | null>(null);
+  const [profileUser, setProfileUser] = React.useState<EditableProfileUser | null>(null);
+  const [selectedDepartment, setSelectedDepartment] = React.useState<string>("all");
+
+  const people = visibleUsers();
+  const isAdminOrSuperAdmin = me?.role === "admin" || me?.role === "super_admin";
+
+  const departmentCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of people) {
+      const dept = u.department?.trim() || "General";
+      counts.set(dept, (counts.get(dept) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [people]);
+
+  const filteredPeople = React.useMemo(() => {
+    if (!isAdminOrSuperAdmin || selectedDepartment === "all") return people;
+    return people.filter((u) => (u.department?.trim() || "General") === selectedDepartment);
+  }, [isAdminOrSuperAdmin, people, selectedDepartment]);
+
+  const groupedByDepartment = React.useMemo(() => {
+    const groups = new Map<string, typeof people>();
+    for (const u of filteredPeople) {
+      const dept = u.department?.trim() || "General";
+      const bucket = groups.get(dept) ?? [];
+      bucket.push(u);
+      groups.set(dept, bucket);
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [filteredPeople]);
 
   if (!canViewModule("user_management")) return <NoAccess />;
-  const people = visibleUsers();
   const canManageAdmins = can("manage_admins");
   const canEditUsers = canEditModule("user_management");
   const isSuperAdmin = me?.role === "super_admin";
@@ -133,169 +171,281 @@ function TeamPage() {
       />
 
       {canEditUsers && <CreateUserDialog open={createOpen} onOpenChange={setCreateOpen} />}
-      {people.length === 0 ? (
-        <EmptyState title="No accounts yet" />
+
+      {isAdminOrSuperAdmin && people.length > 0 && (
+        <div className="mb-5 flex flex-col gap-3 rounded-2xl border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#5B00A3]/10 text-[#5B00A3]">
+              <Building2 className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-foreground">Filter by Department</p>
+              <p className="text-xs text-muted-foreground">
+                Showing {filteredPeople.length} of {people.length} account
+                {people.length === 1 ? "" : "s"} across {groupedByDepartment.length} department
+                {groupedByDepartment.length === 1 ? "" : "s"}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Select value={selectedDepartment} onValueChange={setSelectedDepartment}>
+              <SelectTrigger className="w-full sm:w-[260px]" aria-label="Select department">
+                <SelectValue placeholder="All Departments" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Departments ({people.length})</SelectItem>
+                {departmentCounts.map(([dept, count]) => (
+                  <SelectItem key={dept} value={dept}>
+                    {dept} ({count})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {selectedDepartment !== "all" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setSelectedDepartment("all")}
+              >
+                Show all
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {filteredPeople.length === 0 ? (
+        <EmptyState
+          title={
+            selectedDepartment === "all"
+              ? "No accounts yet"
+              : `No accounts in ${selectedDepartment}`
+          }
+          action={
+            selectedDepartment !== "all" ? (
+              <Button variant="outline" size="sm" onClick={() => setSelectedDepartment("all")}>
+                Show all departments
+              </Button>
+            ) : undefined
+          }
+        />
       ) : (
-        <div className="grid gap-4 md:grid-cols-2">
-          {people.map((u) => {
-            const manager = state.users.find((x) => x.id === u.reportingAdminId);
-            const editable = canEditUsers && (canManageAdmins || u.role === "member");
-            const canEditPolicy =
-              canEditUsers &&
-              (isSuperAdmin ||
-                (me?.role === "admin" &&
-                  (can("manage_users") || can("approve_leave")) &&
-                  u.role === "member"));
-            const canDelete =
-              canEditUsers &&
-              u.id !== me?.id &&
-              u.id !== "u-hakeem" &&
-              u.id !== "u-superadmin" &&
-              (isSuperAdmin ||
-                (me?.role === "admin" &&
-                  can("manage_users") &&
-                  u.role === "member" &&
-                  u.reportingAdminId === me.id));
-            return (
-              <Card key={u.id} className="rounded-2xl">
-                <CardContent className="p-5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex gap-3">
-                      <Initials
-                        name={u.fullName}
-                        color={u.avatarColor}
-                        size={44}
-                        src={u.avatarUrl ?? null}
-                      />
-                      <div>
-                        <p className="font-semibold">{u.fullName}</p>
-                        <p className="text-sm text-muted-foreground">
-                          {u.designation} · {u.department}
-                        </p>
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          @{u.username} · {u.email}
-                        </p>
-                        <p className="text-xs text-muted-foreground">
-                          Reports to {manager?.fullName ?? "—"} · CL {u.casualBalance} · SL{" "}
-                          {u.sickBalance}
-                        </p>
-                        <UserPolicyBadge user={u} className="mt-1.5" />
-                      </div>
-                    </div>
-                    <div className="flex flex-col items-end gap-2">
-                      <StatusPill
-                        value={u.active ? "approved" : "closed"}
-                        label={u.active ? "Active" : "Inactive"}
-                      />
-                      <span className="text-xs font-medium text-muted-foreground">
-                        {roleLabel(u.role)}
-                      </span>
-                    </div>
+        <div className="space-y-6">
+          {groupedByDepartment.map(([dept, deptUsers]) => (
+            <section key={dept} className="space-y-3">
+              {isAdminOrSuperAdmin && (
+                <div className="flex items-center justify-between border-b border-border/70 pb-2">
+                  <div className="flex items-center gap-2">
+                    <Building2 className="h-4 w-4 text-[#5B00A3]" />
+                    <h2 className="text-sm font-semibold text-foreground">{dept}</h2>
+                    <Badge variant="secondary" className="text-[11px]">
+                      {deptUsers.length} {deptUsers.length === 1 ? "account" : "accounts"}
+                    </Badge>
                   </div>
-
-                  {(editable && u.id !== me?.id) || canEditPolicy || canDelete ? (
-                    <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
-                      <div className="flex flex-wrap items-center gap-3">
-                        {editable && u.id !== me?.id && (
-                          <>
-                            <span className="flex items-center gap-2 text-sm">
-                              <Switch
-                                checked={u.active}
-                                onCheckedChange={(v) =>
-                                  void apply(
-                                    { userId: u.id, active: v },
-                                    `${u.fullName} ${v ? "activated" : "deactivated"}`,
-                                    [
-                                      "account_status",
-                                      `${u.fullName} ${v ? "activated" : "deactivated"}`,
-                                    ],
-                                  )
-                                }
-                                aria-label="Account active"
-                              />
-                              Active
+                </div>
+              )}
+              <div className="grid gap-4 md:grid-cols-2">
+                {deptUsers.map((u) => {
+                  const reportingIds = getUserReportingAdminIds(u);
+                  const managerNames = reportingIds
+                    .map((id) => state.users.find((x) => x.id === id)?.fullName)
+                    .filter((name): name is string => Boolean(name));
+                  const editable = canEditUsers && (canManageAdmins || u.role === "member");
+                  const canEditPolicy =
+                    canEditUsers &&
+                    (isSuperAdmin ||
+                      (me?.role === "admin" &&
+                        (can("manage_users") || can("approve_leave")) &&
+                        u.role === "member"));
+                  const canEditProfile =
+                    (canEditUsers &&
+                      (isSuperAdmin || (me?.role === "admin" && u.role === "member"))) ||
+                    u.id === me?.id;
+                  const canDelete =
+                    canEditUsers &&
+                    u.id !== me?.id &&
+                    u.id !== "u-hakeem" &&
+                    u.id !== "u-superadmin" &&
+                    (isSuperAdmin ||
+                      (me?.role === "admin" &&
+                        can("manage_users") &&
+                        u.role === "member" &&
+                        isUserReportingToAdmin(u, me.id)));
+                  return (
+                    <Card key={u.id} className="rounded-2xl">
+                      <CardContent className="p-5">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex gap-3">
+                            <Initials
+                              name={u.fullName}
+                              color={u.avatarColor}
+                              size={44}
+                              src={u.avatarUrl ?? null}
+                            />
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-semibold">{u.fullName}</p>
+                                {(u.role === "member" ||
+                                  (u.role === "admin" && reportingIds.length > 0)) && (
+                                  <ReportingAuthorityBadge
+                                    authority={getDisplayAuthorityBadgeValue(u, me)}
+                                  />
+                                )}
+                              </div>
+                              <p className="text-sm text-muted-foreground">
+                                {u.designation} · Team: {u.department}
+                              </p>
+                              <p className="mt-1 text-xs text-muted-foreground">
+                                @{u.username} · {u.email}
+                              </p>
+                              <p className="text-xs text-muted-foreground">
+                                Reports to {managerNames.length > 0 ? managerNames.join(", ") : "—"}{" "}
+                                · CL {u.casualBalance} · SL {u.sickBalance}
+                              </p>
+                              {u.dailyVision && (
+                                <p className="mt-1 text-xs italic text-muted-foreground line-clamp-2">
+                                  Vision: &ldquo;{u.dailyVision}&rdquo;
+                                </p>
+                              )}
+                              <UserPolicyBadge user={u} className="mt-1.5" />
+                            </div>
+                          </div>
+                          <div className="flex flex-col items-end gap-2">
+                            <StatusPill
+                              value={u.active ? "approved" : "closed"}
+                              label={u.active ? "Active" : "Inactive"}
+                            />
+                            <span className="text-xs font-medium text-muted-foreground">
+                              {roleLabel(u.role)}
                             </span>
-                            {canManageAdmins && (
-                              <Select
-                                value={u.role}
-                                onValueChange={(v) =>
-                                  void apply({ userId: u.id, role: v as Role }, "Role updated", [
-                                    "role_change",
-                                    `${u.fullName} → ${v}`,
-                                  ])
-                                }
-                              >
-                                <SelectTrigger className="w-44">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="member">Team Member</SelectItem>
-                                  <SelectItem value="admin">Admin</SelectItem>
-                                  <SelectItem value="super_admin">Super Admin</SelectItem>
-                                </SelectContent>
-                              </Select>
-                            )}
-                          </>
-                        )}
-                      </div>
+                          </div>
+                        </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {canEditPolicy && (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setPolicyUser(u)}
-                            className="h-8 gap-1.5 px-2.5 text-xs"
-                          >
-                            <CalendarClock className="h-3.5 w-3.5 text-[#5B00A3]" />
-                            Edit Schedule & Policy
-                          </Button>
-                        )}
-
-                        {canDelete && (
-                          <AlertDialog>
-                            <AlertDialogTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="text-destructive hover:bg-destructive/10 hover:text-destructive h-8 px-2.5"
-                              >
-                                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-                                Delete account
-                              </Button>
-                            </AlertDialogTrigger>
-                            <AlertDialogContent>
-                              <AlertDialogHeader>
-                                <AlertDialogTitle>Delete Account</AlertDialogTitle>
-                                <AlertDialogDescription>
-                                  Are you sure you want to permanently delete the account for{" "}
-                                  <span className="font-semibold text-foreground">
-                                    {u.fullName}
+                        {(editable && u.id !== me?.id) ||
+                        canEditProfile ||
+                        canEditPolicy ||
+                        canDelete ? (
+                          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                            <div className="flex flex-wrap items-center gap-3">
+                              {editable && u.id !== me?.id && (
+                                <>
+                                  <span className="flex items-center gap-2 text-sm">
+                                    <Switch
+                                      checked={u.active}
+                                      onCheckedChange={(v) =>
+                                        void apply(
+                                          { userId: u.id, active: v },
+                                          `${u.fullName} ${v ? "activated" : "deactivated"}`,
+                                          [
+                                            "account_status",
+                                            `${u.fullName} ${v ? "activated" : "deactivated"}`,
+                                          ],
+                                        )
+                                      }
+                                      aria-label="Account active"
+                                    />
+                                    Active
                                   </span>
-                                  ? This action cannot be undone and will permanently revoke portal
-                                  access.
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                                <AlertDialogAction
-                                  onClick={() => void handleDelete(u.id, u.fullName)}
-                                  className="bg-destructive hover:bg-destructive/90 text-white"
+                                  {canManageAdmins && (
+                                    <Select
+                                      value={u.role}
+                                      onValueChange={(v) =>
+                                        void apply(
+                                          { userId: u.id, role: v as Role },
+                                          "Role updated",
+                                          ["role_change", `${u.fullName} → ${v}`],
+                                        )
+                                      }
+                                    >
+                                      <SelectTrigger className="w-44">
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="member">Team Member</SelectItem>
+                                        <SelectItem value="admin">Admin</SelectItem>
+                                        <SelectItem value="super_admin">Super Admin</SelectItem>
+                                      </SelectContent>
+                                    </Select>
+                                  )}
+                                </>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {canEditProfile && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setProfileUser(u)}
+                                  className="h-8 gap-1.5 px-2.5 text-xs"
                                 >
-                                  Delete Account
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
-                        )}
-                      </div>
-                    </div>
-                  ) : null}
-                </CardContent>
-              </Card>
-            );
-          })}
+                                  <Pencil className="h-3.5 w-3.5 text-[#5B00A3]" />
+                                  Edit Profile
+                                </Button>
+                              )}
+
+                              {canEditPolicy && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setPolicyUser(u)}
+                                  className="h-8 gap-1.5 px-2.5 text-xs"
+                                >
+                                  <CalendarClock className="h-3.5 w-3.5 text-[#5B00A3]" />
+                                  Edit Schedule & Policy
+                                </Button>
+                              )}
+
+                              {canDelete && (
+                                <AlertDialog>
+                                  <AlertDialogTrigger asChild>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      className="text-destructive hover:bg-destructive/10 hover:text-destructive h-8 px-2.5"
+                                    >
+                                      <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                                      Delete account
+                                    </Button>
+                                  </AlertDialogTrigger>
+                                  <AlertDialogContent>
+                                    <AlertDialogHeader>
+                                      <AlertDialogTitle>Delete Account</AlertDialogTitle>
+                                      <AlertDialogDescription>
+                                        Are you sure you want to permanently delete the account for{" "}
+                                        <span className="font-semibold text-foreground">
+                                          {u.fullName}
+                                        </span>
+                                        ? This action cannot be undone and will permanently revoke
+                                        portal access.
+                                      </AlertDialogDescription>
+                                    </AlertDialogHeader>
+                                    <AlertDialogFooter>
+                                      <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                      <AlertDialogAction
+                                        onClick={() => void handleDelete(u.id, u.fullName)}
+                                        className="bg-destructive hover:bg-destructive/90 text-white"
+                                      >
+                                        Delete Account
+                                      </AlertDialogAction>
+                                    </AlertDialogFooter>
+                                  </AlertDialogContent>
+                                </AlertDialog>
+                              )}
+                            </div>
+                          </div>
+                        ) : null}
+                      </CardContent>
+                    </Card>
+                  );
+                })}
+              </div>
+            </section>
+          ))}
         </div>
       )}
 
@@ -308,6 +458,14 @@ function TeamPage() {
           }}
         />
       )}
+
+      <EditUserProfileDialog
+        user={profileUser}
+        open={Boolean(profileUser)}
+        onOpenChange={(open) => {
+          if (!open) setProfileUser(null);
+        }}
+      />
     </>
   );
 }

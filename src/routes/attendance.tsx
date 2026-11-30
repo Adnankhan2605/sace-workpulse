@@ -48,6 +48,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useApp, dateKey, newId } from "@/lib/store";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
+import { LiveAttendanceMonitor } from "@/components/live-attendance-monitor";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
 import { formatDistanceMeters, formatMinutesDuration } from "@/lib/geofence";
 import { fmtTime, getRecordActualHours, hoursLabel, titleCase } from "@/lib/format";
@@ -98,6 +99,7 @@ function AttendancePage() {
   const {
     state,
     me,
+    activePunchIn,
     visibleUsers,
     attendanceStatus,
     punchInWithLocation,
@@ -137,7 +139,9 @@ function AttendancePage() {
   if (!me) return null;
 
   const todayKey = dateKey(new Date());
-  const myRecordToday = state.attendance.find((a) => a.userId === me.id && a.date === todayKey);
+  const myRecordToday =
+    activePunchIn?.record ??
+    state.attendance.find((a) => a.userId === me.id && a.date === todayKey);
   const isPunchedIn = !!myRecordToday?.punchIn && !myRecordToday?.punchOut;
 
   // Punch actions for active user (enforces geofence + backend audit trail)
@@ -518,7 +522,7 @@ function AttendancePage() {
           className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
         >
           <span>
-            You must submit proof for at least one completed task before punching out today.
+            Complete today&apos;s task proof/update and daily EOD report before punching out.
           </span>
           <Link
             to="/tasks"
@@ -627,6 +631,8 @@ function AttendancePage() {
                 {...(isDailyWeekend ? { accent: "teal" as const } : {})}
               />
             </div>
+
+            {isAdmin && <LiveAttendanceMonitor />}
 
             {/* Daily Controls & Select All Dropdown */}
             <div className="flex flex-wrap items-center justify-between gap-3">

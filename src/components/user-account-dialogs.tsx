@@ -5,9 +5,11 @@ import {
   ChevronRight,
   Loader2,
   MapPin,
+  Pencil,
   RotateCcw,
   ShieldCheck,
   UserPlus,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { roleLabel } from "@/components/app-shell";
@@ -31,9 +33,21 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { isUserScheduleConfigured } from "@/lib/accounts.schemas";
+import {
+  canRoleHaveReportingAdmins,
+  getReportingAuthorityForAdmin,
+  getUserReportingAdminIds,
+} from "@/lib/reporting";
 import { PASSWORD_POLICY_ERROR, isStrongPassword } from "@/lib/security";
 import { useApp } from "@/lib/store";
-import { WEEKDAYS, WORK_MODE_VALUES, type Role, type User, type WorkMode } from "@/lib/types";
+import {
+  WEEKDAYS,
+  WORK_MODE_VALUES,
+  type ReportingAdminAuthority,
+  type Role,
+  type User,
+  type WorkMode,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const SHORT_DAY_LABEL: Record<string, string> = {
@@ -121,6 +135,176 @@ export function UserPolicyBadge({
       <span aria-hidden="true">·</span>
       <span>{geoMandatory ? "Geofence On" : "Geofence Off"}</span>
     </span>
+  );
+}
+
+export function ReportingAuthorityBadge({
+  authority,
+  className,
+}: {
+  authority?: ReportingAdminAuthority | null | undefined;
+  className?: string | undefined;
+}) {
+  const isMonitorOnly = authority === "monitor_only";
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap",
+        isMonitorOnly
+          ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300"
+          : "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300",
+        className,
+      )}
+      title={
+        isMonitorOnly
+          ? "Reporting admin can monitor work & attendance only (cannot assign tasks)"
+          : "Reporting admin can assign tasks and monitor progress"
+      }
+    >
+      {isMonitorOnly ? "Monitor Only" : "Assign & Monitor"}
+    </span>
+  );
+}
+
+export function ReportingAdminsPicker({
+  admins,
+  selectedIds,
+  authorities,
+  excludeUserId,
+  onChange,
+  compact = false,
+  disabled = false,
+}: {
+  admins: User[];
+  selectedIds: string[];
+  authorities: Record<string, ReportingAdminAuthority>;
+  excludeUserId?: string | undefined;
+  onChange: (nextIds: string[], nextAuthorities: Record<string, ReportingAdminAuthority>) => void;
+  compact?: boolean;
+  disabled?: boolean;
+}) {
+  const adminMap = React.useMemo(() => new Map(admins.map((a) => [a.id, a])), [admins]);
+  const availableAdmins = React.useMemo(
+    () => admins.filter((a) => a.id !== excludeUserId && !selectedIds.includes(a.id)),
+    [admins, excludeUserId, selectedIds],
+  );
+
+  const handleAdd = (adminId: string) => {
+    if (!adminId || selectedIds.includes(adminId) || adminId === excludeUserId) return;
+    const nextIds = [...selectedIds, adminId];
+    const nextAuth: Record<string, ReportingAdminAuthority> = {
+      ...authorities,
+      [adminId]: authorities[adminId] ?? "assign_and_monitor",
+    };
+    onChange(nextIds, nextAuth);
+  };
+
+  const handleRemove = (adminId: string) => {
+    const nextIds = selectedIds.filter((id) => id !== adminId);
+    const nextAuth: Record<string, ReportingAdminAuthority> = {};
+    for (const id of nextIds) {
+      nextAuth[id] = authorities[id] ?? "assign_and_monitor";
+    }
+    onChange(nextIds, nextAuth);
+  };
+
+  const handleAuthorityChange = (adminId: string, val: ReportingAdminAuthority) => {
+    onChange(selectedIds, {
+      ...authorities,
+      [adminId]: val,
+    });
+  };
+
+  return (
+    <div className="space-y-2">
+      <Select
+        value=""
+        onValueChange={handleAdd}
+        disabled={disabled || availableAdmins.length === 0}
+      >
+        <SelectTrigger className={cn(compact ? "h-8 text-xs" : "text-sm")}>
+          <SelectValue
+            placeholder={
+              availableAdmins.length === 0
+                ? selectedIds.length > 0
+                  ? "All eligible admins assigned"
+                  : "No eligible admins available"
+                : selectedIds.length === 0
+                  ? "Assign reporting admin(s)…"
+                  : `+ Add another reporting admin (${selectedIds.length} assigned)`
+            }
+          />
+        </SelectTrigger>
+        <SelectContent>
+          {availableAdmins.map((a) => (
+            <SelectItem key={a.id} value={a.id}>
+              {a.fullName} ({roleLabel(a.role)})
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+
+      {selectedIds.length === 0 ? (
+        <p className="text-[11px] text-muted-foreground">Unassigned — no reporting admin yet.</p>
+      ) : (
+        <div className="space-y-1.5">
+          {selectedIds.map((adminId) => {
+            const admin = adminMap.get(adminId);
+            const auth = authorities[adminId] ?? "assign_and_monitor";
+            return (
+              <div
+                key={adminId}
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/25",
+                  compact ? "px-2.5 py-1.5" : "px-3 py-2",
+                )}
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-medium text-foreground">
+                    {admin?.fullName ?? adminId}
+                  </p>
+                  {admin && (
+                    <p className="truncate text-[10px] text-muted-foreground">
+                      {roleLabel(admin.role)} · {admin.department}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Select
+                    value={auth}
+                    onValueChange={(v) =>
+                      handleAuthorityChange(adminId, v as ReportingAdminAuthority)
+                    }
+                    disabled={disabled}
+                  >
+                    <SelectTrigger className="h-7 w-[155px] text-[11px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="assign_and_monitor">Assign &amp; Monitor</SelectItem>
+                      <SelectItem value="monitor_only">Monitor Only</SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    disabled={disabled}
+                    onClick={() => handleRemove(adminId)}
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                    title="Remove reporting admin"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -372,15 +556,18 @@ export function CreateUserForm({
   const [busyMode, setBusyMode] = React.useState<"skip" | "schedule" | null>(null);
   const [scheduleExpanded, setScheduleExpanded] = React.useState(false);
 
-  const [core, setCore] = React.useState({
+  const [core, setCore] = React.useState(() => ({
     fullName: "",
     email: "",
     password: "",
     designation: "",
     department: "",
     role: "member" as Role,
-    reportingAdminId: "",
-  });
+    reportingAdminIds: !isSuperAdmin && me?.id ? [me.id] : ([] as string[]),
+    reportingAdminAuthorities: (!isSuperAdmin && me?.id
+      ? { [me.id]: "assign_and_monitor" }
+      : {}) as Record<string, ReportingAdminAuthority>,
+  }));
 
   const [policy, setPolicy] = React.useState<SchedulePolicyDraft>(DEFAULT_SCHEDULE_POLICY_DRAFT);
 
@@ -406,12 +593,25 @@ export function CreateUserForm({
     }
 
     const assignedRole: Role = isSuperAdmin ? core.role : "member";
-    const reportingAdminId =
-      assignedRole === "member"
-        ? isSuperAdmin
-          ? core.reportingAdminId || null
-          : (me?.id ?? null)
-        : null;
+    const supportsReporting = canRoleHaveReportingAdmins(assignedRole);
+    const reportingAdminIds = supportsReporting
+      ? core.reportingAdminIds.length > 0
+        ? core.reportingAdminIds
+        : !isSuperAdmin && assignedRole === "member" && me?.id
+          ? [me.id]
+          : []
+      : [];
+    const reportingAdminId = reportingAdminIds[0] ?? null;
+    const reportingAdminAuthorities: Record<string, ReportingAdminAuthority> = {};
+    for (const adminId of reportingAdminIds) {
+      reportingAdminAuthorities[adminId] =
+        core.reportingAdminAuthorities[adminId] ?? "assign_and_monitor";
+    }
+    const reportingAdminAuthority: ReportingAdminAuthority =
+      reportingAdminIds.length > 0 &&
+      reportingAdminIds.every((id) => reportingAdminAuthorities[id] === "monitor_only")
+        ? "monitor_only"
+        : (reportingAdminAuthorities[reportingAdminIds[0] ?? ""] ?? "assign_and_monitor");
 
     setBusyMode(skipSchedule ? "skip" : "schedule");
     const res = await createAccount({
@@ -422,6 +622,9 @@ export function CreateUserForm({
       department: core.department.trim() || "General",
       role: assignedRole,
       reportingAdminId,
+      reportingAdminIds,
+      reportingAdminAuthority,
+      reportingAdminAuthorities,
       avatarColor: assignedRole === "member" ? "var(--brand-gold)" : "var(--brand-purple)",
       skipSchedule,
       ...(skipSchedule
@@ -466,7 +669,8 @@ export function CreateUserForm({
       designation: "",
       department: "",
       role: "member",
-      reportingAdminId: "",
+      reportingAdminIds: !isSuperAdmin && me?.id ? [me.id] : [],
+      reportingAdminAuthorities: !isSuperAdmin && me?.id ? { [me.id]: "assign_and_monitor" } : {},
     });
     setPolicy(DEFAULT_SCHEDULE_POLICY_DRAFT);
     setScheduleExpanded(false);
@@ -526,54 +730,50 @@ export function CreateUserForm({
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor={`${idPrefix}-department`}>Department</Label>
+          <Label htmlFor={`${idPrefix}-department`}>Team / Department</Label>
           <Input
             id={`${idPrefix}-department`}
             value={core.department}
             onChange={(e) => setCore((f) => ({ ...f, department: e.target.value }))}
-            placeholder="General"
+            placeholder="e.g. Sales, Engineering, Operations"
           />
         </div>
 
         {isSuperAdmin && (
-          <>
-            <div className="space-y-1.5">
-              <Label>Role</Label>
-              <Select
-                value={core.role}
-                onValueChange={(v) => setCore((f) => ({ ...f, role: v as Role }))}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="super_admin">Super Admin</SelectItem>
-                  <SelectItem value="admin">Admin</SelectItem>
-                  <SelectItem value="member">Team Member</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            {core.role === "member" && admins.length > 0 && (
-              <div className="space-y-1.5">
-                <Label>Reporting admin</Label>
-                <Select
-                  value={core.reportingAdminId}
-                  onValueChange={(v) => setCore((f) => ({ ...f, reportingAdminId: v }))}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select an admin" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {admins.map((a) => (
-                      <SelectItem key={a.id} value={a.id}>
-                        {a.fullName}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
-          </>
+          <div className="space-y-1.5">
+            <Label>Role</Label>
+            <Select
+              value={core.role}
+              onValueChange={(v) => setCore((f) => ({ ...f, role: v as Role }))}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="super_admin">Super Admin</SelectItem>
+                <SelectItem value="admin">Admin</SelectItem>
+                <SelectItem value="member">Team Member</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+
+        {canRoleHaveReportingAdmins(isSuperAdmin ? core.role : "member") && admins.length > 0 && (
+          <div className="space-y-1.5 sm:col-span-2">
+            <Label>Reporting Admins &amp; Task Authority</Label>
+            <ReportingAdminsPicker
+              admins={admins}
+              selectedIds={core.reportingAdminIds}
+              authorities={core.reportingAdminAuthorities}
+              onChange={(nextIds, nextAuthorities) =>
+                setCore((f) => ({
+                  ...f,
+                  reportingAdminIds: nextIds,
+                  reportingAdminAuthorities: nextAuthorities,
+                }))
+              }
+            />
+          </div>
         )}
       </div>
 
@@ -861,6 +1061,281 @@ export function EditUserPolicyDialog({
                 Save Policy
               </Button>
             </div>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export type EditableProfileUser = Pick<
+  User,
+  | "id"
+  | "fullName"
+  | "email"
+  | "designation"
+  | "department"
+  | "role"
+  | "reportingAdminId"
+  | "reportingAdminIds"
+  | "reportingAdminAuthority"
+  | "reportingAdminAuthorities"
+  | "active"
+>;
+
+export function EditUserProfileDialog({
+  user,
+  open,
+  onOpenChange,
+  onSaved,
+}: {
+  user: EditableProfileUser | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSaved?: () => void;
+}) {
+  const { state, me, saveUser, log } = useApp();
+  const isSuperAdmin = me?.role === "super_admin";
+  const admins = React.useMemo(
+    () =>
+      state.users.filter(
+        (u) => u.role !== "member" && u.email.toLowerCase() !== "superadmin@sace.com",
+      ),
+    [state.users],
+  );
+
+  const [saving, setSaving] = React.useState(false);
+  const [fullName, setFullName] = React.useState("");
+  const [email, setEmail] = React.useState("");
+  const [designation, setDesignation] = React.useState("");
+  const [department, setDepartment] = React.useState("");
+  const [role, setRole] = React.useState<Role>("member");
+  const [reportingAdminIds, setReportingAdminIds] = React.useState<string[]>([]);
+  const [reportingAdminAuthorities, setReportingAdminAuthorities] = React.useState<
+    Record<string, ReportingAdminAuthority>
+  >({});
+  const [active, setActive] = React.useState(true);
+  const [password, setPassword] = React.useState("");
+
+  React.useEffect(() => {
+    if (!user || !open) return;
+    const ids = getUserReportingAdminIds(user);
+    const auths: Record<string, ReportingAdminAuthority> = {};
+    for (const id of ids) {
+      auths[id] = getReportingAuthorityForAdmin(user, id);
+    }
+    setFullName(user.fullName ?? "");
+    setEmail(user.email ?? "");
+    setDesignation(user.designation ?? "");
+    setDepartment(user.department ?? "General");
+    setRole(user.role ?? "member");
+    setReportingAdminIds(ids);
+    setReportingAdminAuthorities(auths);
+    setActive(user.active ?? true);
+    setPassword("");
+  }, [user, open]);
+
+  if (!user) return null;
+
+  const isSelf = me?.id === user.id;
+  const canEditRole = isSuperAdmin && !isSelf;
+  const canEditTeamAndReporting =
+    !isSelf &&
+    canRoleHaveReportingAdmins(role) &&
+    (isSuperAdmin || (me?.role === "admin" && role === "member"));
+  const canToggleActive =
+    !isSelf && (isSuperAdmin || (me?.role === "admin" && user.role === "member"));
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nextName = fullName.trim();
+    const nextEmail = email.trim().toLowerCase();
+
+    if (nextName.length < 2) {
+      toast.error("Full name must be at least 2 characters.");
+      return;
+    }
+    if (!nextEmail || !nextEmail.includes("@")) {
+      toast.error("Please enter a valid email address.");
+      return;
+    }
+    if (state.users.some((u) => u.id !== user.id && u.email.toLowerCase() === nextEmail)) {
+      toast.error("Another account already uses that email address.");
+      return;
+    }
+    if (password.trim() && !isStrongPassword(password)) {
+      toast.error(PASSWORD_POLICY_ERROR);
+      return;
+    }
+
+    const sanitizedIds = reportingAdminIds.filter((id) => id !== user.id);
+    const primaryAuthority: ReportingAdminAuthority =
+      sanitizedIds.length > 0 &&
+      sanitizedIds.every((id) => reportingAdminAuthorities[id] === "monitor_only")
+        ? "monitor_only"
+        : (reportingAdminAuthorities[sanitizedIds[0] ?? ""] ?? "assign_and_monitor");
+
+    setSaving(true);
+    const res = await saveUser({
+      userId: user.id,
+      fullName: nextName,
+      email: nextEmail,
+      designation: designation.trim() || roleLabel(role),
+      department: department.trim() || "General",
+      ...(canEditRole ? { role } : {}),
+      ...(canToggleActive ? { active } : {}),
+      ...(canEditTeamAndReporting
+        ? {
+            reportingAdminId: sanitizedIds[0] ?? null,
+            reportingAdminIds: sanitizedIds,
+            reportingAdminAuthority: primaryAuthority,
+            reportingAdminAuthorities,
+          }
+        : {}),
+      ...(password.trim() ? { password: password.trim() } : {}),
+    });
+    setSaving(false);
+
+    if (!res.ok) {
+      toast.error(res.error ?? "Could not update profile.");
+      return;
+    }
+
+    log("profile_updated", `Updated profile for ${nextName}`);
+    toast.success(`Updated profile for ${nextName}.`);
+    onOpenChange(false);
+    onSaved?.();
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto rounded-2xl sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Pencil className="h-4 w-4 text-[#5B00A3]" />
+            Edit Profile · {user.fullName}
+          </DialogTitle>
+          <DialogDescription>
+            Update account details, team assignment, reporting admin, and authority. Changes reflect
+            immediately across the portal.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={handleSave} className="space-y-4">
+          <div className="grid gap-3.5 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor={`edit-prof-name-${user.id}`}>Full name *</Label>
+              <Input
+                id={`edit-prof-name-${user.id}`}
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`edit-prof-email-${user.id}`}>Email *</Label>
+              <Input
+                id={`edit-prof-email-${user.id}`}
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`edit-prof-desig-${user.id}`}>Designation</Label>
+              <Input
+                id={`edit-prof-desig-${user.id}`}
+                value={designation}
+                onChange={(e) => setDesignation(e.target.value)}
+                placeholder="Role / Title"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={`edit-prof-dept-${user.id}`}>Team / Department</Label>
+              <Input
+                id={`edit-prof-dept-${user.id}`}
+                value={department}
+                onChange={(e) => setDepartment(e.target.value)}
+                placeholder="e.g. Sales, Engineering"
+              />
+            </div>
+
+            {canEditRole && (
+              <div className="space-y-1.5">
+                <Label>Role</Label>
+                <Select value={role} onValueChange={(v) => setRole(v as Role)}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="super_admin">Super Admin</SelectItem>
+                    <SelectItem value="admin">Admin</SelectItem>
+                    <SelectItem value="member">Team Member</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+
+            {canEditTeamAndReporting && (
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label>Reporting Admins &amp; Task Authority</Label>
+                <ReportingAdminsPicker
+                  admins={admins}
+                  selectedIds={reportingAdminIds}
+                  authorities={reportingAdminAuthorities}
+                  excludeUserId={user.id}
+                  onChange={(nextIds, nextAuth) => {
+                    setReportingAdminIds(nextIds);
+                    setReportingAdminAuthorities(nextAuth);
+                  }}
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label htmlFor={`edit-prof-pwd-${user.id}`}>
+                New Password (optional — leave blank to keep current)
+              </Label>
+              <Input
+                id={`edit-prof-pwd-${user.id}`}
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Min 12 chars with upper, lower, digit & symbol"
+              />
+            </div>
+          </div>
+
+          {canToggleActive && (
+            <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3 py-2.5">
+              <div>
+                <p className="text-xs font-semibold text-foreground">Account Active</p>
+                <p className="text-[11px] text-muted-foreground">
+                  Inactive users cannot sign in to Workpulse.
+                </p>
+              </div>
+              <Switch checked={active} onCheckedChange={setActive} aria-label="Account active" />
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => onOpenChange(false)}
+              disabled={saving}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={saving}
+              className="gap-1.5 bg-[#5B00A3] text-white hover:bg-[#490083]"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Save Changes
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>

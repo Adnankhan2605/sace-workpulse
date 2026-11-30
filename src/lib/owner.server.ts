@@ -6,6 +6,7 @@ import { isUserScheduleConfigured } from "./accounts.schemas.ts";
 import { stripCredentialsFromUsers, toPublicUser } from "./auth.server.ts";
 import { isPresenceExpired } from "./battalion.ts";
 import { DEFAULT_OFFICE_GEOFENCE, calculateShiftScheduleForPunchIn } from "./geofence.ts";
+import { getReportingAuthorityForAdmin, getUserReportingAdminIds } from "./reporting.ts";
 import {
   CreateCompanySchema,
   CreateInitiativeSchema,
@@ -452,9 +453,15 @@ export async function getOwnerAnalyticsRecord(
       const expired = isPresenceExpired(presence, nowMs);
       const assignedBattalions = userBattalions.get(u.id) ?? [];
       const assignedCompanies = userCompanies.get(u.id) ?? [];
-      const reportingAdmin = u.reportingAdminId
-        ? visibleUserById.get(u.reportingAdminId)
-        : undefined;
+      const assignedReportingIds = getUserReportingAdminIds(u);
+      const assignedReportingAdmins = assignedReportingIds
+        .map((id) => visibleUserById.get(id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      const reportingAdminNames = assignedReportingAdmins.map((a) => a.fullName);
+      const reportingAdminAuthorities: Record<string, "assign_and_monitor" | "monitor_only"> = {};
+      for (const adminId of assignedReportingIds) {
+        reportingAdminAuthorities[adminId] = getReportingAuthorityForAdmin(u, adminId);
+      }
 
       return {
         id: u.id,
@@ -465,8 +472,12 @@ export async function getOwnerAnalyticsRecord(
         department: u.department || "General",
         role: u.role,
         active: u.active !== false,
-        reportingAdminId: u.reportingAdminId ?? null,
-        reportingAdminName: reportingAdmin?.fullName ?? null,
+        reportingAdminId: assignedReportingIds[0] ?? null,
+        reportingAdminIds: assignedReportingIds,
+        reportingAdminName: reportingAdminNames.length > 0 ? reportingAdminNames.join(", ") : null,
+        reportingAdminNames,
+        reportingAdminAuthority: u.reportingAdminAuthority ?? "assign_and_monitor",
+        reportingAdminAuthorities,
         avatarColor: u.avatarColor || "#5B00A3",
         avatarUrl: u.avatarUrl ?? null,
         casualBalance: Number(u.casualBalance ?? 12),
@@ -485,6 +496,8 @@ export async function getOwnerAnalyticsRecord(
         battalionNames: assignedBattalions.map((b) => b.name),
         companyIds: assignedCompanies.map((c) => c.id),
         companyNames: assignedCompanies.map((c) => c.name),
+        lastLoginAt: u.lastLoginAt ?? null,
+        lastActiveAt: u.lastActiveAt ?? null,
         todayAttendanceStatus,
         todayPunchIn: todayAtt?.punchIn ?? null,
         todayPunchOut: todayAtt?.punchOut ?? null,

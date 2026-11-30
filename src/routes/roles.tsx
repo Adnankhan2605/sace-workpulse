@@ -1,6 +1,7 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import {
+  Building2,
   CalendarClock,
   Check,
   Eye,
@@ -18,8 +19,12 @@ import { AppShell, Initials, PageHeader, roleLabel } from "@/components/app-shel
 import {
   CreateUserForm,
   EditUserPolicyDialog,
+  EditUserProfileDialog,
+  ReportingAdminsPicker,
+  ReportingAuthorityBadge,
   UserPolicyBadge,
   type EditablePolicyUser,
+  type EditableProfileUser,
 } from "@/components/user-account-dialogs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -66,9 +71,15 @@ import {
   type ModulePermissionsMap,
 } from "@/lib/permissions";
 import { getClientSessionToken } from "@/lib/portal-session-client";
+import {
+  canRoleHaveReportingAdmins,
+  getDisplayAuthorityBadgeValue,
+  getReportingAuthorityForAdmin,
+  getUserReportingAdminIds,
+} from "@/lib/reporting";
 import { PASSWORD_POLICY_ERROR, isStrongPassword } from "@/lib/security";
 import { useApp, type Perm } from "@/lib/store";
-import type { Role, User } from "@/lib/types";
+import type { ReportingAdminAuthority, Role, User } from "@/lib/types";
 
 export const Route = createFileRoute("/roles")({
   head: () => ({
@@ -156,10 +167,36 @@ interface PermissionsApiPayload {
 }
 
 function RolesPage() {
-  const { me } = useApp();
+  const { me, canViewModule, canEditModule } = useApp();
   if (!me) return null;
 
+  const canViewUsers = canViewModule("user_management");
+  const canEditUsers = canEditModule("user_management");
+
   if (me.role !== "super_admin") {
+    if (canViewUsers) {
+      return (
+        <>
+          <PageHeader
+            title="Roles & Permissions"
+            description="Manage team accounts, reporting admin assignments, and view role permissions across Workpulse."
+          />
+          <Tabs defaultValue="accounts" className="space-y-6">
+            <TabsList>
+              <TabsTrigger value="accounts">Team accounts</TabsTrigger>
+              <TabsTrigger value="matrix">Module Access Matrix</TabsTrigger>
+            </TabsList>
+            <TabsContent value="accounts" className="space-y-6">
+              {canEditUsers && <CreateAccount />}
+              <AccountList />
+            </TabsContent>
+            <TabsContent value="matrix">
+              <ModuleAccessMatrix />
+            </TabsContent>
+          </Tabs>
+        </>
+      );
+    }
     return (
       <>
         <PageHeader
@@ -218,11 +255,51 @@ function CreateAccount() {
 }
 
 function AccountList() {
-  const { state, me, saveUser, deleteAccount, log } = useApp();
+  const { state, me, saveUser, deleteAccount, log, visibleUsers, canEditModule } = useApp();
   const [resetTarget, setResetTarget] = React.useState<User | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = React.useState("");
   const [resetBusy, setResetBusy] = React.useState(false);
   const [policyTarget, setPolicyTarget] = React.useState<EditablePolicyUser | null>(null);
+  const [profileTarget, setProfileTarget] = React.useState<EditableProfileUser | null>(null);
+  const [selectedDepartment, setSelectedDepartment] = React.useState<string>("all");
+
+  const isSuperAdmin = me?.role === "super_admin";
+  const isAdminOrSuperAdmin = me?.role === "admin" || me?.role === "super_admin";
+  const canEditUsers = isSuperAdmin || canEditModule("user_management");
+  const admins = React.useMemo(
+    () =>
+      state.users.filter(
+        (u) => u.role !== "member" && u.email.toLowerCase() !== "superadmin@sace.com",
+      ),
+    [state.users],
+  );
+  const displayedUsers = isSuperAdmin ? state.users : visibleUsers();
+
+  const departmentCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of displayedUsers) {
+      const dept = u.department?.trim() || "General";
+      counts.set(dept, (counts.get(dept) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [displayedUsers]);
+
+  const filteredUsers = React.useMemo(() => {
+    if (!isAdminOrSuperAdmin || selectedDepartment === "all") return displayedUsers;
+    return displayedUsers.filter((u) => (u.department?.trim() || "General") === selectedDepartment);
+  }, [displayedUsers, isAdminOrSuperAdmin, selectedDepartment]);
+
+  const groupedByDepartment = React.useMemo(() => {
+    const groups = new Map<string, User[]>();
+    for (const u of filteredUsers) {
+      const dept = u.department?.trim() || "General";
+      const bucket = groups.get(dept) ?? [];
+      bucket.push(u);
+      groups.set(dept, bucket);
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [filteredUsers]);
+
   const apply = async (
     input: Parameters<typeof saveUser>[0],
     success: string,
@@ -248,125 +325,294 @@ function AccountList() {
 
   return (
     <Card className="rounded-2xl">
-      <CardHeader>
-        <CardTitle className="text-base">All accounts ({state.users.length})</CardTitle>
-        <CardDescription>
-          Change a role, reset a password, deactivate or delete an account.
-        </CardDescription>
+      <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <CardTitle className="text-base">
+            {selectedDepartment === "all"
+              ? `All accounts (${displayedUsers.length})`
+              : `${selectedDepartment} (${filteredUsers.length})`}
+          </CardTitle>
+          <CardDescription>
+            Edit profiles, assign teams, configure reporting admins and task vs. monitor authority,
+            update schedules, or manage account status.
+          </CardDescription>
+        </div>
+
+        {isAdminOrSuperAdmin && displayedUsers.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Select value={selectedDepartment} onValueChange={setSelectedDepartment}>
+              <SelectTrigger className="w-[230px] h-9 text-xs" aria-label="Filter by department">
+                <SelectValue placeholder="All Departments" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Departments ({displayedUsers.length})</SelectItem>
+                {departmentCounts.map(([dept, count]) => (
+                  <SelectItem key={dept} value={dept}>
+                    {dept} ({count})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {selectedDepartment !== "all" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setSelectedDepartment("all")}
+              >
+                Show all
+              </Button>
+            )}
+          </div>
+        )}
       </CardHeader>
-      <CardContent className="space-y-3">
-        {state.users.map((u) => {
-          const canDelete = me?.role === "super_admin" && u.id !== me.id && u.id !== "u-hakeem";
-          return (
-            <div
-              key={u.id}
-              className="flex flex-col gap-3 rounded-xl border border-border p-4 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div className="flex items-center gap-3">
-                <Initials name={u.fullName} color={u.avatarColor} />
-                <div>
-                  <p className="font-medium">
-                    {u.fullName}
-                    {u.id === me!.id && (
-                      <span className="ml-2 text-xs text-muted-foreground">(you)</span>
-                    )}
-                  </p>
-                  <p className="text-xs text-muted-foreground">{u.email}</p>
-                  <UserPolicyBadge user={u} className="mt-1" />
+      <CardContent className="space-y-5">
+        {filteredUsers.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
+            No accounts found in {selectedDepartment}.
+          </div>
+        ) : (
+          groupedByDepartment.map(([dept, deptUsers]) => (
+            <div key={dept} className="space-y-3">
+              {isAdminOrSuperAdmin && (
+                <div className="flex items-center gap-2 border-b border-border/60 pb-1.5">
+                  <Building2 className="h-3.5 w-3.5 text-[#5B00A3]" />
+                  <span className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                    {dept}
+                  </span>
+                  <Badge variant="secondary" className="text-[10px]">
+                    {deptUsers.length}
+                  </Badge>
                 </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {!u.active && <Badge variant="secondary">Inactive</Badge>}
-                <Select
-                  value={u.role}
-                  onValueChange={(v) =>
-                    void apply(
-                      { userId: u.id, role: v as Role },
-                      `${u.fullName} is now ${roleLabel(v as Role)}`,
-                      ["role_change", `${u.fullName} → ${v}`],
-                    )
-                  }
-                  disabled={u.id === me!.id}
-                >
-                  <SelectTrigger className="w-[150px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="super_admin">Super Admin</SelectItem>
-                    <SelectItem value="admin">Admin</SelectItem>
-                    <SelectItem value="member">Team Member</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPolicyTarget(u)}
-                  className="gap-1.5"
-                >
-                  <CalendarClock className="h-3.5 w-3.5 text-[#5B00A3]" />
-                  Schedule & Policy
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setResetTarget(u);
-                    setResetPasswordValue("");
-                  }}
-                >
-                  Reset password
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={u.id === me!.id}
-                  onClick={() =>
-                    void apply(
-                      { userId: u.id, active: !u.active },
-                      `${u.fullName} ${u.active ? "deactivated" : "activated"}`,
-                      ["account_status", `${u.fullName} → ${u.active ? "inactive" : "active"}`],
-                    )
-                  }
-                >
-                  {u.active ? "Deactivate" : "Activate"}
-                </Button>
-                {canDelete && (
-                  <AlertDialog>
-                    <AlertDialogTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="text-destructive hover:bg-destructive/10 hover:text-destructive px-2"
-                        title="Delete account"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>Delete Account</AlertDialogTitle>
-                        <AlertDialogDescription>
-                          Are you sure you want to permanently delete the account for{" "}
-                          <span className="font-semibold text-foreground">{u.fullName}</span>? This
-                          action cannot be undone and will permanently revoke portal access.
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction
-                          onClick={() => void handleDelete(u.id, u.fullName)}
-                          className="bg-destructive hover:bg-destructive/90 text-white"
-                        >
-                          Delete Account
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
-                )}
-              </div>
+              )}
+              {deptUsers.map((u) => {
+                const reportingIds = getUserReportingAdminIds(u);
+                const reportingManagers = reportingIds
+                  .map((id) => state.users.find((x) => x.id === id))
+                  .filter((x): x is User => Boolean(x));
+                const authoritiesMap: Record<string, ReportingAdminAuthority> = {};
+                for (const id of reportingIds) {
+                  authoritiesMap[id] = getReportingAuthorityForAdmin(u, id);
+                }
+                const canEditProfile =
+                  isSuperAdmin || (canEditUsers && u.role === "member") || u.id === me?.id;
+                const canManageMember = isSuperAdmin || (canEditUsers && u.role === "member");
+                const canDelete = isSuperAdmin && u.id !== me?.id && u.id !== "u-hakeem";
+                return (
+                  <div
+                    key={u.id}
+                    className="flex flex-col gap-3 rounded-xl border border-border p-4"
+                  >
+                    <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                      <div className="flex items-start gap-3">
+                        <Initials
+                          name={u.fullName}
+                          color={u.avatarColor}
+                          src={u.avatarUrl ?? null}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-medium">
+                              {u.fullName}
+                              {u.id === me!.id && (
+                                <span className="ml-2 text-xs text-muted-foreground">(you)</span>
+                              )}
+                            </p>
+                            <Badge variant="outline" className="text-[11px] font-medium">
+                              {roleLabel(u.role)}
+                            </Badge>
+                            {!u.active && <Badge variant="secondary">Inactive</Badge>}
+                            {(u.role === "member" ||
+                              (u.role === "admin" && reportingIds.length > 0)) && (
+                              <ReportingAuthorityBadge
+                                authority={getDisplayAuthorityBadgeValue(u, me)}
+                              />
+                            )}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {u.designation} · Team:{" "}
+                            <span className="font-medium text-foreground">{u.department}</span> ·{" "}
+                            {u.email}
+                          </p>
+                          {canRoleHaveReportingAdmins(u.role) && (
+                            <p className="text-xs text-muted-foreground mt-0.5">
+                              Reporting Admin{reportingManagers.length > 1 ? "s" : ""}:{" "}
+                              <span className="font-medium text-foreground">
+                                {reportingManagers.length > 0
+                                  ? reportingManagers
+                                      .map(
+                                        (m) =>
+                                          `${m.fullName} (${
+                                            getReportingAuthorityForAdmin(u, m.id) ===
+                                            "monitor_only"
+                                              ? "Monitor Only"
+                                              : "Assign & Monitor"
+                                          })`,
+                                      )
+                                      .join(", ")
+                                  : "Unassigned"}
+                              </span>
+                            </p>
+                          )}
+                          <UserPolicyBadge user={u} className="mt-1.5" />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isSuperAdmin && (
+                          <Select
+                            value={u.role}
+                            onValueChange={(v) =>
+                              void apply(
+                                { userId: u.id, role: v as Role },
+                                `${u.fullName} is now ${roleLabel(v as Role)}`,
+                                ["role_change", `${u.fullName} → ${v}`],
+                              )
+                            }
+                            disabled={u.id === me!.id}
+                          >
+                            <SelectTrigger className="w-[140px]">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="super_admin">Super Admin</SelectItem>
+                              <SelectItem value="admin">Admin</SelectItem>
+                              <SelectItem value="member">Team Member</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        )}
+
+                        {canEditProfile && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setProfileTarget(u)}
+                            className="gap-1.5"
+                          >
+                            <Pencil className="h-3.5 w-3.5 text-[#5B00A3]" />
+                            Edit Profile
+                          </Button>
+                        )}
+
+                        {canManageMember && (
+                          <>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setPolicyTarget(u)}
+                              className="gap-1.5"
+                            >
+                              <CalendarClock className="h-3.5 w-3.5 text-[#5B00A3]" />
+                              Schedule & Policy
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setResetTarget(u);
+                                setResetPasswordValue("");
+                              }}
+                            >
+                              Reset password
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={u.id === me!.id}
+                              onClick={() =>
+                                void apply(
+                                  { userId: u.id, active: !u.active },
+                                  `${u.fullName} ${u.active ? "deactivated" : "activated"}`,
+                                  [
+                                    "account_status",
+                                    `${u.fullName} → ${u.active ? "inactive" : "active"}`,
+                                  ],
+                                )
+                              }
+                            >
+                              {u.active ? "Deactivate" : "Activate"}
+                            </Button>
+                          </>
+                        )}
+
+                        {canDelete && (
+                          <AlertDialog>
+                            <AlertDialogTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="text-destructive hover:bg-destructive/10 hover:text-destructive px-2"
+                                title="Delete account"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </AlertDialogTrigger>
+                            <AlertDialogContent>
+                              <AlertDialogHeader>
+                                <AlertDialogTitle>Delete Account</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                  Are you sure you want to permanently delete the account for{" "}
+                                  <span className="font-semibold text-foreground">
+                                    {u.fullName}
+                                  </span>
+                                  ? This action cannot be undone and will permanently revoke portal
+                                  access.
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <AlertDialogFooter>
+                                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                <AlertDialogAction
+                                  onClick={() => void handleDelete(u.id, u.fullName)}
+                                  className="bg-destructive hover:bg-destructive/90 text-white"
+                                >
+                                  Delete Account
+                                </AlertDialogAction>
+                              </AlertDialogFooter>
+                            </AlertDialogContent>
+                          </AlertDialog>
+                        )}
+                      </div>
+                    </div>
+
+                    {canRoleHaveReportingAdmins(u.role) && canManageMember && u.id !== me?.id && (
+                      <div className="border-t border-border/60 pt-3">
+                        <Label className="mb-1.5 block text-[11px] text-muted-foreground">
+                          Reporting Admins &amp; Task Authority (multiple allowed)
+                        </Label>
+                        <ReportingAdminsPicker
+                          compact
+                          admins={admins}
+                          selectedIds={reportingIds}
+                          authorities={authoritiesMap}
+                          excludeUserId={u.id}
+                          onChange={(nextIds, nextAuth) => {
+                            const primaryId = nextIds[0] ?? null;
+                            const primaryAuth =
+                              (primaryId ? nextAuth[primaryId] : undefined) ?? "assign_and_monitor";
+                            void apply(
+                              {
+                                userId: u.id,
+                                reportingAdminId: primaryId,
+                                reportingAdminIds: nextIds,
+                                reportingAdminAuthority: primaryAuth,
+                                reportingAdminAuthorities: nextAuth,
+                              },
+                              `Updated reporting admins for ${u.fullName}`,
+                              [
+                                "reporting_admin",
+                                `${u.fullName} → ${nextIds.join(", ") || "none"}`,
+                              ],
+                            );
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+          ))
+        )}
       </CardContent>
 
       <Dialog
@@ -434,6 +680,14 @@ function AccountList() {
         open={Boolean(policyTarget)}
         onOpenChange={(open) => {
           if (!open) setPolicyTarget(null);
+        }}
+      />
+
+      <EditUserProfileDialog
+        user={profileTarget}
+        open={Boolean(profileTarget)}
+        onOpenChange={(open) => {
+          if (!open) setProfileTarget(null);
         }}
       />
     </Card>

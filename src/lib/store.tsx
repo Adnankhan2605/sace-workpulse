@@ -7,7 +7,7 @@ import {
   savePortalBrandingConfig,
   saveScopedPortalState,
 } from "./db.functions";
-import { getCurrentSession, logoutPortal } from "./auth.functions";
+import { logoutPortal } from "./auth.functions";
 import { supabase } from "@/integrations/supabase/client";
 import { DEFAULT_ADMIN_PERMS, dateKey } from "./seed";
 import { DEFAULT_PORTAL_BRANDING, applyPortalBrandingToDocument } from "./branding";
@@ -28,16 +28,21 @@ import {
   type ModuleKey,
   type ModulePermissionsMap,
 } from "./permissions";
+import { playMessageNotificationSound, playUpdateNotificationSound } from "./reminder-sound";
+import { isUserReportingToAdmin } from "./reporting";
 import type { UpdatePresenceInput } from "./battalion";
 import type {
+  ActivePunchIn,
   AppNotification,
   AppState,
   AttendanceRecord,
   AttendanceStatus,
+  Conversation,
   GeofenceStatus,
   LeadDataset,
   LeaveRequest,
   Message,
+  MessageAttachment,
   OfficeGeofenceConfig,
   Perm,
   PortalBrandingConfig,
@@ -103,6 +108,7 @@ export interface PunchInLocationResult {
 interface Ctx {
   state: AppState;
   me: User | null;
+  activePunchIn: ActivePunchIn | null;
   ready: boolean;
   dbConnected: boolean;
   syncToCloud: () => Promise<void>;
@@ -145,6 +151,38 @@ interface Ctx {
   updatePresence: (
     input: UpdatePresenceInput,
   ) => Promise<{ ok: boolean; error?: string; presence?: UserPresence }>;
+  sendChatMessage: (input: {
+    id?: string | undefined;
+    conversationId: string;
+    body: string;
+    attachment?: MessageAttachment | null | undefined;
+  }) => Promise<
+    Result & { message?: Message | undefined; conversation?: Conversation | undefined }
+  >;
+  startDirectChat: (
+    targetUserId: string,
+  ) => Promise<Result & { conversation?: Conversation | undefined; existed?: boolean | undefined }>;
+  createGroupChannel: (input: {
+    name: string;
+    topic?: string | undefined;
+    participantIds: string[];
+  }) => Promise<
+    Result & { conversation?: Conversation | undefined; message?: Message | undefined }
+  >;
+  createAnnouncement: (input: {
+    title: string;
+    body: string;
+  }) => Promise<
+    Result & { conversation?: Conversation | undefined; message?: Message | undefined }
+  >;
+  addChannelMember: (
+    conversationId: string,
+    userId: string,
+  ) => Promise<Result & { conversation?: Conversation | undefined; message?: Message | undefined }>;
+  markMessagesRead: (input: {
+    conversationId?: string | undefined;
+    markAll?: boolean | undefined;
+  }) => Promise<Result>;
   reset: () => void;
 }
 
@@ -202,8 +240,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }));
   const [ready, setReady] = React.useState(false);
   const [dbConnected, setDbConnected] = React.useState(true);
+  const [bootActivePunchIn, setBootActivePunchIn] = React.useState<ActivePunchIn | null>(null);
   const loadedFromServerRef = React.useRef(false);
   const pendingSaveRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  const seenRealtimeMsgIdsRef = React.useRef<Set<string>>(new Set());
+  const seenRealtimeNotifIdsRef = React.useRef<Set<string>>(new Set());
+  const knownUnreadNotifIdsRef = React.useRef<Set<string>>(new Set());
+  const hasSeededNotifDiffRef = React.useRef(false);
+  const portalRefreshTimerRef = React.useRef<number | null>(null);
 
   const refreshPermissions = React.useCallback(async () => {
     try {
@@ -231,14 +275,136 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const sessionUserIdRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    sessionUserIdRef.current = sessionUserId;
+  }, [sessionUserId]);
+
+  const upsertConversationInState = React.useCallback((conv: Conversation) => {
+    setState((prev) => {
+      const idx = prev.conversations.findIndex((c) => c.id === conv.id);
+      const nextConvs =
+        idx >= 0
+          ? prev.conversations.map((c, i) => (i === idx ? { ...c, ...conv } : c))
+          : [conv, ...prev.conversations];
+      return { ...prev, conversations: nextConvs };
+    });
+  }, []);
+
+  const upsertMessageInState = React.useCallback((msg: Message, conv?: Conversation) => {
+    setState((prev) => {
+      const exists = prev.messages.some((m) => m.id === msg.id);
+      const nextMessages = exists
+        ? prev.messages.map((m) =>
+            m.id === msg.id
+              ? {
+                  ...m,
+                  ...msg,
+                  readBy: Array.from(new Set([...(m.readBy ?? []), ...(msg.readBy ?? [])])),
+                }
+              : m,
+          )
+        : [...prev.messages, msg];
+
+      let nextConversations = prev.conversations;
+      if (conv) {
+        const idx = prev.conversations.findIndex((c) => c.id === conv.id);
+        nextConversations =
+          idx >= 0
+            ? prev.conversations.map((c, i) => (i === idx ? { ...c, ...conv } : c))
+            : [conv, ...prev.conversations];
+      }
+
+      return {
+        ...prev,
+        conversations: nextConversations,
+        messages: nextMessages,
+      };
+    });
+  }, []);
+
+  const upsertUserInState = React.useCallback((updatedUser: User) => {
+    setUsers((prev) => {
+      const idx = prev.findIndex((u) => u.id === updatedUser.id);
+      return idx >= 0 ? prev.map((u, i) => (i === idx ? updatedUser : u)) : [...prev, updatedUser];
+    });
+    setState((prev) => {
+      const idx = prev.users.findIndex((u) => u.id === updatedUser.id);
+      const nextUsers =
+        idx >= 0
+          ? prev.users.map((u, i) => (i === idx ? updatedUser : u))
+          : [...prev.users, updatedUser];
+      return { ...prev, users: nextUsers };
+    });
+  }, []);
+
   const loadScopedState = React.useCallback(async (): Promise<Result> => {
     try {
       const res = await getScopedPortalState();
       if (res && res.ok && res.data) {
         setDbConnected(true);
         const remote = res.data;
+        const activeId = sessionUserIdRef.current;
+
+        if (activeId) {
+          const unreadForMe = (remote.notifications ?? []).filter(
+            (n) => n.userId === activeId && !n.read,
+          );
+          if (!hasSeededNotifDiffRef.current) {
+            for (const n of unreadForMe) {
+              knownUnreadNotifIdsRef.current.add(n.id);
+            }
+            for (const m of remote.messages ?? []) {
+              seenRealtimeMsgIdsRef.current.add(m.id);
+            }
+            hasSeededNotifDiffRef.current = true;
+          } else {
+            let newMsgNotif = false;
+            let newOtherNotif = false;
+            for (const n of unreadForMe) {
+              if (
+                !knownUnreadNotifIdsRef.current.has(n.id) &&
+                !seenRealtimeNotifIdsRef.current.has(n.id)
+              ) {
+                knownUnreadNotifIdsRef.current.add(n.id);
+                if (n.href?.startsWith("/messages")) {
+                  newMsgNotif = true;
+                } else {
+                  newOtherNotif = true;
+                }
+              }
+            }
+            if (newMsgNotif) {
+              void playMessageNotificationSound(activeId);
+            } else if (newOtherNotif) {
+              void playUpdateNotificationSound(activeId);
+            }
+          }
+        }
+
         setState(remote);
-        setUsers(remote.users ?? []);
+        setBootActivePunchIn((prevBoot) => {
+          if (!activeId) return null;
+          const today = dateKey(new Date());
+          const hasRemoteOpen = (remote.attendance ?? []).some(
+            (a) =>
+              a.userId === activeId && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+          );
+          if (hasRemoteOpen) return null;
+          const hasRemoteClosedToday = (remote.attendance ?? []).some(
+            (a) => a.userId === activeId && a.date === today && Boolean(a.punchOut),
+          );
+          if (hasRemoteClosedToday) return null;
+          return prevBoot;
+        });
+        setUsers((prev) => {
+          const remoteUsers = remote.users ?? [];
+          if (!activeId || remoteUsers.some((u) => u.id === activeId)) {
+            return remoteUsers;
+          }
+          const preservedSelf = prev.find((u) => u.id === activeId);
+          return preservedSelf ? [...remoteUsers, preservedSelf] : remoteUsers;
+        });
         setPerms(remote.adminPerms ?? DEFAULT_ADMIN_PERMS);
         if (remote.branding) {
           setBranding({ ...DEFAULT_PORTAL_BRANDING, ...remote.branding });
@@ -263,8 +429,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             tasks: state.tasks,
             leaves: state.leaves,
             leads: state.leads,
-            conversations: state.conversations,
-            messages: state.messages,
+            conversations: [],
+            messages: [],
             tickets: state.tickets,
             awards: state.awards,
             notifications: state.notifications,
@@ -285,29 +451,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [sessionUserId, state]);
 
-  // Load public portal branding + verify active server session on boot
+  // Load public portal branding + verify active server session via GET /api/auth/me before redirecting
   React.useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        const [session, publicBrandRes] = await Promise.all([
-          getCurrentSession(),
+        const token = getClientSessionToken();
+        const [meRes, publicBrandRes] = await Promise.all([
+          fetch("/api/auth/me", {
+            method: "GET",
+            credentials: "include",
+            headers: {
+              ...(token ? { "x-sace-session": token } : {}),
+            },
+          }),
           getPublicPortalBranding().catch(() => null),
         ]);
         if (!alive) return;
         if (publicBrandRes?.ok && publicBrandRes.branding) {
           setBranding({ ...DEFAULT_PORTAL_BRANDING, ...publicBrandRes.branding });
         }
-        if (session.authenticated && session.user) {
-          const authUser = session.user;
+
+        if (meRes.status === 401) {
+          setClientSessionToken(null);
+          setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
+          clearPortalClientStorage();
+          return;
+        }
+
+        if (!meRes.ok) {
+          setDbConnected(false);
+          return;
+        }
+
+        const payload = (await meRes.json()) as {
+          ok?: boolean;
+          user?: User;
+          permissions?: ModulePermissionsMap;
+          activePunchIn?: ActivePunchIn | null;
+          todayRecord?: AttendanceRecord | null;
+        };
+
+        if (payload.ok && payload.user) {
+          const authUser = payload.user;
           setUsers((prev) =>
             prev.some((u) => u.id === authUser.id)
               ? prev.map((u) => (u.id === authUser.id ? authUser : u))
               : [...prev, authUser],
           );
-          if (session.permissions) {
+          if (payload.permissions) {
             setModulePermissions(
-              resolveEffectivePermissions(authUser.role, session.permissions, null),
+              resolveEffectivePermissions(authUser.role, payload.permissions, null),
             );
           } else {
             setModulePermissions(
@@ -316,10 +510,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 : resolveEffectivePermissions(authUser.role, null, null),
             );
           }
+
+          const seedRecord = payload.activePunchIn?.record ?? payload.todayRecord ?? null;
+          setBootActivePunchIn(payload.activePunchIn ?? null);
+          if (seedRecord) {
+            setState((prev) => ({
+              ...prev,
+              attendance: prev.attendance.some((a) => a.id === seedRecord.id)
+                ? prev.attendance.map((a) => (a.id === seedRecord.id ? seedRecord : a))
+                : [seedRecord, ...prev.attendance],
+            }));
+          }
+
+          sessionUserIdRef.current = authUser.id;
           setSessionUserId(authUser.id);
           await loadScopedState();
         } else {
-          // Ensure any stale legacy cache is wiped if unauthenticated
           setClientSessionToken(null);
           setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
           clearPortalClientStorage();
@@ -335,11 +541,290 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [loadScopedState]);
 
+  // Periodic activity heartbeat for live login / online status visibility (never triggers auto-logout)
+  React.useEffect(() => {
+    if (!sessionUserId || typeof window === "undefined") return;
+    const sendHeartbeat = () => {
+      const token = getClientSessionToken();
+      void fetch("/api/auth/ping", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+      }).catch(() => {
+        /* ignore transient heartbeat error */
+      });
+    };
+    const interval = window.setInterval(sendHeartbeat, 60_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        sendHeartbeat();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [sessionUserId]);
+
   React.useEffect(() => {
     applyPortalBrandingToDocument(branding);
   }, [branding]);
 
+  // Real-time Server-Sent Events (SSE) subscription for instant chat, notifications & profile sync
+  React.useEffect(() => {
+    if (!sessionUserId || typeof window === "undefined" || typeof EventSource === "undefined") {
+      return;
+    }
+
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let backoffMs = 2000;
+    let hadDisconnect = false;
+
+    const connect = () => {
+      if (closed) return;
+      const token = getClientSessionToken();
+      const streamUrl = token
+        ? `/api/realtime/stream?token=${encodeURIComponent(token)}`
+        : "/api/realtime/stream";
+
+      source = new EventSource(streamUrl, { withCredentials: true });
+
+      source.addEventListener("ready", () => {
+        backoffMs = 2000;
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          void loadScopedState();
+        }
+      });
+
+      source.addEventListener("user:created", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as { user?: User };
+          if (payload.user) {
+            upsertUserInState(payload.user);
+            if (payload.user.id !== sessionUserId) {
+              void playUpdateNotificationSound(sessionUserId);
+            }
+            window.dispatchEvent(
+              new CustomEvent("workpulse:user-updated", { detail: payload.user }),
+            );
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("user:updated", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as { user?: User };
+          if (payload.user) {
+            upsertUserInState(payload.user);
+            if (payload.user.id !== sessionUserId) {
+              void playUpdateNotificationSound(sessionUserId);
+            }
+            window.dispatchEvent(
+              new CustomEvent("workpulse:user-updated", { detail: payload.user }),
+            );
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("user:deleted", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as { userId?: string };
+          if (payload.userId && payload.userId !== sessionUserId) {
+            setUsers((prev) => prev.filter((u) => u.id !== payload.userId));
+            setState((prev) => ({
+              ...prev,
+              users: prev.users.filter((u) => u.id !== payload.userId),
+            }));
+            void playUpdateNotificationSound(sessionUserId);
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("conversation:upsert", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            conversation?: Conversation;
+          };
+          if (payload.conversation) {
+            upsertConversationInState(payload.conversation);
+            if (
+              payload.conversation.createdBy &&
+              payload.conversation.createdBy !== sessionUserId
+            ) {
+              void playMessageNotificationSound(sessionUserId);
+            }
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("message:new", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            message?: Message;
+            conversation?: Conversation;
+          };
+          if (payload.message) {
+            const msg = payload.message;
+            const isIncomingNew =
+              msg.senderId !== sessionUserId && !seenRealtimeMsgIdsRef.current.has(msg.id);
+            seenRealtimeMsgIdsRef.current.add(msg.id);
+            upsertMessageInState(msg, payload.conversation);
+            if (isIncomingNew) {
+              void playMessageNotificationSound(sessionUserId);
+              if (
+                typeof window !== "undefined" &&
+                "Notification" in window &&
+                Notification.permission === "granted" &&
+                document.hidden
+              ) {
+                try {
+                  new Notification(payload.conversation?.name || "New Message in Workpulse", {
+                    body: msg.body || "Sent an attachment",
+                    tag: `workpulse-msg-${msg.id}`,
+                  });
+                } catch {
+                  /* ignore browser notification error */
+                }
+              }
+            }
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("messages:read", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            userId?: string;
+            messageIds?: string[];
+          };
+          if (
+            payload.userId &&
+            Array.isArray(payload.messageIds) &&
+            payload.messageIds.length > 0
+          ) {
+            const readerId = payload.userId;
+            const idSet = new Set(payload.messageIds);
+            setState((prev) => ({
+              ...prev,
+              messages: prev.messages.map((m) =>
+                idSet.has(m.id) && !m.readBy?.includes(readerId)
+                  ? { ...m, readBy: [...(m.readBy ?? []), readerId] }
+                  : m,
+              ),
+            }));
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("notification:new", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            notification?: AppNotification;
+          };
+          const notif = payload.notification;
+          if (notif && notif.userId === sessionUserId) {
+            const isFresh = !seenRealtimeNotifIdsRef.current.has(notif.id);
+            seenRealtimeNotifIdsRef.current.add(notif.id);
+            knownUnreadNotifIdsRef.current.add(notif.id);
+            setState((prev) =>
+              prev.notifications.some((n) => n.id === notif.id)
+                ? prev
+                : { ...prev, notifications: [notif, ...prev.notifications] },
+            );
+            if (isFresh && !notif.read) {
+              if (notif.href?.startsWith("/messages")) {
+                void playMessageNotificationSound(sessionUserId);
+              } else {
+                void playUpdateNotificationSound(sessionUserId);
+              }
+            }
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.addEventListener("portal:updated", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            actorId?: string;
+            areas?: string[];
+          };
+          if (payload.actorId && payload.actorId === sessionUserId) {
+            return;
+          }
+          void playUpdateNotificationSound(sessionUserId);
+          if (payload.areas?.includes("permissions")) {
+            void refreshPermissions();
+          }
+          if (payload.areas?.includes("mom")) {
+            window.dispatchEvent(new CustomEvent("workpulse:mom-updated"));
+          }
+          window.dispatchEvent(new CustomEvent("workpulse:portal-updated", { detail: payload }));
+          if (portalRefreshTimerRef.current) {
+            window.clearTimeout(portalRefreshTimerRef.current);
+          }
+          portalRefreshTimerRef.current = window.setTimeout(() => {
+            portalRefreshTimerRef.current = null;
+            void loadScopedState();
+          }, 250);
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
+      source.onerror = () => {
+        if (closed) return;
+        hadDisconnect = true;
+        source?.close();
+        source = null;
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        const delay = backoffMs;
+        backoffMs = Math.min(15_000, Math.round(backoffMs * 1.6));
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (portalRefreshTimerRef.current) {
+        window.clearTimeout(portalRefreshTimerRef.current);
+        portalRefreshTimerRef.current = null;
+      }
+      source?.close();
+    };
+  }, [
+    sessionUserId,
+    loadScopedState,
+    refreshPermissions,
+    upsertUserInState,
+    upsertConversationInState,
+    upsertMessageInState,
+  ]);
+
   // Persist scoped updates back to server whenever authenticated state changes
+  // Keep conversations & messages empty in portal_state save because they persist atomically in PG tables.
   React.useEffect(() => {
     if (!sessionUserId || !loadedFromServerRef.current) return;
     pendingSaveRef.current = saveScopedPortalState({
@@ -349,8 +834,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           tasks: state.tasks,
           leaves: state.leaves,
           leads: state.leads,
-          conversations: state.conversations,
-          messages: state.messages,
+          conversations: [],
+          messages: [],
           tickets: state.tickets,
           awards: state.awards,
           notifications: state.notifications,
@@ -365,7 +850,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     })
       .then(() => setDbConnected(true))
       .catch(() => setDbConnected(false));
-  }, [state, sessionUserId]);
+  }, [
+    state.attendance,
+    state.tasks,
+    state.leaves,
+    state.leads,
+    state.tickets,
+    state.awards,
+    state.notifications,
+    state.audit,
+    state.eodReports,
+    state.holidays,
+    state.monthlyReviews,
+    state.vaultItems,
+    state.ticketSeq,
+    sessionUserId,
+  ]);
 
   const refreshAccounts = React.useCallback(async () => {
     if (!sessionUserId) return;
@@ -410,6 +910,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const merged: AppState = { ...state, users, adminPerms, sessionUserId };
   const me = users.find((u) => u.id === sessionUserId) ?? null;
+
+  const activePunchIn = React.useMemo<ActivePunchIn | null>(() => {
+    if (!me) return null;
+    const today = dateKey(new Date());
+    const userAtt = merged.attendance.filter((a) => a.userId === me.id);
+    const todayOpen = userAtt.find(
+      (a) => a.date === today && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+    );
+    const latestOpen =
+      todayOpen ??
+      userAtt
+        .filter((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off")
+        .sort((a, b) => (b.date || "").localeCompare(a.date || ""))[0];
+    if (latestOpen && latestOpen.punchIn) {
+      const punchInMs = new Date(latestOpen.punchIn).getTime();
+      return {
+        id: latestOpen.id,
+        date: latestOpen.date,
+        punchIn: latestOpen.punchIn,
+        elapsedMs: Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0,
+        workMode: me.workMode ?? "WFO",
+        matchedOfficeName: latestOpen.matchedOfficeName ?? null,
+        geofenceStatus: latestOpen.geofenceStatus ?? null,
+        lateMinutes: typeof latestOpen.lateMinutes === "number" ? latestOpen.lateMinutes : 0,
+        requiredLogoutAt: latestOpen.requiredLogoutAt ?? null,
+        record: latestOpen,
+      };
+    }
+    return bootActivePunchIn;
+  }, [me, merged.attendance, bootActivePunchIn]);
 
   const effectiveModulePermissions = React.useMemo<ModulePermissionsMap>(() => {
     if (!me) return DEFAULT_MEMBER_MODULE_PERMISSIONS;
@@ -474,32 +1004,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const markModuleRead = React.useCallback(
     (route: string) => {
       if (!sessionUserId) return;
-      const canEditMessages = canEditModule("messages_tickets");
       update((d) => {
         d.notifications.forEach((n) => {
           if (n.userId === sessionUserId && n.href?.startsWith(route)) {
             n.read = true;
           }
         });
-
-        if (route.startsWith("/messages") && canEditMessages) {
-          const userConvIds = new Set(
-            d.conversations
-              .filter((c) => c.kind === "announcement" || c.participantIds?.includes(sessionUserId))
-              .map((c) => c.id),
-          );
-          d.messages.forEach((m) => {
-            if (userConvIds.has(m.conversationId) && m.senderId !== sessionUserId) {
-              if (!m.readBy) m.readBy = [];
-              if (!m.readBy.includes(sessionUserId)) {
-                m.readBy.push(sessionUserId);
-              }
-            }
-          });
-        }
       });
     },
-    [sessionUserId, update, canEditModule],
+    [sessionUserId, update],
   );
 
   const unreadCounts = React.useMemo(() => {
@@ -597,6 +1110,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     state: merged,
     adminPerms,
     me,
+    activePunchIn,
     ready,
     dbConnected,
     syncToCloud,
@@ -779,6 +1293,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         /* ignore */
       }
       clearPortalClientStorage(activeId);
+      seenRealtimeMsgIdsRef.current.clear();
+      seenRealtimeNotifIdsRef.current.clear();
+      knownUnreadNotifIdsRef.current.clear();
+      hasSeededNotifDiffRef.current = false;
+      setBootActivePunchIn(null);
       setSessionUserId(null);
       setUsers([]);
       setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
@@ -913,7 +1432,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     saveUser: async (input) => {
       try {
         const token = getClientSessionToken();
-        const response = await fetch(`/api/users/${encodeURIComponent(input.userId)}`, {
+        const isSelfUpdate = input.userId === sessionUserIdRef.current;
+        const targetEndpoint = isSelfUpdate
+          ? "/api/profile"
+          : `/api/users/${encodeURIComponent(input.userId)}`;
+        const response = await fetch(targetEndpoint, {
           method: "PUT",
           credentials: "include",
           headers: {
@@ -932,13 +1455,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (res.user) {
           const updatedUser = res.user;
-          setUsers((prev) => prev.map((u) => (u.id === updatedUser.id ? updatedUser : u)));
-          setState((prev) => ({
-            ...prev,
-            users: prev.users.map((u) => (u.id === updatedUser.id ? updatedUser : u)),
-          }));
+          // Merge updated fields safely without clearing auth tokens, sessionUserId, or active punch-in
+          upsertUserInState(updatedUser);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("workpulse:user-updated", { detail: updatedUser }),
+            );
+          }
         }
-        await loadScopedState();
         return { ok: true };
       } catch (err) {
         return { ok: false, error: errMessage(err, "Could not save profile changes.") };
@@ -1004,7 +1528,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!me) return [];
       if (me.role === "super_admin") return users;
       if (me.role === "admin")
-        return users.filter((u) => u.reportingAdminId === me.id || u.id === me.id);
+        return users.filter((u) => isUserReportingToAdmin(u, me.id) || u.id === me.id);
       return [me];
     },
 
@@ -1060,6 +1584,186 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: "Could not update presence." };
       } catch (err) {
         return { ok: false, error: errMessage(err, "Could not update presence.") };
+      }
+    },
+    sendChatMessage: async (input) => {
+      try {
+        const token = getClientSessionToken();
+        const response = await fetch("/api/messages", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify(input),
+        });
+        const res = (await response.json()) as {
+          ok?: boolean;
+          message?: Message;
+          conversation?: Conversation;
+          error?: string;
+        };
+        if (!response.ok || !res.ok || !res.message) {
+          return { ok: false, error: res.error || "Could not send message." };
+        }
+        upsertMessageInState(res.message, res.conversation);
+        return { ok: true, message: res.message, conversation: res.conversation };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not send message.") };
+      }
+    },
+    startDirectChat: async (targetUserId) => {
+      try {
+        const token = getClientSessionToken();
+        const response = await fetch("/api/conversations", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ kind: "direct", targetUserId }),
+        });
+        const res = (await response.json()) as {
+          ok?: boolean;
+          conversation?: Conversation;
+          existed?: boolean;
+          error?: string;
+        };
+        if (!response.ok || !res.ok || !res.conversation) {
+          return { ok: false, error: res.error || "Could not start direct chat." };
+        }
+        upsertConversationInState(res.conversation);
+        return { ok: true, conversation: res.conversation, existed: res.existed };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not start direct chat.") };
+      }
+    },
+    createGroupChannel: async (input) => {
+      try {
+        const token = getClientSessionToken();
+        const response = await fetch("/api/conversations", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ kind: "group", ...input }),
+        });
+        const res = (await response.json()) as {
+          ok?: boolean;
+          conversation?: Conversation;
+          message?: Message;
+          error?: string;
+        };
+        if (!response.ok || !res.ok || !res.conversation) {
+          return { ok: false, error: res.error || "Could not create team channel." };
+        }
+        upsertConversationInState(res.conversation);
+        if (res.message) upsertMessageInState(res.message, res.conversation);
+        return { ok: true, conversation: res.conversation, message: res.message };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not create team channel.") };
+      }
+    },
+    createAnnouncement: async (input) => {
+      try {
+        const token = getClientSessionToken();
+        const response = await fetch("/api/conversations", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ kind: "announcement", ...input }),
+        });
+        const res = (await response.json()) as {
+          ok?: boolean;
+          conversation?: Conversation;
+          message?: Message;
+          error?: string;
+        };
+        if (!response.ok || !res.ok || !res.conversation) {
+          return { ok: false, error: res.error || "Could not publish announcement." };
+        }
+        upsertConversationInState(res.conversation);
+        if (res.message) upsertMessageInState(res.message, res.conversation);
+        return { ok: true, conversation: res.conversation, message: res.message };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not publish announcement.") };
+      }
+    },
+    addChannelMember: async (conversationId, userId) => {
+      try {
+        const token = getClientSessionToken();
+        const response = await fetch(
+          `/api/conversations/${encodeURIComponent(conversationId)}/members`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { "x-sace-session": token } : {}),
+            },
+            body: JSON.stringify({ userId }),
+          },
+        );
+        const res = (await response.json()) as {
+          ok?: boolean;
+          conversation?: Conversation;
+          message?: Message;
+          error?: string;
+        };
+        if (!response.ok || !res.ok || !res.conversation) {
+          return { ok: false, error: res.error || "Could not add teammate to channel." };
+        }
+        upsertConversationInState(res.conversation);
+        if (res.message) upsertMessageInState(res.message, res.conversation);
+        return { ok: true, conversation: res.conversation, message: res.message };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not add teammate to channel.") };
+      }
+    },
+    markMessagesRead: async (input) => {
+      const readerId = sessionUserIdRef.current;
+      if (!readerId) return { ok: false, error: "Not authenticated" };
+
+      setState((prev) => ({
+        ...prev,
+        messages: prev.messages.map((m) => {
+          if (!input.markAll && input.conversationId && m.conversationId !== input.conversationId) {
+            return m;
+          }
+          if (m.readBy?.includes(readerId)) return m;
+          return { ...m, readBy: [...(m.readBy ?? []), readerId] };
+        }),
+        notifications: input.markAll
+          ? prev.notifications.map((n) =>
+              n.userId === readerId && n.href?.startsWith("/messages") ? { ...n, read: true } : n,
+            )
+          : prev.notifications,
+      }));
+
+      try {
+        const token = getClientSessionToken();
+        const response = await fetch("/api/messages/read", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify(input),
+        });
+        const res = (await response.json()) as { ok?: boolean; error?: string };
+        return response.ok && res.ok
+          ? { ok: true }
+          : { ok: false, error: res.error || "Could not mark messages read." };
+      } catch (err) {
+        return { ok: false, error: errMessage(err, "Could not mark messages read.") };
       }
     },
     reset: () => {

@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { PASSWORD_POLICY_ERROR, isSafeImageSrc, isStrongPassword } from "./security.ts";
-import { WEEKDAYS, WORK_MODE_VALUES, type Perm, type User } from "./types.ts";
+import {
+  REPORTING_ADMIN_AUTHORITY_VALUES,
+  WEEKDAYS,
+  WORK_MODE_VALUES,
+  type Perm,
+  type User,
+} from "./types.ts";
 
 export const ALL_VALID_PERMS = [
   "manage_users",
@@ -79,6 +85,24 @@ export function normalizeAccountPayloadKeys(raw: unknown): Record<string, unknow
   if (src["geoFenceMandatory"] === undefined && src["geo_fence_mandatory"] !== undefined) {
     src["geoFenceMandatory"] = src["geo_fence_mandatory"];
   }
+  if (src["reportingAdminId"] === undefined && src["reporting_admin_id"] !== undefined) {
+    src["reportingAdminId"] = src["reporting_admin_id"];
+  }
+  if (
+    src["reportingAdminAuthority"] === undefined &&
+    src["reporting_admin_authority"] !== undefined
+  ) {
+    src["reportingAdminAuthority"] = src["reporting_admin_authority"];
+  }
+  if (src["reportingAdminIds"] === undefined && src["reporting_admin_ids"] !== undefined) {
+    src["reportingAdminIds"] = src["reporting_admin_ids"];
+  }
+  if (
+    src["reportingAdminAuthorities"] === undefined &&
+    src["reporting_admin_authorities"] !== undefined
+  ) {
+    src["reportingAdminAuthorities"] = src["reporting_admin_authorities"];
+  }
   return src;
 }
 
@@ -105,6 +129,14 @@ export const CreateAccountSchema = z.object({
   department: z.string().trim().max(100).optional().default("General"),
   role: z.enum(["super_admin", "admin", "member"]).default("member"),
   reportingAdminId: z.string().max(64).nullable().optional().default(null),
+  reportingAdminIds: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
+  reportingAdminAuthority: z
+    .enum(REPORTING_ADMIN_AUTHORITY_VALUES)
+    .optional()
+    .default("assign_and_monitor"),
+  reportingAdminAuthorities: z
+    .record(z.string().min(1).max(64), z.enum(REPORTING_ADMIN_AUTHORITY_VALUES))
+    .optional(),
   avatarColor: z.string().trim().min(1).max(48).optional().default("var(--brand-gold)"),
   skipSchedule: z.boolean().optional().default(false),
   casualBalance: OptionalQuotaSchema(12),
@@ -132,6 +164,11 @@ export const SaveAccountSchema = z.object({
     .nullable()
     .optional(),
   reportingAdminId: z.string().max(64).nullable().optional(),
+  reportingAdminIds: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
+  reportingAdminAuthority: z.enum(REPORTING_ADMIN_AUTHORITY_VALUES).optional(),
+  reportingAdminAuthorities: z
+    .record(z.string().min(1).max(64), z.enum(REPORTING_ADMIN_AUTHORITY_VALUES))
+    .optional(),
   casualBalance: OptionalQuotaSchema(12),
   sickBalance: OptionalQuotaSchema(12),
   shiftStartTime: NullableTimeSchema,

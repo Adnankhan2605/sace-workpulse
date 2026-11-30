@@ -3,9 +3,11 @@ import { createFileRoute } from "@tanstack/react-router";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Clock,
   Database,
+  Download,
   ImagePlus,
   Loader2,
   Lock,
@@ -23,7 +25,9 @@ import {
 import { AppShell, Initials, PageHeader, roleLabel } from "@/components/app-shell";
 import { PortalBrandingSettings } from "@/components/portal-branding-settings";
 import { SmtpIntegrationSettings } from "@/components/smtp-integration-settings";
+import { WorkpulseManualDialog } from "@/components/workpulse-manual-dialog";
 import { getClientSessionToken } from "@/lib/portal-session-client";
+import { downloadWorkpulseManualPdf } from "@/lib/workpulse-manual";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -80,6 +84,8 @@ function SettingsPage() {
   const [vision, setVision] = React.useState(me?.dailyVision ?? "");
   const [password, setPassword] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [manualOpen, setManualOpen] = React.useState(false);
+  const [manualDownloading, setManualDownloading] = React.useState(false);
 
   const [geoEnabled, setGeoEnabled] = React.useState(currentGeofence.enabled);
   const [offices, setOffices] = React.useState<OfficeLocation[]>(() =>
@@ -290,7 +296,7 @@ function SettingsPage() {
   }
 
   async function pickAvatar(file: File | undefined) {
-    if (!file || !me || !canEditSettings) return;
+    if (!file || !me) return;
     setBusy(true);
     try {
       const avatarUrl = await toAvatarDataUrl(file);
@@ -302,6 +308,18 @@ function SettingsPage() {
       toast.error(e instanceof Error ? e.message : "Could not save the photo");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleDownloadManualPdf() {
+    setManualDownloading(true);
+    try {
+      await downloadWorkpulseManualPdf();
+      toast.success("Workpulse User Manual PDF downloaded.");
+    } catch {
+      toast.error("Could not generate Workpulse User Manual PDF.");
+    } finally {
+      setManualDownloading(false);
     }
   }
 
@@ -322,32 +340,30 @@ function SettingsPage() {
                 {roleLabel(me.role)} · @{me.username}
               </p>
             </div>
-            {canEditSettings && (
-              <div className="ml-auto">
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  className="hidden"
-                  onChange={(e) => void pickAvatar(e.target.files?.[0])}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => fileRef.current?.click()}
-                >
-                  <ImagePlus className="mr-1 h-4 w-4" /> Change photo
-                </Button>
-              </div>
-            )}
+            <div className="ml-auto">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="hidden"
+                onChange={(e) => void pickAvatar(e.target.files?.[0])}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => fileRef.current?.click()}
+              >
+                <ImagePlus className="mr-1 h-4 w-4" /> Change photo
+              </Button>
+            </div>
           </div>
           <form
             className="space-y-4"
             onSubmit={async (e) => {
               e.preventDefault();
-              if (!me || !canEditSettings) return;
+              if (!me) return;
               setBusy(true);
               const res = await saveUser({
                 userId: me.id,
@@ -371,7 +387,7 @@ function SettingsPage() {
                 id="name"
                 value={fullName || ""}
                 onChange={(e) => setFullName(e.target.value)}
-                disabled={busy || !canEditSettings}
+                disabled={busy}
                 required
               />
             </div>
@@ -382,7 +398,7 @@ function SettingsPage() {
                 type="email"
                 value={email || ""}
                 onChange={(e) => setEmail(e.target.value)}
-                disabled={busy || !canEditSettings}
+                disabled={busy}
                 required
               />
             </div>
@@ -392,7 +408,7 @@ function SettingsPage() {
                 id="designation"
                 value={designation || ""}
                 onChange={(e) => setDesignation(e.target.value)}
-                disabled={busy || !canEditSettings}
+                disabled={busy}
               />
             </div>
             <div className="space-y-2">
@@ -401,15 +417,13 @@ function SettingsPage() {
                 id="vision"
                 value={vision || ""}
                 onChange={(e) => setVision(e.target.value)}
-                disabled={busy || !canEditSettings}
+                disabled={busy}
                 rows={3}
               />
             </div>
-            {canEditSettings && (
-              <Button type="submit" disabled={busy}>
-                Save profile
-              </Button>
-            )}
+            <Button type="submit" disabled={busy}>
+              Save profile
+            </Button>
           </form>
         </CardContent>
       </Card>
@@ -422,7 +436,7 @@ function SettingsPage() {
               className="space-y-4"
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!me || !canEditSettings) return;
+                if (!me) return;
                 if (!isStrongPassword(password)) {
                   toast.error(PASSWORD_POLICY_ERROR);
                   return;
@@ -447,14 +461,12 @@ function SettingsPage() {
                   value={password || ""}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••"
-                  disabled={busy || !canEditSettings}
+                  disabled={busy}
                 />
               </div>
-              {canEditSettings && (
-                <Button type="submit" variant="outline" disabled={busy}>
-                  Update password
-                </Button>
-              )}
+              <Button type="submit" variant="outline" disabled={busy}>
+                Update password
+              </Button>
             </form>
           </CardContent>
         </Card>
@@ -563,6 +575,49 @@ function SettingsPage() {
                 local file fallbacks disabled.
               </p>
             )}
+          </CardContent>
+        </Card>
+
+        <Card className="rounded-2xl border-border">
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 p-5">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <BookOpen className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-semibold text-foreground">Workpulse User Manual (PDF)</h3>
+                <p className="text-xs text-muted-foreground">
+                  Complete step-by-step guide covering every Workpulse module, role permission, and
+                  daily workflow.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => setManualOpen(true)}
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                Open Manual
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="gap-1.5"
+                disabled={manualDownloading}
+                onClick={() => void handleDownloadManualPdf()}
+              >
+                {manualDownloading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                Download PDF
+              </Button>
+            </div>
           </CardContent>
         </Card>
       </div>
@@ -877,6 +932,34 @@ function SettingsPage() {
             ? "Manage your profile, personal mail integration, portal branding, and office geofencing preferences."
             : "Manage your profile, personal SMTP mail integration, and portal preferences."
         }
+        actions={
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => setManualOpen(true)}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              Open User Manual
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="gap-1.5"
+              disabled={manualDownloading}
+              onClick={() => void handleDownloadManualPdf()}
+            >
+              {manualDownloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              Download PDF
+            </Button>
+          </div>
+        }
       />
 
       <Tabs defaultValue="profile" className="space-y-6">
@@ -916,6 +999,7 @@ function SettingsPage() {
           </>
         )}
       </Tabs>
+      <WorkpulseManualDialog open={manualOpen} onOpenChange={setManualOpen} />
     </>
   );
 }

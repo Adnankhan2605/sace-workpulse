@@ -1,5 +1,13 @@
 import { z } from "zod";
-import type { AttendanceRecord, EodReport, LeaveRequest, Role, Task, WorkMode } from "./types";
+import type {
+  AttendanceRecord,
+  EodReport,
+  LeaveRequest,
+  ReportingAdminAuthority,
+  Role,
+  Task,
+  WorkMode,
+} from "./types";
 
 export const INITIATIVE_STATUS_VALUES = ["on_track", "at_risk", "completed"] as const;
 export type InitiativeStatus = (typeof INITIATIVE_STATUS_VALUES)[number];
@@ -176,7 +184,11 @@ export interface OwnerEmployeeAnalytics {
   role: Role;
   active: boolean;
   reportingAdminId: string | null;
+  reportingAdminIds: string[];
   reportingAdminName: string | null;
+  reportingAdminNames: string[];
+  reportingAdminAuthority: ReportingAdminAuthority;
+  reportingAdminAuthorities: Record<string, ReportingAdminAuthority>;
   avatarColor: string;
   avatarUrl: string | null;
   casualBalance: number;
@@ -195,6 +207,8 @@ export interface OwnerEmployeeAnalytics {
   battalionNames: string[];
   companyIds: string[];
   companyNames: string[];
+  lastLoginAt: string | null;
+  lastActiveAt: string | null;
   todayAttendanceStatus: OwnerTodayAttendanceState;
   todayPunchIn: string | null;
   todayPunchOut: string | null;

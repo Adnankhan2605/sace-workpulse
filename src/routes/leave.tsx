@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useApp, dateKey, newId, isoNow } from "@/lib/store";
+import { getUserReportingAdminIds } from "@/lib/reporting";
 import { fmtDate, titleCase } from "@/lib/format";
 import type { LeaveType } from "@/lib/types";
 
@@ -350,13 +351,14 @@ function ApplyLeaveDialog() {
                   createdAt: isoNow(),
                 });
               });
-              if (me!.reportingAdminId)
+              for (const adminId of getUserReportingAdminIds(me!)) {
                 notify(
-                  me!.reportingAdminId,
+                  adminId,
                   "New leave request",
                   `${me!.fullName} requested ${form.type} leave`,
                   "/leave",
                 );
+              }
               toast.success("Leave request submitted");
               setOpen(false);
             }}

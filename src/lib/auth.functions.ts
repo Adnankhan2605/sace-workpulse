@@ -59,16 +59,39 @@ export const logoutPortal = createServerFn({ method: "POST" }).handler(async () 
 
 export const getCurrentSession = createServerFn({ method: "GET" }).handler(async () => {
   try {
-    const { resolveAuthenticatedUser } = await import("./auth.server.ts");
+    const { resolveAuthenticatedUser, touchUserLastActive, getAttendanceStatusForUser } =
+      await import("./auth.server.ts");
     const auth = await resolveAuthenticatedUser();
     if (!auth) {
-      return { authenticated: false as const, user: null, permissions: null };
+      return {
+        authenticated: false as const,
+        user: null,
+        permissions: null,
+        activePunchIn: null,
+        todayRecord: null,
+      };
     }
     const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
-    const permissions = await getEffectivePermissionsForUser(auth.userId, auth.role);
-    return { authenticated: true as const, user: auth.user, permissions };
+    const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
+      touchUserLastActive(auth.userId),
+      getEffectivePermissionsForUser(auth.userId, auth.role),
+      getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+    ]);
+    return {
+      authenticated: true as const,
+      user: { ...auth.user, lastActiveAt },
+      permissions,
+      activePunchIn: attendanceStatus.activePunchIn,
+      todayRecord: attendanceStatus.todayRecord,
+    };
   } catch (err) {
     console.error("[SACE Auth] getCurrentSession error:", err);
-    return { authenticated: false as const, user: null, permissions: null };
+    return {
+      authenticated: false as const,
+      user: null,
+      permissions: null,
+      activePunchIn: null,
+      todayRecord: null,
+    };
   }
 });

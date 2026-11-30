@@ -11,11 +11,21 @@ import {
 } from "./permissions.ts";
 import { checkRateLimit, getClientIpFromRequest } from "./rate-limit.server.ts";
 import { PASSWORD_POLICY_ERROR, isStrongPassword } from "./security.ts";
+import { dateKey } from "./seed.ts";
 import { DEFAULT_ADMIN_PERMS, createEmptyPortalState } from "./seed.ts";
-import type { AppState, Perm, Role, User } from "./types.ts";
+import type {
+  ActivePunchIn,
+  AppState,
+  AttendanceRecord,
+  Perm,
+  ReportingAdminAuthority,
+  Role,
+  User,
+  WorkMode,
+} from "./types.ts";
 
 export const SESSION_COOKIE_NAME = "sace_session";
-const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const PORTAL_STATE_ID = "current_state";
 
 const SUPER_ADMIN_EMAIL = "superadmin@sace.com";
@@ -24,6 +34,7 @@ const SUPER_ADMIN_USERNAME = "superadmin@sace.com";
 declare global {
   var _ephemeralSessionSecret: string | undefined;
   var _portalInitPromise: Promise<void> | undefined;
+  var _workpulseLastActiveTouchMap: Map<string, { atMs: number; iso: string }> | undefined;
 }
 
 function getSessionSecret(): string {
@@ -191,6 +202,40 @@ export function clearSessionCookie(): void {
 export function toPublicUser(row: typeof schema.users.$inferSelect): User {
   const rawMode = (row.workMode ?? "WFO").trim();
   const workMode = rawMode === "WFH" || rawMode === "Hybrid" ? rawMode : "WFO";
+  const reportingAdminAuthority: ReportingAdminAuthority =
+    row.reportingAdminAuthority === "monitor_only" ? "monitor_only" : "assign_and_monitor";
+  const seenAdminIds = new Set<string>();
+  const reportingAdminIds: string[] = [];
+  if (Array.isArray(row.reportingAdminIds)) {
+    for (const rawId of row.reportingAdminIds) {
+      if (typeof rawId === "string") {
+        const id = rawId.trim();
+        if (id && id !== row.id && !seenAdminIds.has(id)) {
+          seenAdminIds.add(id);
+          reportingAdminIds.push(id);
+        }
+      }
+    }
+  }
+  if (typeof row.reportingAdminId === "string") {
+    const legacyId = row.reportingAdminId.trim();
+    if (legacyId && legacyId !== row.id && !seenAdminIds.has(legacyId)) {
+      seenAdminIds.add(legacyId);
+      reportingAdminIds.push(legacyId);
+    }
+  }
+  const reportingAdminAuthorities: Record<string, ReportingAdminAuthority> = {};
+  const rawMap =
+    row.reportingAdminAuthorities &&
+    typeof row.reportingAdminAuthorities === "object" &&
+    !Array.isArray(row.reportingAdminAuthorities)
+      ? row.reportingAdminAuthorities
+      : {};
+  for (const adminId of reportingAdminIds) {
+    const val = rawMap[adminId];
+    reportingAdminAuthorities[adminId] =
+      val === "monitor_only" || val === "assign_and_monitor" ? val : reportingAdminAuthority;
+  }
   return {
     id: row.id,
     fullName: row.fullName,
@@ -199,7 +244,10 @@ export function toPublicUser(row: typeof schema.users.$inferSelect): User {
     designation: row.designation,
     department: row.department,
     role: (row.role as Role) || "member",
-    reportingAdminId: row.reportingAdminId,
+    reportingAdminId: reportingAdminIds[0] ?? null,
+    reportingAdminIds,
+    reportingAdminAuthority,
+    reportingAdminAuthorities,
     active: row.active,
     dailyVision: row.dailyVision,
     avatarColor: row.avatarColor,
@@ -211,6 +259,8 @@ export function toPublicUser(row: typeof schema.users.$inferSelect): User {
     weekOffs: Array.isArray(row.weekOffs) ? row.weekOffs : null,
     workMode,
     geoFenceMandatory: row.geoFenceMandatory ?? true,
+    lastLoginAt: row.lastLoginAt ?? null,
+    lastActiveAt: row.lastActiveAt ?? null,
   };
 }
 
@@ -242,6 +292,9 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "department" text NOT NULL,
       "role" text DEFAULT 'member' NOT NULL,
       "reporting_admin_id" text,
+      "reporting_admin_ids" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "reporting_admin_authority" text DEFAULT 'assign_and_monitor' NOT NULL,
+      "reporting_admin_authorities" jsonb DEFAULT '{}'::jsonb NOT NULL,
       "active" boolean DEFAULT true NOT NULL,
       "daily_vision" text,
       "avatar_color" text DEFAULT '#8B5CF6' NOT NULL,
@@ -256,6 +309,28 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "created_at" timestamp with time zone DEFAULT now()
     )
   `);
+  await db.execute(
+    sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "reporting_admin_authority" text DEFAULT 'assign_and_monitor' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "reporting_admin_ids" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "reporting_admin_authorities" jsonb DEFAULT '{}'::jsonb NOT NULL`,
+  );
+  await db.execute(sql`
+    UPDATE "users"
+    SET
+      "reporting_admin_ids" = jsonb_build_array("reporting_admin_id"),
+      "reporting_admin_authorities" = CASE
+        WHEN "reporting_admin_authorities" IS NULL OR "reporting_admin_authorities" = '{}'::jsonb
+        THEN jsonb_build_object("reporting_admin_id", COALESCE("reporting_admin_authority", 'assign_and_monitor'))
+        ELSE "reporting_admin_authorities"
+      END
+    WHERE "reporting_admin_id" IS NOT NULL
+      AND btrim("reporting_admin_id") <> ''
+      AND jsonb_array_length(COALESCE("reporting_admin_ids", '[]'::jsonb)) = 0
+  `);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "shift_start_time" text`);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "shift_end_time" text`);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "week_offs" jsonb`);
@@ -265,6 +340,36 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(
     sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "geo_fence_mandatory" boolean DEFAULT true NOT NULL`,
   );
+  await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "last_login_at" text`);
+  await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "last_active_at" text`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "conversations" (
+      "id" text PRIMARY KEY NOT NULL,
+      "name" text NOT NULL,
+      "kind" text DEFAULT 'direct' NOT NULL,
+      "participant_ids" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "topic" text,
+      "created_by" text,
+      "created_at" text,
+      "updated_at" text
+    )
+  `);
+  await db.execute(sql`ALTER TABLE "conversations" ADD COLUMN IF NOT EXISTS "topic" text`);
+  await db.execute(sql`ALTER TABLE "conversations" ADD COLUMN IF NOT EXISTS "created_by" text`);
+  await db.execute(sql`ALTER TABLE "conversations" ADD COLUMN IF NOT EXISTS "created_at" text`);
+  await db.execute(sql`ALTER TABLE "conversations" ADD COLUMN IF NOT EXISTS "updated_at" text`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "messages" (
+      "id" text PRIMARY KEY NOT NULL,
+      "conversation_id" text NOT NULL,
+      "sender_id" text NOT NULL,
+      "body" text NOT NULL,
+      "at" text NOT NULL,
+      "read_by" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "attachment" jsonb
+    )
+  `);
+  await db.execute(sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "attachment" jsonb`);
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "user_smtp_configs" (
       "user_id" text PRIMARY KEY NOT NULL,
@@ -489,6 +594,9 @@ async function runStartupMigration(): Promise<void> {
     .onConflictDoNothing({
       target: [schema.rolePermissions.role, schema.rolePermissions.moduleKey],
     });
+
+  const { migratePortalMessagesToTables } = await import("./messages.server.ts");
+  await migratePortalMessagesToTables();
 }
 
 export async function initializeDatabaseOnStartup(): Promise<void> {
@@ -517,12 +625,164 @@ export async function getAdminPermsFromState(): Promise<Perm[]> {
   return Array.isArray(state?.adminPerms) ? state.adminPerms : DEFAULT_ADMIN_PERMS;
 }
 
+async function syncSingleUserTimestampsToPortalState(
+  userId: string,
+  patch: { lastLoginAt?: string; lastActiveAt?: string },
+): Promise<void> {
+  try {
+    const stateRows = await db
+      .select({ data: schema.portalState.data })
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1);
+    const current = stateRows[0]?.data as AppState | undefined;
+    if (!current || !Array.isArray(current.users)) return;
+    let changed = false;
+    const nextUsers = current.users.map((u) => {
+      if (u.id !== userId) return u;
+      changed = true;
+      return {
+        ...u,
+        ...(patch.lastLoginAt !== undefined ? { lastLoginAt: patch.lastLoginAt } : {}),
+        ...(patch.lastActiveAt !== undefined ? { lastActiveAt: patch.lastActiveAt } : {}),
+      };
+    });
+    if (!changed) return;
+    await db
+      .update(schema.portalState)
+      .set({
+        data: { ...current, users: nextUsers },
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID));
+  } catch (err) {
+    console.warn("[SACE Auth] Non-fatal portal_state user timestamp sync error:", err);
+  }
+}
+
+export async function touchUserLastActive(userId: string, force = false): Promise<string> {
+  if (!hasPostgresConfig() || !userId) {
+    return new Date().toISOString();
+  }
+  if (!global._workpulseLastActiveTouchMap) {
+    global._workpulseLastActiveTouchMap = new Map();
+  }
+  const nowMs = Date.now();
+  const prev = global._workpulseLastActiveTouchMap.get(userId);
+  if (!force && prev && nowMs - prev.atMs < 30_000) {
+    return prev.iso;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const wasInactiveLong = !prev || nowMs - prev.atMs >= 120_000;
+  global._workpulseLastActiveTouchMap.set(userId, { atMs: nowMs, iso: nowIso });
+
+  try {
+    const [updated] = await db
+      .update(schema.users)
+      .set({ lastActiveAt: nowIso })
+      .where(eq(schema.users.id, userId))
+      .returning();
+
+    if (updated && (force || wasInactiveLong)) {
+      await syncSingleUserTimestampsToPortalState(userId, { lastActiveAt: nowIso });
+      const { publishBroadcast } = await import("./realtime.server.ts");
+      publishBroadcast("user:updated", { user: toPublicUser(updated) });
+    }
+  } catch (err) {
+    console.warn("[SACE Auth] touchUserLastActive failed:", err);
+  }
+  return nowIso;
+}
+
+export async function getAttendanceStatusForUser(
+  userId: string,
+  workModeHint?: WorkMode,
+): Promise<{
+  activePunchIn: ActivePunchIn | null;
+  todayRecord: AttendanceRecord | null;
+}> {
+  if (!hasPostgresConfig() || !userId) {
+    return { activePunchIn: null, todayRecord: null };
+  }
+  try {
+    const rows = await db
+      .select({ data: schema.portalState.data })
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1);
+    const state = rows[0]?.data as Partial<AppState> | undefined;
+    const attendance = Array.isArray(state?.attendance) ? state.attendance : [];
+    const today = dateKey(new Date());
+
+    const userRecords = attendance.filter((rec) => rec && rec.userId === userId);
+    const todayRecord = userRecords.find((rec) => rec.date === today) ?? null;
+
+    let openRec: AttendanceRecord | null =
+      todayRecord && todayRecord.punchIn && !todayRecord.punchOut ? todayRecord : null;
+
+    if (!openRec) {
+      const openCandidates = userRecords
+        .filter((rec) => Boolean(rec.punchIn) && !rec.punchOut && rec.status !== "week_off")
+        .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+      openRec = openCandidates[0] ?? null;
+    }
+
+    if (!openRec || !openRec.punchIn) {
+      return { activePunchIn: null, todayRecord };
+    }
+
+    const punchInMs = new Date(openRec.punchIn).getTime();
+    const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
+
+    let resolvedWorkMode: WorkMode = workModeHint ?? "WFO";
+    if (!workModeHint) {
+      const userRows = await db
+        .select({ workMode: schema.users.workMode })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId))
+        .limit(1);
+      const rawMode = (userRows[0]?.workMode ?? "WFO").trim();
+      resolvedWorkMode = rawMode === "WFH" || rawMode === "Hybrid" ? rawMode : "WFO";
+    }
+
+    const activePunchIn: ActivePunchIn = {
+      id: openRec.id,
+      date: openRec.date,
+      punchIn: openRec.punchIn,
+      elapsedMs,
+      workMode: resolvedWorkMode,
+      matchedOfficeName: openRec.matchedOfficeName ?? null,
+      geofenceStatus: openRec.geofenceStatus ?? null,
+      lateMinutes: typeof openRec.lateMinutes === "number" ? openRec.lateMinutes : 0,
+      requiredLogoutAt: openRec.requiredLogoutAt ?? null,
+      record: openRec,
+    };
+
+    return { activePunchIn, todayRecord };
+  } catch (err) {
+    console.warn("[SACE Auth] getAttendanceStatusForUser failed:", err);
+    return { activePunchIn: null, todayRecord: null };
+  }
+}
+
 export async function resolveAuthenticatedUserFromRequest(req?: Request | null): Promise<{
   userId: string;
   role: Role;
   user: User;
 } | null> {
   const sessionHeader = req?.headers?.get("x-sace-session")?.trim() ?? "";
+  let streamQueryToken = "";
+  if (req?.url) {
+    try {
+      const parsedUrl = new URL(req.url);
+      if (parsedUrl.pathname === "/api/realtime/stream") {
+        streamQueryToken = parsedUrl.searchParams.get("token")?.trim() ?? "";
+      }
+    } catch {
+      /* ignore URL parse error */
+    }
+  }
   const cookieHeader = req?.headers?.get("cookie") ?? "";
   let cookieToken = "";
   if (cookieHeader) {
@@ -546,8 +806,8 @@ export async function resolveAuthenticatedUserFromRequest(req?: Request | null):
     return null;
   }
 
-  // 1. Check signed HttpOnly portal session cookie OR x-sace-session signed header
-  const candidateToken = startCookie || cookieToken || sessionHeader;
+  // 1. Check signed HttpOnly portal session cookie OR x-sace-session signed header OR SSE stream token
+  const candidateToken = startCookie || cookieToken || sessionHeader || streamQueryToken;
   if (candidateToken) {
     const sub = verifySignedToken(candidateToken);
     if (sub) {
@@ -707,19 +967,49 @@ export async function authenticatePortalLogin(
       return { ok: false, status: 401, error: "Invalid username/email or password." };
     }
 
-    // Automatically upgrade any legacy plaintext password to scrypt hash
+    const nowIso = new Date().toISOString();
+    const updatePatch: Partial<typeof schema.users.$inferInsert> = {
+      lastLoginAt: nowIso,
+      lastActiveAt: nowIso,
+    };
     if (needsRehash) {
-      await db
-        .update(schema.users)
-        .set({ password: hashPassword(parsed.data.password) })
-        .where(eq(schema.users.id, userRow.id));
+      updatePatch.password = hashPassword(parsed.data.password);
+    }
+
+    const [updatedUserRow] = await db
+      .update(schema.users)
+      .set(updatePatch)
+      .where(eq(schema.users.id, userRow.id))
+      .returning();
+
+    const effectiveRow = updatedUserRow ?? {
+      ...userRow,
+      lastLoginAt: nowIso,
+      lastActiveAt: nowIso,
+    };
+    const publicUser = toPublicUser(effectiveRow);
+
+    if (!global._workpulseLastActiveTouchMap) {
+      global._workpulseLastActiveTouchMap = new Map();
+    }
+    global._workpulseLastActiveTouchMap.set(userRow.id, { atMs: Date.now(), iso: nowIso });
+
+    await syncSingleUserTimestampsToPortalState(userRow.id, {
+      lastLoginAt: nowIso,
+      lastActiveAt: nowIso,
+    });
+    try {
+      const { publishBroadcast } = await import("./realtime.server.ts");
+      publishBroadcast("user:updated", { user: publicUser });
+    } catch {
+      /* ignore realtime broadcast errors on login */
     }
 
     const sessionToken = createSignedToken(userRow.id);
     return {
       ok: true,
       status: 200,
-      user: toPublicUser(userRow),
+      user: publicUser,
       sessionToken,
     };
   } catch (err) {

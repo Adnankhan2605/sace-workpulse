@@ -71,6 +71,15 @@ function MomPage() {
     void fetchWorkspace();
   }, [fetchWorkspace]);
 
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onMomUpdated = () => {
+      void fetchWorkspace();
+    };
+    window.addEventListener("workpulse:mom-updated", onMomUpdated);
+    return () => window.removeEventListener("workpulse:mom-updated", onMomUpdated);
+  }, [fetchWorkspace]);
+
   const userNameById = React.useMemo(() => {
     const map = new Map<string, string>();
     for (const u of state.users ?? []) {

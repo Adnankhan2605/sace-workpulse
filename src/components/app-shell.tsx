@@ -33,10 +33,18 @@ import {
   Trash2,
   Trophy,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { useApp, type Perm, dateKey } from "@/lib/store";
 import { getModuleKeyForRoute, type ModuleKey } from "@/lib/permissions";
+import {
+  isPortalNotificationSoundEnabled,
+  playUpdateNotificationSound,
+  setPortalNotificationSoundEnabled,
+  unlockReminderAudio,
+} from "@/lib/reminder-sound";
 import { resolveEffectiveLogoSrc } from "@/lib/branding";
 import { formatDistanceMeters } from "@/lib/geofence";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
@@ -195,7 +203,12 @@ const NAV: NavItem[] = [
     roles: ["super_admin", "admin", "member"],
     moduleKey: "audit",
   },
-  { to: "/roles", label: "Roles & Permissions", icon: ShieldCheck, roles: ["super_admin"] },
+  {
+    to: "/roles",
+    label: "Roles & Permissions",
+    icon: ShieldCheck,
+    roles: ["super_admin", "admin"],
+  },
   {
     to: "/settings",
     label: "Settings",
@@ -347,6 +360,33 @@ function NotificationBell() {
   } = useApp();
   const [filter, setFilter] = React.useState<"all" | "unread">("all");
   const [open, setOpen] = React.useState(false);
+  const [soundOn, setSoundOn] = React.useState(true);
+
+  React.useEffect(() => {
+    setSoundOn(isPortalNotificationSoundEnabled(me?.id));
+    const onPrefChange = (e: Event) => {
+      const detail = (e as CustomEvent<{ enabled?: boolean; userId?: string | null }>).detail;
+      if (!detail || detail.userId === me?.id || !detail.userId) {
+        setSoundOn(isPortalNotificationSoundEnabled(me?.id));
+      }
+    };
+    window.addEventListener("workpulse:portal-sound-pref", onPrefChange);
+    return () => window.removeEventListener("workpulse:portal-sound-pref", onPrefChange);
+  }, [me?.id]);
+
+  const toggleNotificationSound = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = !soundOn;
+    setPortalNotificationSoundEnabled(next, me?.id);
+    setSoundOn(next);
+    if (next) {
+      await unlockReminderAudio();
+      void playUpdateNotificationSound(me?.id);
+      toast.success("Notification sounds enabled");
+    } else {
+      toast.info("Notification sounds muted");
+    }
+  };
 
   const mine = state.notifications.filter((n) => n.userId === me?.id);
   const unreadList = mine.filter((n) => !n.read);
@@ -397,6 +437,23 @@ function NotificationBell() {
             )}
           </div>
           <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={toggleNotificationSound}
+              className={cn(
+                "h-7 w-7",
+                soundOn ? "text-[#5B00A3] hover:text-[#5B00A3]" : "text-muted-foreground",
+              )}
+              title={
+                soundOn
+                  ? "Notification sounds ON (click to mute)"
+                  : "Notification sounds muted (click to turn on)"
+              }
+              aria-label={soundOn ? "Mute notification sounds" : "Enable notification sounds"}
+            >
+              {soundOn ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            </Button>
             {unreadTotal > 0 && (
               <Button
                 variant="ghost"
@@ -568,10 +625,12 @@ function NotificationBell() {
 }
 
 function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
-  const { state, me, punchInWithLocation, canViewModule, canEditModule } = useApp();
+  const { state, me, activePunchIn, punchInWithLocation, canViewModule, canEditModule } = useApp();
   const [punchBusy, setPunchBusy] = React.useState(false);
   const todayKey = dateKey(new Date());
-  const rec = state.attendance.find((a) => a.userId === me?.id && a.date === todayKey);
+  const rec =
+    activePunchIn?.record ??
+    state.attendance.find((a) => a.userId === me?.id && a.date === todayKey);
 
   const {
     isPunchedIn,
@@ -644,7 +703,7 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
                 ? `Late arrival (+${logoutConstraint.lateMinutes}m): Logout allowed after ${fmtTime(logoutConstraint.requiredLogoutAt)}`
                 : canPunchOut && canPunchOutByTasks
                   ? "Punch out and submit End-of-Day report"
-                  : "Submit proof for at least one completed task before punching out"
+                  : "Complete today's task proof/update and daily EOD report before punching out"
             }
           >
             <LogOut className="h-3.5 w-3.5" /> Punch out
@@ -795,13 +854,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   React.useEffect(() => {
-    if (ready && me === null) navigate({ to: "/", replace: true });
+    if (ready && me === null) navigate({ to: "/login", replace: true });
   }, [ready, me, navigate]);
 
   if (!ready || !me) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
-        <p className="text-sm text-muted-foreground">
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background">
+        <Loader2 className="h-6 w-6 animate-spin text-[#5B00A3]" />
+        <p className="text-sm font-medium text-muted-foreground">
           {!ready ? "Verifying session…" : "Redirecting to sign in…"}
         </p>
       </div>
@@ -810,6 +870,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const items = NAV.filter((i) => {
     if (!i.roles.includes(me.role)) return false;
+    if (i.to === "/roles") {
+      return me.role === "super_admin" || canViewModule("user_management");
+    }
     if (i.to === "/owner-dashboard") {
       return canViewModule("owner_dashboard") || canViewModule("companies_initiatives");
     }
@@ -826,14 +889,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const isOwnerRoute = pathname === "/owner-dashboard" || pathname.startsWith("/owner-dashboard/");
   const isRolesRoute = pathname === "/roles" || pathname.startsWith("/roles/");
   const canViewCurrentRoute = isRolesRoute
-    ? true
+    ? me.role === "super_admin" || canViewModule("user_management")
     : isOwnerRoute
       ? canViewModule("owner_dashboard") || canViewModule("companies_initiatives")
       : routeModule
         ? canViewModule(routeModule)
         : true;
   const canEditCurrentRoute = isRolesRoute
-    ? me.role === "super_admin"
+    ? me.role === "super_admin" || canEditModule("user_management")
     : isOwnerRoute
       ? canEditModule("owner_dashboard") || canEditModule("companies_initiatives")
       : routeModule
@@ -931,8 +994,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               handleSidebarPunchOut();
               return;
             }
-            void logout();
-            void navigate({ to: "/", replace: true });
+            void navigate({ to: "/logout", replace: true });
           }}
           className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-sidebar-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
         >
@@ -1033,8 +1095,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         onOpenChange={setEodOpen}
         onDone={async () => {
           await new Promise((resolve) => setTimeout(resolve, 50));
-          await logout();
-          void navigate({ to: "/", replace: true });
+          void navigate({ to: "/logout", replace: true });
         }}
       />
     </div>

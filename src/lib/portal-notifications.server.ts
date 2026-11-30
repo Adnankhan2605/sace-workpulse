@@ -10,6 +10,7 @@ import {
 } from "./auth.server.ts";
 import { createEmptyPortalState } from "./seed.ts";
 import { sendPortalMailAndTeamsAlert } from "./smtp.server.ts";
+import { publishToUsers } from "./realtime.server.ts";
 import type {
   AppNotification,
   AppState,
@@ -73,34 +74,190 @@ export function verifyLeaveEmailActionToken(
   return subject === `leave-decision:${leaveId}:${decision}`;
 }
 
-async function resolveSuperAdminRecipients(): Promise<string[]> {
-  const [userRows, smtpRows] = await Promise.all([
+export type LeadershipEventType = "punch_in" | "punch_out" | "task_submitted" | "eod_submitted";
+
+export function formatShiftDurationLabel(
+  punchInIso: string | null | undefined,
+  punchOutIso: string | null | undefined,
+  fallbackHours = 0,
+): string {
+  if (punchInIso && punchOutIso) {
+    const startMs = new Date(punchInIso).getTime();
+    const endMs = new Date(punchOutIso).getTime();
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      const totalMins = Math.round((endMs - startMs) / 60_000);
+      const hrs = Math.floor(totalMins / 60);
+      const mins = totalMins % 60;
+      if (hrs > 0) return `${hrs}h ${mins}m`;
+      return `${mins}m`;
+    }
+  }
+  const safeHours = Number.isFinite(fallbackHours) ? Math.max(0, fallbackHours) : 0;
+  const totalMins = Math.round(safeHours * 60);
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+}
+
+export async function resolveLeadershipRecipients(
+  companyId?: string | null,
+  actorUserId?: string | null,
+): Promise<{
+  recipientUsers: User[];
+  recipientIds: string[];
+  recipientEmails: string[];
+}> {
+  const [userRows, smtpRows, companyRows] = await Promise.all([
     db.select().from(schema.users),
     db.select().from(schema.userSmtpConfigs),
+    companyId
+      ? db.select().from(schema.companies).where(eq(schema.companies.id, companyId)).limit(1)
+      : Promise.resolve([]),
   ]);
 
-  const superAdmins = userRows.filter((u) => u.active && u.role === "super_admin");
-  const superAdminIds = new Set(superAdmins.map((u) => u.id));
+  const company = companyRows[0];
+  const companyMemberSet = company
+    ? new Set<string>([
+        ...(Array.isArray(company.memberIds) ? company.memberIds : []),
+        ...(company.leadUserId ? [company.leadUserId] : []),
+      ])
+    : null;
 
-  const configuredFromEmails = smtpRows
-    .filter((c) => superAdminIds.has(c.userId) && Boolean(c.fromEmail?.trim()))
+  const leadershipRows = userRows.filter((u) => {
+    if (!u.active) return false;
+    if (actorUserId && u.id === actorUserId) return false;
+    if (u.role === "super_admin") return true;
+    if (u.role === "admin") {
+      if (companyMemberSet && companyMemberSet.size > 0) {
+        return companyMemberSet.has(u.id);
+      }
+      return true;
+    }
+    return false;
+  });
+
+  const recipientUsers = stripCredentialsFromUsers(leadershipRows.map(toPublicUser));
+  const recipientIds = recipientUsers.map((u) => u.id);
+  const recipientIdSet = new Set(recipientIds);
+
+  const configuredEmails = smtpRows
+    .filter((c) => recipientIdSet.has(c.userId) && Boolean(c.fromEmail?.trim()))
     .map((c) => c.fromEmail.trim().toLowerCase());
-
-  const userTableEmails = superAdmins
+  const accountEmails = recipientUsers
     .map((u) => u.email.trim().toLowerCase())
     .filter((e) => e.includes("@"));
-
   const realEmails = Array.from(
     new Set([
-      ...configuredFromEmails.filter((e) => e.includes("@")),
-      ...userTableEmails.filter((e) => !e.endsWith("@sace.com")),
+      ...configuredEmails.filter((e) => e.includes("@")),
+      ...accountEmails.filter((e) => !e.endsWith("@sace.com")),
     ]),
   );
 
-  if (realEmails.length > 0) {
-    return realEmails;
+  return {
+    recipientUsers,
+    recipientIds,
+    recipientEmails: realEmails.length > 0 ? realEmails : Array.from(new Set(accountEmails)),
+  };
+}
+
+export async function notifyLeadership(params: {
+  companyId?: string | null;
+  actorUser: Pick<User, "id" | "fullName" | "email" | "department" | "designation" | "role">;
+  eventType: LeadershipEventType;
+  title: string;
+  message: string;
+  link: string;
+  emailSubject?: string;
+  emailText?: string;
+  emailHtml?: string;
+  teamsText?: string;
+  persistInPortalState?: boolean;
+}): Promise<{ notifications: AppNotification[]; recipientIds: string[] }> {
+  try {
+    const { recipientIds, recipientEmails } = await resolveLeadershipRecipients(
+      params.companyId,
+      params.actorUser.id,
+    );
+
+    const nowIso = new Date().toISOString();
+    const createdNotifications: AppNotification[] = recipientIds.map((rid) => ({
+      id: `notif-${crypto.randomUUID().slice(0, 12)}`,
+      userId: rid,
+      title: params.title,
+      body: params.message,
+      href: params.link,
+      read: false,
+      at: nowIso,
+    }));
+
+    if (createdNotifications.length > 0 && params.persistInPortalState !== false) {
+      try {
+        const stateRows = await db
+          .select()
+          .from(schema.portalState)
+          .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+          .limit(1);
+        const current = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+        const nextNotifications = [...createdNotifications, ...(current.notifications ?? [])].slice(
+          0,
+          5000,
+        );
+        await db
+          .insert(schema.portalState)
+          .values({
+            id: PORTAL_STATE_ID,
+            data: { ...current, notifications: nextNotifications },
+          })
+          .onConflictDoUpdate({
+            target: schema.portalState.id,
+            set: {
+              data: { ...current, notifications: nextNotifications },
+              updatedAt: new Date(),
+            },
+          });
+      } catch (persistErr) {
+        console.error("[Workpulse Leadership Notify] Failed saving notifications:", persistErr);
+      }
+    }
+
+    // Push live in-app bell notification + chime to connected Admins & Super Admins
+    for (const notif of createdNotifications) {
+      try {
+        publishToUsers([notif.userId], "notification:new", { notification: notif });
+      } catch {
+        /* non-fatal SSE dispatch */
+      }
+    }
+
+    // Forward to Email / Teams / Slack / WhatsApp channels configured on Admin & Super Admin profiles
+    try {
+      const subject = params.emailSubject ?? `[Workpulse] ${params.title}`;
+      const text =
+        params.emailText ??
+        `${params.title}\n\n${params.message}\nDepartment: ${params.actorUser.department}\nRole: ${params.actorUser.designation || params.actorUser.role}`;
+      const html =
+        params.emailHtml ??
+        `<div style="font-family:Inter,system-ui,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden"><div style="background:#520380;color:#fff;padding:16px 20px"><h2 style="margin:0;font-size:16px">${escapeHtml(params.title)}</h2><p style="margin:4px 0 0;font-size:12px;opacity:.9">${escapeHtml(params.actorUser.fullName)} · ${escapeHtml(params.actorUser.department)}</p></div><div style="padding:18px 20px;font-size:14px;color:#111827;line-height:1.5"><p style="margin:0 0 12px">${escapeHtml(params.message)}</p></div></div>`;
+
+      await sendPortalMailAndTeamsAlert({
+        preferredSenderUserId: params.actorUser.id,
+        toEmails: recipientEmails,
+        replyTo: params.actorUser.email,
+        subject,
+        text,
+        html,
+        teamsTitle: params.title,
+        teamsText: params.teamsText ?? `**${params.title}**\n\n${params.message}`,
+      });
+    } catch (extErr) {
+      console.error("[Workpulse Leadership Notify] External forwarding failed:", extErr);
+    }
+
+    return { notifications: createdNotifications, recipientIds };
+  } catch (err) {
+    console.error("[Workpulse Leadership Notify] Unexpected error:", err);
+    return { notifications: [], recipientIds: [] };
   }
-  return Array.from(new Set(userTableEmails));
 }
 
 export async function notifySuperAdminsOnPunchIn(params: {
@@ -108,26 +265,30 @@ export async function notifySuperAdminsOnPunchIn(params: {
   record: AttendanceRecord;
 }): Promise<void> {
   try {
-    const [userRows, superAdminEmails] = await Promise.all([
-      db.select().from(schema.users).where(eq(schema.users.id, params.userId)).limit(1),
-      resolveSuperAdminRecipients(),
-    ]);
+    const userRows = await db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.id, params.userId))
+      .limit(1);
     const emp = userRows[0];
     if (!emp) return;
 
+    const actor = toPublicUser(emp);
     const timeLabel = formatReadableTime(params.record.punchIn);
+    const workModeLabel = actor.workMode ?? "WFO";
     const officeLabel = params.record.matchedOfficeName || "Office";
     const statusText =
       params.record.lateMinutes && params.record.lateMinutes > 0
         ? `Late by ${params.record.lateMinutes} mins`
         : "On time";
 
-    const subject = `[Workpulse] Team Login — ${emp.fullName} (${timeLabel})`;
+    const subject = `[Workpulse] Punch In — ${emp.fullName} (${timeLabel})`;
+    const message = `${emp.fullName} punched in at ${timeLabel} (${workModeLabel})`;
     const text = [
-      `Team Member Logged In (Attendance Punch In)`,
+      `Team Member Punched In`,
       ``,
       `Employee: ${emp.fullName} (${emp.designation || emp.role} · ${emp.department})`,
-      `Email: ${emp.email}`,
+      `Work Mode: ${workModeLabel}`,
       `Date: ${params.record.date}`,
       `Punch-In Time: ${timeLabel}`,
       `Office Location: ${officeLabel}`,
@@ -138,14 +299,13 @@ export async function notifySuperAdminsOnPunchIn(params: {
     const html = `
       <div style="font-family:Inter,system-ui,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden">
         <div style="background:#520380;color:#fff;padding:16px 20px">
-          <h2 style="margin:0;font-size:16px">Team Login Notification</h2>
+          <h2 style="margin:0;font-size:16px">Team Punch-In Notification</h2>
           <p style="margin:4px 0 0;font-size:12px;opacity:.9">${escapeHtml(params.record.date)} · ${escapeHtml(timeLabel)}</p>
         </div>
         <div style="padding:18px 20px;font-size:14px;color:#111827;line-height:1.5">
-          <p style="margin:0 0 12px"><strong>${escapeHtml(emp.fullName)}</strong> has punched in for today&apos;s shift.</p>
+          <p style="margin:0 0 12px"><strong>${escapeHtml(emp.fullName)}</strong> punched in at <strong>${escapeHtml(timeLabel)}</strong> (${escapeHtml(workModeLabel)}).</p>
           <table style="width:100%;border-collapse:collapse;font-size:13px">
             <tr><td style="padding:4px 0;color:#6b7280">Department</td><td style="padding:4px 0;font-weight:600">${escapeHtml(emp.department)} (${escapeHtml(emp.designation || emp.role)})</td></tr>
-            <tr><td style="padding:4px 0;color:#6b7280">Punch-In Time</td><td style="padding:4px 0;font-weight:600">${escapeHtml(timeLabel)}</td></tr>
             <tr><td style="padding:4px 0;color:#6b7280">Location</td><td style="padding:4px 0;font-weight:600">${escapeHtml(officeLabel)} (${escapeHtml(params.record.geofenceStatus ?? "Verified")})</td></tr>
             <tr><td style="padding:4px 0;color:#6b7280">Status</td><td style="padding:4px 0;font-weight:600">${escapeHtml(statusText)}</td></tr>
           </table>
@@ -153,21 +313,16 @@ export async function notifySuperAdminsOnPunchIn(params: {
       </div>
     `;
 
-    const teamsText = [
-      `**${emp.fullName}** (${emp.department}) punched in at **${timeLabel}**`,
-      `• Location: ${officeLabel} (${params.record.geofenceStatus ?? "Verified"})`,
-      `• Status: ${statusText}`,
-    ].join("\n\n");
-
-    await sendPortalMailAndTeamsAlert({
-      preferredSenderUserId: emp.id,
-      toEmails: superAdminEmails,
-      replyTo: emp.email,
-      subject,
-      text,
-      html,
-      teamsTitle: subject,
-      teamsText,
+    await notifyLeadership({
+      actorUser: actor,
+      eventType: "punch_in",
+      title: `Punch In: ${emp.fullName}`,
+      message,
+      link: "/attendance",
+      emailSubject: subject,
+      emailText: text,
+      emailHtml: html,
+      teamsText: `**${emp.fullName}** (${emp.department}) punched in at **${timeLabel}** (${workModeLabel}) · ${officeLabel} · ${statusText}`,
     });
   } catch (err) {
     console.error("[SACE Notify] Punch-in notification error:", err);
@@ -184,7 +339,7 @@ export async function notifySuperAdminsOnPunchOutAndCheckDailyEod(params: {
   try {
     const prevById = new Map(params.prevAttendance.map((a) => [a.id, a]));
     const usersById = new Map(params.users.map((u) => [u.id, u]));
-    const superAdminEmails = await resolveSuperAdminRecipients();
+    const { recipientEmails: superAdminEmails } = await resolveLeadershipRecipients();
 
     const newlyLoggedOut: AttendanceRecord[] = [];
     for (const nextRec of params.nextAttendance) {
@@ -195,51 +350,54 @@ export async function notifySuperAdminsOnPunchOutAndCheckDailyEod(params: {
       }
     }
 
-    // 1. Send individual logout alert to Super Admin(s) + Teams
+    // 1. Send individual logout alert to Admin & Super Admin(s) + external channels
     for (const rec of newlyLoggedOut) {
       const emp = usersById.get(rec.userId);
       if (!emp) continue;
       const inLabel = formatReadableTime(rec.punchIn);
       const outLabel = formatReadableTime(rec.punchOut);
+      const durationLabel = formatShiftDurationLabel(rec.punchIn, rec.punchOut, rec.hours);
       const hoursStr = `${Number(rec.hours || 0).toFixed(2)} hrs`;
 
-      const subject = `[Workpulse] Team Logout — ${emp.fullName} (${outLabel})`;
+      const subject = `[Workpulse] Punch Out — ${emp.fullName} (${outLabel})`;
+      const message = `${emp.fullName} punched out at ${outLabel} (Total shift: ${durationLabel})`;
       const text = [
-        `Team Member Logged Out (Attendance Punch Out)`,
+        `Team Member Punched Out`,
         ``,
         `Employee: ${emp.fullName} (${emp.designation || emp.role} · ${emp.department})`,
         `Date: ${rec.date}`,
         `Shift: ${inLabel} → ${outLabel}`,
-        `Total Hours Worked: ${hoursStr}`,
+        `Total Shift: ${durationLabel} (${hoursStr})`,
         `Location: ${rec.matchedOfficeName || "Office"}`,
       ].join("\n");
 
       const html = `
         <div style="font-family:Inter,system-ui,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden">
           <div style="background:#0f766e;color:#fff;padding:16px 20px">
-            <h2 style="margin:0;font-size:16px">Team Logout Notification</h2>
+            <h2 style="margin:0;font-size:16px">Team Punch-Out Notification</h2>
             <p style="margin:4px 0 0;font-size:12px;opacity:.9">${escapeHtml(rec.date)} · ${escapeHtml(outLabel)}</p>
           </div>
           <div style="padding:18px 20px;font-size:14px;color:#111827;line-height:1.5">
-            <p style="margin:0 0 12px"><strong>${escapeHtml(emp.fullName)}</strong> has punched out for today.</p>
+            <p style="margin:0 0 12px"><strong>${escapeHtml(emp.fullName)}</strong> punched out at <strong>${escapeHtml(outLabel)}</strong> (Total shift: <strong>${escapeHtml(durationLabel)}</strong>).</p>
             <table style="width:100%;border-collapse:collapse;font-size:13px">
               <tr><td style="padding:4px 0;color:#6b7280">Department</td><td style="padding:4px 0;font-weight:600">${escapeHtml(emp.department)}</td></tr>
               <tr><td style="padding:4px 0;color:#6b7280">Shift Time</td><td style="padding:4px 0;font-weight:600">${escapeHtml(inLabel)} → ${escapeHtml(outLabel)}</td></tr>
-              <tr><td style="padding:4px 0;color:#6b7280">Hours Worked</td><td style="padding:4px 0;font-weight:600">${escapeHtml(hoursStr)}</td></tr>
+              <tr><td style="padding:4px 0;color:#6b7280">Total Shift</td><td style="padding:4px 0;font-weight:600">${escapeHtml(durationLabel)}</td></tr>
             </table>
           </div>
         </div>
       `;
 
-      await sendPortalMailAndTeamsAlert({
-        preferredSenderUserId: emp.id,
-        toEmails: superAdminEmails,
-        replyTo: emp.email,
-        subject,
-        text,
-        html,
-        teamsTitle: subject,
-        teamsText: `**${emp.fullName}** (${emp.department}) punched out at **${outLabel}** (${inLabel} → ${outLabel} · **${hoursStr}**)`,
+      await notifyLeadership({
+        actorUser: emp,
+        eventType: "punch_out",
+        title: `Punch Out: ${emp.fullName}`,
+        message,
+        link: "/attendance",
+        emailSubject: subject,
+        emailText: text,
+        emailHtml: html,
+        teamsText: `**${emp.fullName}** (${emp.department}) punched out at **${outLabel}** (${inLabel} → ${outLabel} · **${durationLabel}**)`,
       });
     }
 
@@ -368,7 +526,7 @@ export async function notifyOnLeaveChanges(params: {
   try {
     const prevById = new Map(params.prevLeaves.map((l) => [l.id, l]));
     const usersById = new Map(params.users.map((u) => [u.id, u]));
-    const superAdminEmails = await resolveSuperAdminRecipients();
+    const { recipientEmails: superAdminEmails } = await resolveLeadershipRecipients();
 
     for (const leave of params.nextLeaves) {
       const prev = prevById.get(leave.id);

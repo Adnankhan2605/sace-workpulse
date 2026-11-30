@@ -32,6 +32,7 @@ import {
 } from "@/lib/cadence";
 import { titleCase } from "@/lib/format";
 import { isoNow, newId, useApp } from "@/lib/store";
+import { isMonitorOnlyForViewer } from "@/lib/reporting";
 import type { Priority, Task, TaskWeeklyAction, User } from "@/lib/types";
 
 interface WeeklyTaskPlannerProps {
@@ -230,6 +231,16 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
     );
   }, [scopedTasks, presentAndComingSet]);
 
+  const selectedScopedUser = React.useMemo(
+    () =>
+      isAdmin && memberScope !== "me" && memberScope !== "all"
+        ? (teamMembers.find((u) => u.id === memberScope) ?? null)
+        : null,
+    [isAdmin, memberScope, teamMembers],
+  );
+
+  const isMonitorOnlyScope = isMonitorOnlyForViewer(selectedScopedUser, me);
+
   if (!me) return null;
 
   const handleMarkDone = (task: Task) => {
@@ -362,6 +373,11 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
     }
     const targetAssignee =
       isAdmin && memberScope !== "me" && memberScope !== "all" ? memberScope : me.id;
+    const targetUser = teamMembers.find((u) => u.id === targetAssignee);
+    if (isMonitorOnlyForViewer(targetUser, me)) {
+      toast.error("Monitor Only authority: you cannot assign new tasks to this team member.");
+      return;
+    }
 
     update((d) => {
       d.tasks.unshift({
@@ -605,7 +621,7 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
                     </span>
                   </div>
 
-                  {canEditTasks && (
+                  {canEditTasks && !isMonitorOnlyScope && (
                     <Button
                       type="button"
                       size="sm"
@@ -834,6 +850,7 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
                   .map((u) => (
                     <SelectItem key={u.id} value={u.id}>
                       {u.fullName}
+                      {isMonitorOnlyForViewer(u, me) ? " (Monitor Only)" : ""}
                     </SelectItem>
                   ))}
               </SelectContent>
@@ -841,6 +858,13 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
           )}
         </div>
       </div>
+
+      {isMonitorOnlyScope && selectedScopedUser && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900">
+          <strong>Monitor Only access:</strong> You can monitor {selectedScopedUser.fullName}&apos;s
+          planned and completed tasks here, while assigning new tasks to them is disabled.
+        </div>
+      )}
 
       {viewMode === "review" ? (
         <div className="space-y-5">
