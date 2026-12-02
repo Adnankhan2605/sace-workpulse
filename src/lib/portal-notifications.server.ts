@@ -8,6 +8,7 @@ import {
   toPublicUser,
   verifySignedToken,
 } from "./auth.server.ts";
+import { DEFAULT_PORTAL_TIMEZONE, formatTimeInZone, resolvePortalTimeZone } from "./geofence.ts";
 import { createEmptyPortalState } from "./seed.ts";
 import { sendPortalMailAndTeamsAlert } from "./smtp.server.ts";
 import { publishToUsers } from "./realtime.server.ts";
@@ -43,11 +44,25 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function formatReadableTime(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
-  return dt.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true });
+async function resolvePortalTimeZoneFromDb(): Promise<string> {
+  try {
+    const rows = await db
+      .select({ data: schema.portalState.data })
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1);
+    const state = rows[0]?.data as Partial<AppState> | undefined;
+    return resolvePortalTimeZone(state?.officeGeofence?.portalTimeZone);
+  } catch {
+    return DEFAULT_PORTAL_TIMEZONE;
+  }
+}
+
+function formatReadableTime(
+  iso: string | null | undefined,
+  timeZone: string = DEFAULT_PORTAL_TIMEZONE,
+): string {
+  return formatTimeInZone(iso, timeZone);
 }
 
 function countLeaveDays(leave: LeaveRequest): number {
@@ -74,7 +89,8 @@ export function verifyLeaveEmailActionToken(
   return subject === `leave-decision:${leaveId}:${decision}`;
 }
 
-export type LeadershipEventType = "punch_in" | "punch_out" | "task_submitted" | "eod_submitted";
+export type LeadershipEventType =
+  "punch_in" | "punch_out" | "task_submitted" | "eod_submitted" | "auto_logout";
 
 export function formatShiftDurationLabel(
   punchInIso: string | null | undefined,
@@ -102,6 +118,7 @@ export function formatShiftDurationLabel(
 export async function resolveLeadershipRecipients(
   companyId?: string | null,
   actorUserId?: string | null,
+  extraRecipientIds?: string[],
 ): Promise<{
   recipientUsers: User[];
   recipientIds: string[];
@@ -122,10 +139,12 @@ export async function resolveLeadershipRecipients(
         ...(company.leadUserId ? [company.leadUserId] : []),
       ])
     : null;
+  const extraSet = new Set((extraRecipientIds ?? []).map((id) => id.trim()).filter(Boolean));
 
   const leadershipRows = userRows.filter((u) => {
     if (!u.active) return false;
     if (actorUserId && u.id === actorUserId) return false;
+    if (extraSet.has(u.id)) return true;
     if (u.role === "super_admin") return true;
     if (u.role === "admin") {
       if (companyMemberSet && companyMemberSet.size > 0) {
@@ -167,6 +186,7 @@ export async function notifyLeadership(params: {
   title: string;
   message: string;
   link: string;
+  extraRecipientIds?: string[];
   emailSubject?: string;
   emailText?: string;
   emailHtml?: string;
@@ -177,6 +197,7 @@ export async function notifyLeadership(params: {
     const { recipientIds, recipientEmails } = await resolveLeadershipRecipients(
       params.companyId,
       params.actorUser.id,
+      params.extraRecipientIds,
     );
 
     const nowIso = new Date().toISOString();
@@ -274,7 +295,8 @@ export async function notifySuperAdminsOnPunchIn(params: {
     if (!emp) return;
 
     const actor = toPublicUser(emp);
-    const timeLabel = formatReadableTime(params.record.punchIn);
+    const portalTz = await resolvePortalTimeZoneFromDb();
+    const timeLabel = formatReadableTime(params.record.punchIn, portalTz);
     const workModeLabel = actor.workMode ?? "WFO";
     const officeLabel = params.record.matchedOfficeName || "Office";
     const statusText =
@@ -339,7 +361,10 @@ export async function notifySuperAdminsOnPunchOutAndCheckDailyEod(params: {
   try {
     const prevById = new Map(params.prevAttendance.map((a) => [a.id, a]));
     const usersById = new Map(params.users.map((u) => [u.id, u]));
-    const { recipientEmails: superAdminEmails } = await resolveLeadershipRecipients();
+    const [portalTz, { recipientEmails: superAdminEmails }] = await Promise.all([
+      resolvePortalTimeZoneFromDb(),
+      resolveLeadershipRecipients(),
+    ]);
 
     const newlyLoggedOut: AttendanceRecord[] = [];
     for (const nextRec of params.nextAttendance) {
@@ -354,8 +379,8 @@ export async function notifySuperAdminsOnPunchOutAndCheckDailyEod(params: {
     for (const rec of newlyLoggedOut) {
       const emp = usersById.get(rec.userId);
       if (!emp) continue;
-      const inLabel = formatReadableTime(rec.punchIn);
-      const outLabel = formatReadableTime(rec.punchOut);
+      const inLabel = formatReadableTime(rec.punchIn, portalTz);
+      const outLabel = formatReadableTime(rec.punchOut, portalTz);
       const durationLabel = formatShiftDurationLabel(rec.punchIn, rec.punchOut, rec.hours);
       const hoursStr = `${Number(rec.hours || 0).toFixed(2)} hrs`;
 
@@ -455,7 +480,7 @@ export async function notifySuperAdminsOnPunchOutAndCheckDailyEod(params: {
         const name = emp?.fullName ?? att.userId;
         const dept = emp?.department ?? "Team";
         const eod = eodByUserId.get(att.userId);
-        const shiftStr = `${formatReadableTime(att.punchIn)} → ${formatReadableTime(att.punchOut)} (${Number(att.hours || 0).toFixed(2)}h)`;
+        const shiftStr = `${formatReadableTime(att.punchIn, portalTz)} → ${formatReadableTime(att.punchOut, portalTz)} (${Number(att.hours || 0).toFixed(2)}h)`;
 
         textSections.push(`----------------------------------------`);
         textSections.push(`${name} (${dept}) — ${shiftStr}`);

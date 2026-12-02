@@ -1,12 +1,6 @@
 import * as React from "react";
-import {
-  getPublicPortalBranding,
-  getScopedPortalState,
-  punchInWithGeofence,
-  saveOfficeGeofenceConfig,
-  savePortalBrandingConfig,
-  saveScopedPortalState,
-} from "./db.functions";
+import { toast } from "sonner";
+import { getPublicPortalBranding, getScopedPortalState } from "./db.functions";
 import { logoutPortal } from "./auth.functions";
 import { supabase } from "@/integrations/supabase/client";
 import { DEFAULT_ADMIN_PERMS, dateKey } from "./seed";
@@ -243,6 +237,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [bootActivePunchIn, setBootActivePunchIn] = React.useState<ActivePunchIn | null>(null);
   const loadedFromServerRef = React.useRef(false);
   const pendingSaveRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  const clientMutationSeqRef = React.useRef(0);
+  const lastSavedSeqRef = React.useRef(0);
   const seenRealtimeMsgIdsRef = React.useRef<Set<string>>(new Set());
   const seenRealtimeNotifIdsRef = React.useRef<Set<string>>(new Set());
   const knownUnreadNotifIdsRef = React.useRef<Set<string>>(new Set());
@@ -338,9 +334,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const loadScopedState = React.useCallback(async (): Promise<Result> => {
+  const loadScopedState = React.useCallback(async (explicitToken?: string): Promise<Result> => {
     try {
-      const res = await getScopedPortalState();
+      // Wait for any in-flight save to finish committing to PostgreSQL before fetching
+      await pendingSaveRef.current.catch(() => {
+        /* already logged by save handler */
+      });
+      const seqBeforeFetch = clientMutationSeqRef.current;
+      const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+      let res: { ok?: boolean; data?: AppState; error?: string } | null = null;
+      try {
+        const httpRes = await fetch("/api/portal/state", {
+          method: "GET",
+          credentials: "include",
+          headers: {
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+        });
+        if (httpRes.ok) {
+          res = (await httpRes.json()) as { ok?: boolean; data?: AppState; error?: string };
+        } else if (httpRes.status === 401) {
+          return { ok: false, error: "Unauthorized" };
+        } else {
+          const errPayload = (await httpRes.json().catch(() => null)) as { error?: string } | null;
+          console.error(
+            "[Workpulse State Load] /api/portal/state returned HTTP",
+            httpRes.status,
+            errPayload,
+          );
+        }
+      } catch (fetchErr) {
+        console.error("[Workpulse State Load] /api/portal/state fetch failed:", fetchErr);
+      }
+
+      if (!res?.ok || !res.data) {
+        res = await getScopedPortalState();
+      }
+
       if (res && res.ok && res.data) {
         setDbConnected(true);
         const remote = res.data;
@@ -382,7 +412,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        setState(remote);
+        setState((prev) => {
+          // If a local mutation occurred while GET /api/portal/state was in flight,
+          // preserve locally created/updated tasks and active punch-in records.
+          if (clientMutationSeqRef.current > seqBeforeFetch) {
+            const remoteTaskIds = new Set((remote.tasks ?? []).map((t) => t.id));
+            const localUnsyncedTasks = (prev.tasks ?? []).filter((t) => !remoteTaskIds.has(t.id));
+            const mergedTasks =
+              localUnsyncedTasks.length > 0
+                ? [...localUnsyncedTasks, ...(remote.tasks ?? [])]
+                : (remote.tasks ?? []);
+
+            const remoteAttIds = new Set((remote.attendance ?? []).map((a) => a.id));
+            const localOpenAtt = (prev.attendance ?? []).filter(
+              (a) => !remoteAttIds.has(a.id) && Boolean(a.punchIn),
+            );
+            const mergedAttendance =
+              localOpenAtt.length > 0
+                ? [...(remote.attendance ?? []), ...localOpenAtt]
+                : (remote.attendance ?? []);
+
+            return {
+              ...remote,
+              tasks: mergedTasks,
+              attendance: mergedAttendance,
+            };
+          }
+          return remote;
+        });
         setBootActivePunchIn((prevBoot) => {
           if (!activeId) return null;
           const today = dateKey(new Date());
@@ -414,6 +471,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       return { ok: false, error: "Unable to load workspace state." };
     } catch (err) {
+      console.error("[Workpulse State Load] Error loading scoped state:", err);
       setDbConnected(false);
       return { ok: false, error: errMessage(err, "Unable to load workspace state.") };
     }
@@ -422,8 +480,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const syncToCloud = React.useCallback(async () => {
     if (!sessionUserId) return;
     try {
-      const res = await saveScopedPortalState({
-        data: {
+      const token = (getClientSessionToken() ?? "").trim();
+      const response = await fetch("/api/portal/state", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+        body: JSON.stringify({
           state: {
             attendance: state.attendance,
             tasks: state.tasks,
@@ -441,12 +506,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             vaultItems: state.vaultItems,
             ticketSeq: state.ticketSeq,
           },
-        },
+        }),
       });
-      if (res && res.ok) {
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+      } | null;
+      if (response.ok && res?.ok) {
         setDbConnected(true);
+      } else {
+        console.error("[Workpulse SyncToCloud] Save failed:", response.status, res);
+        setDbConnected(false);
       }
-    } catch {
+    } catch (err) {
+      console.error("[Workpulse SyncToCloud] Network error:", err);
       setDbConnected(false);
     }
   }, [sessionUserId, state]);
@@ -791,6 +864,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       });
 
+      source.addEventListener("shift:auto-logged-out", (ev) => {
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as {
+            userId?: string;
+            eodStatus?: "submitted" | "still_working";
+            completedCount?: number;
+            shiftedCount?: number;
+            nextWorkingDay?: string;
+          };
+          if (!payload.userId || payload.userId !== sessionUserId) return;
+
+          const summaryMsg =
+            payload.eodStatus === "still_working"
+              ? `Shift hours + grace period completed. Today's EOD was marked "Still working" and ${payload.shiftedCount ?? 0} task(s) moved to ${payload.nextWorkingDay ?? "next working day"}.`
+              : `Shift hours + grace period completed. Auto-submitted EOD with ${payload.completedCount ?? 0} completed task(s) and shifted ${payload.shiftedCount ?? 0} pending task(s) to ${payload.nextWorkingDay ?? "next working day"}.`;
+
+          toast.info(summaryMsg, { duration: 8000 });
+          loadedFromServerRef.current = false;
+          setClientSessionToken(null);
+          void fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {
+            /* ignore */
+          });
+          clearPortalClientStorage(sessionUserId);
+          setBootActivePunchIn(null);
+          setSessionUserId(null);
+          setUsers([]);
+          setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
+          setState(createEmptyState());
+        } catch {
+          /* ignore malformed event */
+        }
+      });
+
       source.onerror = () => {
         if (closed) return;
         hadDisconnect = true;
@@ -823,33 +929,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     upsertMessageInState,
   ]);
 
-  // Persist scoped updates back to server whenever authenticated state changes
+  // Persist scoped updates back to server whenever client-initiated state mutations occur.
   // Keep conversations & messages empty in portal_state save because they persist atomically in PG tables.
   React.useEffect(() => {
     if (!sessionUserId || !loadedFromServerRef.current) return;
-    pendingSaveRef.current = saveScopedPortalState({
-      data: {
-        state: {
-          attendance: state.attendance,
-          tasks: state.tasks,
-          leaves: state.leaves,
-          leads: state.leads,
-          conversations: [],
-          messages: [],
-          tickets: state.tickets,
-          awards: state.awards,
-          notifications: state.notifications,
-          audit: state.audit,
-          eodReports: state.eodReports,
-          holidays: state.holidays,
-          monthlyReviews: state.monthlyReviews,
-          vaultItems: state.vaultItems,
-          ticketSeq: state.ticketSeq,
-        },
-      },
-    })
-      .then(() => setDbConnected(true))
-      .catch(() => setDbConnected(false));
+    if (clientMutationSeqRef.current <= lastSavedSeqRef.current) return;
+    lastSavedSeqRef.current = clientMutationSeqRef.current;
+
+    const token = (getClientSessionToken() ?? "").trim();
+    const savePromise = (async () => {
+      try {
+        const response = await fetch("/api/portal/state", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({
+            state: {
+              attendance: state.attendance,
+              tasks: state.tasks,
+              leaves: state.leaves,
+              leads: state.leads,
+              conversations: [],
+              messages: [],
+              tickets: state.tickets,
+              awards: state.awards,
+              notifications: state.notifications,
+              audit: state.audit,
+              eodReports: state.eodReports,
+              holidays: state.holidays,
+              monthlyReviews: state.monthlyReviews,
+              vaultItems: state.vaultItems,
+              ticketSeq: state.ticketSeq,
+            },
+          }),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok) {
+          setDbConnected(true);
+        } else {
+          console.error("[Workpulse Auto-Save] /api/portal/state error:", response.status, res);
+          setDbConnected(false);
+        }
+      } catch (err) {
+        console.error("[Workpulse Auto-Save] Network error:", err);
+        setDbConnected(false);
+      }
+    })();
+
+    pendingSaveRef.current = pendingSaveRef.current
+      .catch(() => {
+        /* ignore prior error */
+      })
+      .then(() => savePromise);
   }, [
     state.attendance,
     state.tasks,
@@ -872,13 +1009,70 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await Promise.all([loadScopedState(), refreshPermissions()]);
   }, [sessionUserId, loadScopedState, refreshPermissions]);
 
-  const update = React.useCallback((fn: (draft: AppState) => void) => {
-    setState((prev) => {
-      const draft = JSON.parse(JSON.stringify(prev)) as AppState;
-      fn(draft);
-      return draft;
-    });
+  const persistSingleTaskToServer = React.useCallback(async (task: Task) => {
+    const token = (getClientSessionToken() ?? "").trim();
+    try {
+      const response = await fetch("/api/tasks", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+        body: JSON.stringify({ task }),
+      });
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        success?: boolean;
+        task?: Task;
+        error?: string;
+      } | null;
+      if (response.ok && res?.ok && res.task) {
+        const confirmedTask = res.task;
+        setDbConnected(true);
+        setState((prev) => {
+          const exists = prev.tasks.some((t) => t.id === confirmedTask.id);
+          const nextTasks = exists
+            ? prev.tasks.map((t) => (t.id === confirmedTask.id ? confirmedTask : t))
+            : [confirmedTask, ...prev.tasks];
+          return { ...prev, tasks: nextTasks };
+        });
+      } else {
+        console.error("[Workpulse Tasks API] Failed to persist task:", response.status, res);
+      }
+    } catch (err) {
+      console.error("[Workpulse Tasks API] Network error persisting task:", err);
+    }
   }, []);
+
+  const update = React.useCallback(
+    (fn: (draft: AppState) => void) => {
+      clientMutationSeqRef.current += 1;
+      setState((prev) => {
+        const draft = JSON.parse(JSON.stringify(prev)) as AppState;
+        fn(draft);
+
+        // Detect newly created or modified tasks and immediately persist them via POST /api/tasks
+        if (sessionUserIdRef.current) {
+          const prevTaskMap = new Map((prev.tasks ?? []).map((t) => [t.id, JSON.stringify(t)]));
+          for (const nextTask of draft.tasks ?? []) {
+            const prevSerialized = prevTaskMap.get(nextTask.id);
+            if (!prevSerialized || prevSerialized !== JSON.stringify(nextTask)) {
+              const taskPromise = persistSingleTaskToServer(nextTask);
+              pendingSaveRef.current = pendingSaveRef.current
+                .catch(() => {
+                  /* ignore prior error */
+                })
+                .then(() => taskPromise);
+            }
+          }
+        }
+
+        return draft;
+      });
+    },
+    [persistSingleTaskToServer],
+  );
 
   const log = React.useCallback(
     (action: string, detail: string) => {
@@ -1181,20 +1375,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         } else {
           setModulePermissions(resolveEffectivePermissions(authUser.role, null, null));
         }
+        sessionUserIdRef.current = authUser.id;
         setSessionUserId(authUser.id);
         setReady(true);
 
-        const loaded = await loadScopedState();
-        if (!loaded.ok && loaded.error?.toLowerCase().includes("unauthorized")) {
-          setClientSessionToken(null);
-          setSessionUserId(null);
-          setUsers([]);
-          setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
-          return {
-            ok: false,
-            error: "Session could not be verified. Please refresh and sign in again.",
-          };
-        }
+        await loadScopedState(res.sessionToken);
 
         return { ok: true };
       } catch {
@@ -1256,10 +1441,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? resolveEffectivePermissions(authUser.role, res.permissions, null)
             : createFullPermissionsMap(),
         );
+        sessionUserIdRef.current = authUser.id;
         setSessionUserId(authUser.id);
         setReady(true);
 
-        await loadScopedState();
+        await loadScopedState(res.sessionToken);
         return { ok: true };
       } catch {
         return {
@@ -1309,31 +1495,96 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         const coords = await requestCurrentPosition();
         const clientEval = evaluateGeofence(coords.latitude, coords.longitude, activeConfig);
+        const token = (getClientSessionToken() ?? "").trim();
+        const todayClientKey = dateKey(new Date());
 
-        const serverRes = await punchInWithGeofence({
-          data: {
+        const httpRes = await fetch("/api/attendance/punch-in", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({
             latitude: coords.latitude,
             longitude: coords.longitude,
             accuracyMeters: coords.accuracyMeters,
             source,
-          },
+            clientDateKey: todayClientKey,
+          }),
         });
 
-        await loadScopedState();
+        const serverRes = (await httpRes.json().catch(() => null)) as {
+          ok?: boolean;
+          success?: boolean;
+          allowed?: boolean;
+          status?: "verified" | "outside" | "bypassed";
+          distanceMeters?: number;
+          radiusMeters?: number;
+          officeName?: string;
+          lateMinutes?: number;
+          requiredLogoutAt?: string | null;
+          record?: AttendanceRecord;
+          activePunchIn?: ActivePunchIn;
+          error?: string;
+        } | null;
 
-        if (!serverRes.ok || !serverRes.allowed) {
+        if (!httpRes.ok || !serverRes?.ok || !serverRes.allowed) {
+          console.error(
+            "[Workpulse Punch-In] /api/attendance/punch-in error:",
+            httpRes.status,
+            serverRes,
+          );
           return {
             ok: false,
-            status: serverRes.status ?? clientEval.status,
-            distanceMeters: serverRes.distanceMeters ?? clientEval.distanceMeters,
-            radiusMeters: serverRes.radiusMeters ?? activeConfig.radiusMeters,
-            officeName: serverRes.officeName ?? activeConfig.officeName,
+            status: serverRes?.status ?? clientEval.status,
+            distanceMeters: serverRes?.distanceMeters ?? clientEval.distanceMeters,
+            radiusMeters: serverRes?.radiusMeters ?? activeConfig.radiusMeters,
+            officeName: serverRes?.officeName ?? activeConfig.officeName,
             latitude: coords.latitude,
             longitude: coords.longitude,
             error:
-              serverRes.error ??
+              serverRes?.error ??
               "Access Denied: You are outside the office premises. Please move closer to punch in.",
           };
+        }
+
+        // Immediately synchronize React state with the confirmed PostgreSQL record and activePunchIn
+        // before any background refresh so the header button and dashboard timer update immediately.
+        if (serverRes.activePunchIn) {
+          setBootActivePunchIn(serverRes.activePunchIn);
+        } else if (serverRes.record?.punchIn) {
+          setBootActivePunchIn({
+            id: serverRes.record.id,
+            date: serverRes.record.date,
+            punch_in_time: serverRes.record.punchIn,
+            elapsed_seconds: 0,
+            work_mode: me?.workMode === "WFH" ? "WFH" : "WFO",
+            office_name:
+              serverRes.record.matchedOfficeName ?? serverRes.officeName ?? activeConfig.officeName,
+            late_minutes: serverRes.record.lateMinutes ?? serverRes.lateMinutes ?? 0,
+            required_logout_at:
+              serverRes.record.requiredLogoutAt ?? serverRes.requiredLogoutAt ?? null,
+          });
+        }
+
+        if (serverRes.record) {
+          const confirmedRecord = serverRes.record;
+          setState((prev) => {
+            const existingIdx = prev.attendance.findIndex(
+              (a) =>
+                a.id === confirmedRecord.id ||
+                (a.userId === confirmedRecord.userId && a.date === confirmedRecord.date),
+            );
+            const nextAttendance =
+              existingIdx >= 0
+                ? prev.attendance.map((a, idx) => (idx === existingIdx ? confirmedRecord : a))
+                : [...prev.attendance, confirmedRecord];
+            return {
+              ...prev,
+              attendance: nextAttendance,
+            };
+          });
         }
 
         return {
@@ -1348,6 +1599,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           requiredLogoutAt: serverRes.requiredLogoutAt ?? null,
         };
       } catch (err) {
+        console.error("[Workpulse Punch-In] Unexpected error:", err);
         return {
           ok: false,
           error: errMessage(
@@ -1360,13 +1612,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     saveOfficeGeofence: async (config) => {
       try {
-        const res = await saveOfficeGeofenceConfig({ data: config });
-        if (res.ok) {
+        const token = (getClientSessionToken() ?? "").trim();
+        const response = await fetch("/api/settings/geofence", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify(config),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          config?: OfficeGeofenceConfig;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok) {
+          if (res.config) {
+            setState((prev) => ({ ...prev, officeGeofence: res.config! }));
+          }
           await loadScopedState();
           return { ok: true };
         }
-        return { ok: false, error: "Could not save office location settings." };
+        console.error("[Workpulse Geofence Settings] Save error:", response.status, res);
+        return {
+          ok: false,
+          error: res?.error || "Could not save office location settings.",
+        };
       } catch (err) {
+        console.error("[Workpulse Geofence Settings] Network error:", err);
         return { ok: false, error: errMessage(err, "Could not save office location settings.") };
       }
     },
@@ -1375,15 +1649,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     savePortalBranding: async (config) => {
       try {
-        const res = await savePortalBrandingConfig({ data: config });
-        if (res.ok && res.branding) {
+        const token = (getClientSessionToken() ?? "").trim();
+        const response = await fetch("/api/settings/branding", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify(config),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          branding?: PortalBrandingConfig;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok && res.branding) {
           setBranding({ ...DEFAULT_PORTAL_BRANDING, ...res.branding });
-          setState((prev) => ({ ...prev, branding: res.branding }));
+          setState((prev) => ({ ...prev, branding: res.branding! }));
           await loadScopedState();
           return { ok: true };
         }
-        return { ok: false, error: "Could not save branding settings." };
+        console.error("[Workpulse Branding Settings] Save error:", response.status, res);
+        return {
+          ok: false,
+          error: res?.error || "Could not save branding settings.",
+        };
       } catch (err) {
+        console.error("[Workpulse Branding Settings] Network error:", err);
         return { ok: false, error: errMessage(err, "Could not save branding settings.") };
       }
     },

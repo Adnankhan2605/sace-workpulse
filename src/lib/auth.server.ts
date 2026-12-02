@@ -11,8 +11,8 @@ import {
 } from "./permissions.ts";
 import { checkRateLimit, getClientIpFromRequest } from "./rate-limit.server.ts";
 import { PASSWORD_POLICY_ERROR, isStrongPassword } from "./security.ts";
-import { dateKey } from "./seed.ts";
 import { DEFAULT_ADMIN_PERMS, createEmptyPortalState } from "./seed.ts";
+import { formatDateKeyInZone, resolvePortalTimeZone } from "./geofence.ts";
 import type {
   ActivePunchIn,
   AppState,
@@ -27,12 +27,14 @@ import type {
 export const SESSION_COOKIE_NAME = "sace_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const PORTAL_STATE_ID = "current_state";
+const SESSION_SECRET_ROW_ID = "__session_secret__";
 
 const SUPER_ADMIN_EMAIL = "superadmin@sace.com";
 const SUPER_ADMIN_USERNAME = "superadmin@sace.com";
 
 declare global {
   var _ephemeralSessionSecret: string | undefined;
+  var _portalSessionSecretPromise: Promise<string> | undefined;
   var _portalInitPromise: Promise<void> | undefined;
   var _workpulseLastActiveTouchMap: Map<string, { atMs: number; iso: string }> | undefined;
 }
@@ -51,6 +53,64 @@ function getSessionSecret(): string {
     global._ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
   }
   return global._ephemeralSessionSecret;
+}
+
+export async function ensureSessionSecretLoaded(): Promise<string> {
+  const configured = process.env["AUTH_SESSION_SECRET"];
+  if (configured && configured.length >= 32) {
+    return configured;
+  }
+  if (global._ephemeralSessionSecret) {
+    return global._ephemeralSessionSecret;
+  }
+  if (!hasPostgresConfig()) {
+    return getSessionSecret();
+  }
+  if (!global._portalSessionSecretPromise) {
+    global._portalSessionSecretPromise = (async () => {
+      try {
+        await db.execute(sql`
+          CREATE TABLE IF NOT EXISTS "portal_state" (
+            "id" text PRIMARY KEY NOT NULL,
+            "data" jsonb NOT NULL,
+            "updated_at" timestamp with time zone DEFAULT now()
+          )
+        `);
+        const existingRows = await db
+          .select({ data: schema.portalState.data })
+          .from(schema.portalState)
+          .where(eq(schema.portalState.id, SESSION_SECRET_ROW_ID))
+          .limit(1);
+        const existingSecret = (existingRows[0]?.data as { secret?: unknown } | undefined)?.secret;
+        if (typeof existingSecret === "string" && existingSecret.length >= 32) {
+          global._ephemeralSessionSecret = existingSecret;
+          return existingSecret;
+        }
+
+        const generated = crypto.randomBytes(32).toString("hex");
+        await db
+          .insert(schema.portalState)
+          .values({ id: SESSION_SECRET_ROW_ID, data: { secret: generated } })
+          .onConflictDoNothing({ target: schema.portalState.id });
+
+        const confirmRows = await db
+          .select({ data: schema.portalState.data })
+          .from(schema.portalState)
+          .where(eq(schema.portalState.id, SESSION_SECRET_ROW_ID))
+          .limit(1);
+        const finalSecret = (confirmRows[0]?.data as { secret?: unknown } | undefined)?.secret;
+        const resolved =
+          typeof finalSecret === "string" && finalSecret.length >= 32 ? finalSecret : generated;
+        global._ephemeralSessionSecret = resolved;
+        return resolved;
+      } catch (err) {
+        console.warn("[SACE Auth] Could not persist session secret in PostgreSQL:", err);
+        global._portalSessionSecretPromise = undefined;
+        return getSessionSecret();
+      }
+    })();
+  }
+  return global._portalSessionSecretPromise;
 }
 
 export function hashPassword(plain: string): string {
@@ -133,9 +193,15 @@ export function verifySignedToken(token: string): string | null {
 
 function isHttpsFromRequest(req?: Request | null): boolean {
   const proto = req?.headers?.get("x-forwarded-proto") ?? "";
+  const forwarded = req?.headers?.get("forwarded") ?? "";
   const origin = req?.headers?.get("origin") ?? "";
+  const referer = req?.headers?.get("referer") ?? "";
   return Boolean(
-    proto.includes("https") || req?.url?.startsWith("https://") || origin.startsWith("https://"),
+    proto.includes("https") ||
+    forwarded.toLowerCase().includes("proto=https") ||
+    req?.url?.startsWith("https://") ||
+    origin.startsWith("https://") ||
+    referer.startsWith("https://"),
   );
 }
 
@@ -613,6 +679,7 @@ export async function initializeDatabaseOnStartup(): Promise<void> {
     });
   }
   await global._portalInitPromise;
+  await ensureSessionSecretLoaded();
 }
 
 export async function getAdminPermsFromState(): Promise<Perm[]> {
@@ -713,13 +780,21 @@ export async function getAttendanceStatusForUser(
       .limit(1);
     const state = rows[0]?.data as Partial<AppState> | undefined;
     const attendance = Array.isArray(state?.attendance) ? state.attendance : [];
-    const today = dateKey(new Date());
+    const portalTz = resolvePortalTimeZone(state?.officeGeofence?.portalTimeZone);
+    const todayInPortalTz = formatDateKeyInZone(new Date(), portalTz);
+    const todayLocal = dateKey(new Date());
 
     const userRecords = attendance.filter((rec) => rec && rec.userId === userId);
-    const todayRecord = userRecords.find((rec) => rec.date === today) ?? null;
+    const todayRecord =
+      userRecords.find((rec) => rec.date === todayLocal || rec.date === todayInPortalTz) ?? null;
 
     let openRec: AttendanceRecord | null =
-      todayRecord && todayRecord.punchIn && !todayRecord.punchOut ? todayRecord : null;
+      todayRecord &&
+      todayRecord.punchIn &&
+      !todayRecord.punchOut &&
+      todayRecord.status !== "week_off"
+        ? todayRecord
+        : null;
 
     if (!openRec) {
       const openCandidates = userRecords
@@ -759,7 +834,7 @@ export async function getAttendanceStatusForUser(
       record: openRec,
     };
 
-    return { activePunchIn, todayRecord };
+    return { activePunchIn, todayRecord: todayRecord ?? openRec };
   } catch (err) {
     console.warn("[SACE Auth] getAttendanceStatusForUser failed:", err);
     return { activePunchIn: null, todayRecord: null };
@@ -806,11 +881,16 @@ export async function resolveAuthenticatedUserFromRequest(req?: Request | null):
     return null;
   }
 
-  // 1. Check signed HttpOnly portal session cookie OR x-sace-session signed header OR SSE stream token
-  const candidateToken = startCookie || cookieToken || sessionHeader || streamQueryToken;
-  if (candidateToken) {
-    const sub = verifySignedToken(candidateToken);
-    if (sub) {
+  // 1. Check x-sace-session signed header, signed HttpOnly portal session cookie, or SSE stream token.
+  // Iterate through all distinct non-empty candidates so a stale cookie never blocks a valid header token.
+  const candidateTokens = Array.from(
+    new Set([sessionHeader, cookieToken, startCookie, streamQueryToken].filter(Boolean)),
+  );
+  if (candidateTokens.length > 0) {
+    await ensureSessionSecretLoaded();
+    for (const token of candidateTokens) {
+      const sub = verifySignedToken(token);
+      if (!sub) continue;
       try {
         const rows = await db.select().from(schema.users).where(eq(schema.users.id, sub)).limit(1);
         const userRow = rows[0];
@@ -1005,6 +1085,7 @@ export async function authenticatePortalLogin(
       /* ignore realtime broadcast errors on login */
     }
 
+    await ensureSessionSecretLoaded();
     const sessionToken = createSignedToken(userRow.id);
     return {
       ok: true,
@@ -1169,6 +1250,7 @@ export async function setupInitialSuperAdminRecord(
       };
     }
 
+    await ensureSessionSecretLoaded();
     const sessionToken = createSignedToken(createdUser.row.id);
     return {
       ok: true,

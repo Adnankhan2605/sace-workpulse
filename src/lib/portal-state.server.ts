@@ -1,0 +1,1721 @@
+import { z } from "zod";
+import { isSafeBrandLogoSrc, isSafeImageSrc, sanitizeExternalUrl } from "./security.ts";
+import {
+  BRAND_FONT_OPTIONS,
+  DEFAULT_PORTAL_BRANDING,
+  normalizeHexColor,
+  sanitizeSvgMarkup,
+} from "./branding.ts";
+import {
+  DEFAULT_OFFICE_GEOFENCE,
+  calculateShiftScheduleForPunchIn,
+  evaluateGeofence,
+  formatDateKeyInZone,
+  getConfiguredOffices,
+  resolvePortalTimeZone,
+} from "./geofence.ts";
+import {
+  getUserReportingAdminIds,
+  isMonitorOnlyForViewer,
+  isUserReportingToAdmin,
+} from "./reporting.ts";
+import { getTodaysAssignedTasks, getTodaysCompletedTasks } from "./eod-helpers.ts";
+import type { ModulePermissionsMap } from "./permissions.ts";
+import type {
+  AppNotification,
+  AppState,
+  AttendanceRecord,
+  AuditLog,
+  CompanyHoliday,
+  Conversation,
+  EodReport,
+  LeadDataset,
+  LeaveRequest,
+  Message,
+  MonthlyReview,
+  OfficeGeofenceConfig,
+  Perm,
+  PortalBrandingConfig,
+  RecognitionAward,
+  Task,
+  Ticket,
+  User,
+  VaultItem,
+} from "./types.ts";
+
+export const PORTAL_STATE_ID = "current_state";
+
+export const TaskProofSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    type: z.enum(["image", "file", "link", "text"]).catch("text"),
+    value: z
+      .string()
+      .min(1)
+      .max(1_500_000)
+      .refine(
+        (val) => {
+          if (val.startsWith("data:")) return isSafeImageSrc(val);
+          return true;
+        },
+        { message: "Invalid proof image encoding or unsupported data URI." },
+      ),
+    note: z.string().max(4000).optional().default(""),
+    submittedAt: z
+      .string()
+      .max(64)
+      .optional()
+      .default(() => new Date().toISOString()),
+  })
+  .passthrough();
+
+export const TaskItemSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    title: z.string().min(1).max(500),
+    description: z.string().max(10_000).optional().default(""),
+    assigneeId: z.string().min(1).max(128),
+    assignedById: z.string().min(1).max(128),
+    priority: z.enum(["low", "medium", "high", "urgent"]).catch("medium"),
+    status: z
+      .enum([
+        "assigned",
+        "in_progress",
+        "submitted",
+        "revision_requested",
+        "rejected",
+        "approved",
+        "completed",
+      ])
+      .catch("assigned"),
+    cadence: z.enum(["today", "weekly", "monthly", "quarterly"]).catch("today"),
+    startDate: z.string().max(64).optional().default(""),
+    dueDate: z.string().max(64),
+    requiredProof: z.enum(["image", "file", "link", "any"]).catch("any"),
+    proofs: z
+      .array(TaskProofSchema)
+      .max(50)
+      .optional()
+      .default([])
+      .superRefine((proofs, ctx) => {
+        for (const p of proofs) {
+          if (p.type === "link" && !sanitizeExternalUrl(p.value)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: "Link proofs must use a valid http:// or https:// URL.",
+            });
+          }
+        }
+      }),
+    comments: z.array(z.any()).max(500).optional().default([]),
+    completedAt: z.string().max(64).nullable().optional(),
+    weeklyAction: z.enum(["done", "resumed", "rework"]).nullable().optional(),
+    plannedDate: z.string().max(64).nullable().optional(),
+  })
+  .passthrough();
+
+export const SaveStateSchema = z.object({
+  state: z.object({
+    attendance: z.array(z.custom<AttendanceRecord>()).max(20_000).optional().default([]),
+    tasks: z.array(TaskItemSchema).max(10_000).optional().default([]),
+    leaves: z.array(z.custom<LeaveRequest>()).max(10_000).optional().default([]),
+    leads: z.array(z.custom<LeadDataset>()).max(5000).optional().default([]),
+    conversations: z.array(z.custom<Conversation>()).max(2000).optional().default([]),
+    messages: z.array(z.custom<Message>()).max(30_000).optional().default([]),
+    tickets: z.array(z.custom<Ticket>()).max(10_000).optional().default([]),
+    awards: z.array(z.custom<RecognitionAward>()).max(5000).optional().default([]),
+    notifications: z.array(z.custom<AppNotification>()).max(20_000).optional().default([]),
+    audit: z.array(z.custom<AuditLog>()).max(20_000).optional().default([]),
+    eodReports: z.array(z.custom<EodReport>()).max(20_000).optional().default([]),
+    holidays: z.array(z.custom<CompanyHoliday>()).max(1000).optional().default([]),
+    monthlyReviews: z.array(z.custom<MonthlyReview>()).max(10_000).optional().default([]),
+    vaultItems: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1).max(128),
+            title: z.string().min(1).max(240),
+            category: z
+              .enum(["Passwords", "Secrets", "Credentials", "Small Text"])
+              .catch("Small Text"),
+            creatorId: z.string().min(1).max(128),
+            recipientId: z.string().max(128).nullable().optional().default(null),
+            visibility: z.enum(["close", "open"]).catch("close"),
+            passwordProtected: z.boolean().optional().default(false),
+            encryptedPayload: z.string().max(128_000),
+            iv: z.string().max(512),
+            salt: z.string().max(512),
+            checkedByRecipient: z.boolean().optional().default(false),
+            createdAt: z.string().max(64),
+            unlockedAt: z.string().max(64).nullable().optional(),
+          })
+          .passthrough(),
+      )
+      .max(5000)
+      .optional()
+      .default([]),
+    ticketSeq: z.number().int().min(0).max(10_000_000).optional().default(1000),
+  }),
+});
+
+export const OfficeLocationSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+  radiusMeters: z.number().finite().min(10).max(50_000),
+  enabled: z.boolean(),
+});
+
+export const OfficeGeofenceSchema = z.object({
+  enabled: z.boolean(),
+  officeName: z.string().trim().min(1).max(120),
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+  radiusMeters: z.number().finite().min(10).max(50_000),
+  offices: z.array(OfficeLocationSchema).min(1).max(50).optional(),
+  shiftStartTime: z
+    .string()
+    .regex(/^\d{1,2}:\d{2}$/, "Shift login time must be HH:MM")
+    .optional(),
+  shiftEndTime: z
+    .string()
+    .regex(/^\d{1,2}:\d{2}$/, "Shift logout time must be HH:MM")
+    .optional(),
+  lateCarryoverEnabled: z.boolean().optional(),
+  autoLogoutEnabled: z.boolean().optional(),
+  autoLogoutGraceMinutes: z.number().finite().min(0).max(480).optional(),
+  portalTimeZone: z.string().trim().min(1).max(80).optional(),
+});
+
+export const PunchInGeofenceSchema = z.object({
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+  accuracyMeters: z.number().finite().min(0).max(100_000).optional(),
+  source: z.enum(["dashboard", "header", "attendance"]).optional(),
+  clientDateKey: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+});
+
+export const PortalBrandingSchema = z.object({
+  logoUrl: z
+    .string()
+    .max(750_000)
+    .refine((val) => isSafeBrandLogoSrc(val), { message: "Invalid brand logo URL or format." })
+    .nullable(),
+  organisationName: z.string().trim().min(1, "Organisation name is required.").max(120),
+  tagline: z.string().trim().max(180).default(""),
+  primaryColor: z
+    .string()
+    .trim()
+    .regex(/^#[0-9a-fA-F]{6}$/, "Primary colour must be a valid 6-digit hex code."),
+  accentColor: z
+    .string()
+    .trim()
+    .regex(/^#[0-9a-fA-F]{6}$/, "Accent colour must be a valid 6-digit hex code."),
+  fontFamily: z.enum(BRAND_FONT_OPTIONS),
+});
+
+function scopeStateForCaller(
+  fullState: AppState,
+  allUsers: User[],
+  callerId: string,
+  callerRole: User["role"],
+  perms?: ModulePermissionsMap,
+): AppState {
+  const isSuperAdmin = callerRole === "super_admin";
+  const isAdmin = callerRole === "admin";
+  const isPrivileged = isSuperAdmin || isAdmin;
+
+  const teamIds = new Set<string>([callerId]);
+  if (isSuperAdmin) {
+    for (const u of allUsers) teamIds.add(u.id);
+  } else if (isAdmin) {
+    for (const u of allUsers) {
+      if (isUserReportingToAdmin(u, callerId) || u.role === "admin" || u.role === "super_admin") {
+        teamIds.add(u.id);
+      }
+    }
+  }
+
+  const scopedUsers = allUsers.map((u) => {
+    if (isSuperAdmin || u.id === callerId) return u;
+    if (isAdmin && teamIds.has(u.id)) {
+      return {
+        ...u,
+        salary: undefined,
+        aadhaar: undefined,
+        pan: undefined,
+        bankAccount: undefined,
+        bankIfsc: undefined,
+        bankName: undefined,
+        emergencyContactName: undefined,
+        emergencyContactPhone: undefined,
+      };
+    }
+    return {
+      id: u.id,
+      employeeCode: u.employeeCode,
+      fullName: u.fullName,
+      email: u.email,
+      phone: "",
+      role: u.role,
+      department: u.department,
+      designation: u.designation,
+      reportingManager: u.reportingManager,
+      reportingAdminId: u.reportingAdminId,
+      reportingAdminIds: u.reportingAdminIds,
+      adminAccessMode: u.adminAccessMode,
+      monitorOnlyAdminIds: u.monitorOnlyAdminIds,
+      joinDate: u.joinDate,
+      workMode: u.workMode,
+      geoFenceMandatory: u.geoFenceMandatory,
+      active: u.active,
+      avatar: u.avatar,
+      presenceStatus: u.presenceStatus ?? "active",
+      customStatus: u.customStatus ?? "",
+      lastActiveAt: u.lastActiveAt ?? null,
+    } satisfies User;
+  });
+
+  const visibleConvs = (fullState.conversations ?? []).filter((c) =>
+    c.participantIds.includes(callerId),
+  );
+  const visibleConvIds = new Set(visibleConvs.map((c) => c.id));
+  const visibleMessages = (fullState.messages ?? []).filter((m) =>
+    visibleConvIds.has(m.conversationId),
+  );
+
+  const visibleVaultItems = (fullState.vaultItems ?? []).filter(
+    (v) =>
+      v.creatorId === callerId ||
+      v.recipientId === callerId ||
+      (v.visibility === "open" && v.recipientId === null),
+  );
+
+  const visibleTickets = (fullState.tickets ?? [])
+    .filter((t) => isPrivileged || t.createdById === callerId || t.ownerId === callerId)
+    .map((t) => ({
+      ...t,
+      comments: isPrivileged ? (t.comments ?? []) : (t.comments ?? []).filter((c) => !c.internal),
+    }));
+
+  const rawResult: AppState = {
+    users: scopedUsers,
+    attendance: isSuperAdmin
+      ? (fullState.attendance ?? [])
+      : (fullState.attendance ?? []).filter((a) => teamIds.has(a.userId)),
+    tasks: isSuperAdmin
+      ? (fullState.tasks ?? [])
+      : (fullState.tasks ?? []).filter(
+          (t) => teamIds.has(t.assigneeId) || t.assignedById === callerId,
+        ),
+    leaves: isSuperAdmin
+      ? (fullState.leaves ?? [])
+      : (fullState.leaves ?? []).filter((l) => teamIds.has(l.userId)),
+    leads: isPrivileged ? (fullState.leads ?? []) : [],
+    conversations: visibleConvs,
+    messages: visibleMessages,
+    tickets: visibleTickets,
+    awards: fullState.awards ?? [],
+    notifications: (fullState.notifications ?? []).filter((n) => n.userId === callerId),
+    audit: isSuperAdmin
+      ? (fullState.audit ?? [])
+      : isAdmin
+        ? (fullState.audit ?? []).filter((a) => teamIds.has(a.actorId))
+        : (fullState.audit ?? []).filter((a) => a.actorId === callerId),
+    eodReports: isSuperAdmin
+      ? (fullState.eodReports ?? [])
+      : (fullState.eodReports ?? []).filter((e) => teamIds.has(e.userId)),
+    holidays: fullState.holidays ?? [],
+    monthlyReviews: isSuperAdmin
+      ? (fullState.monthlyReviews ?? [])
+      : (fullState.monthlyReviews ?? []).filter((r) => teamIds.has(r.userId)),
+    vaultItems: visibleVaultItems,
+    officeGeofence: fullState.officeGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE },
+    branding: fullState.branding ?? { ...DEFAULT_PORTAL_BRANDING },
+    userPresence: fullState.userPresence ?? {},
+    battalions: fullState.battalions ?? [],
+    momDocuments: (fullState.momDocuments ?? []).filter(
+      (doc) =>
+        isPrivileged ||
+        doc.createdBy === callerId ||
+        (doc.sharedWithParticipantIds && doc.participantIds.includes(callerId)),
+    ),
+    momBrandAssets: fullState.momBrandAssets ?? [],
+    ticketSeq: fullState.ticketSeq ?? 1000,
+    sessionUserId: callerId,
+    adminPerms: isPrivileged ? (fullState.adminPerms ?? []) : [],
+  };
+
+  if (!isSuperAdmin && perms) {
+    if (!perms.attendance.view) rawResult.attendance = [];
+    if (!perms.tasks.view) {
+      rawResult.tasks = [];
+      rawResult.monthlyReviews = [];
+    }
+    if (!perms.eod.view) rawResult.eodReports = [];
+    if (!perms.leave.view) rawResult.leaves = [];
+    if (!perms.messages_tickets.view) {
+      rawResult.conversations = [];
+      rawResult.messages = [];
+      rawResult.tickets = [];
+    }
+    if (!perms.vault.view) rawResult.vaultItems = [];
+    if (!perms.audit_logs.view) rawResult.audit = [];
+    if (!perms.dashboard.view) rawResult.leads = [];
+  }
+
+  return rawResult;
+}
+
+export async function loadScopedPortalStateForAuth(context: {
+  userId: string;
+  role: User["role"];
+}) {
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { ensureSeededAndMigrated, toPublicUser } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+  const { loadChatForUser } = await import("./messages.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  await ensureSeededAndMigrated();
+
+  const [stateRows, userRows, perms, pgChat] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+    getEffectivePermissionsForUser(context.userId, context.role),
+    loadChatForUser(context.userId).catch((err) => {
+      console.error("[Workpulse Chat] Failed loading dedicated PG chat tables:", err);
+      return null;
+    }),
+  ]);
+
+  const rawState: AppState =
+    (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const publicUsers = userRows.map(toPublicUser);
+
+  const mergedRawState: AppState = pgChat
+    ? {
+        ...rawState,
+        conversations: pgChat.conversations,
+        messages: pgChat.messages,
+      }
+    : rawState;
+
+  return {
+    ok: true as const,
+    data: scopeStateForCaller(mergedRawState, publicUsers, context.userId, context.role, perms),
+    source: "postgresql",
+  };
+}
+
+export async function saveScopedPortalStateForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+  req?: Request | null,
+) {
+  const data = SaveStateSchema.parse(rawInput);
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`save-state:${context.userId}`, { limit: 90, windowMs: 60_000 });
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows, perms] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+    getEffectivePermissionsForUser(context.userId, context.role),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const publicUsers = userRows.map(toPublicUser);
+  const isSuperAdmin = context.role === "super_admin";
+  const isAdmin = context.role === "admin";
+  const isPrivileged = isSuperAdmin || isAdmin;
+  const callerId = context.userId;
+
+  const incoming = data.state;
+
+  if (!isSuperAdmin) {
+    const existingScoped = scopeStateForCaller(
+      existing,
+      publicUsers,
+      callerId,
+      context.role,
+      perms,
+    );
+    const changed = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
+
+    if (
+      !perms.tasks.edit &&
+      (changed(existingScoped.tasks, incoming.tasks) ||
+        changed(existingScoped.monthlyReviews, incoming.monthlyReviews))
+    ) {
+      throw new Error("Forbidden: View-Only access for Tasks & Planner.");
+    }
+    if (!perms.attendance.edit && changed(existingScoped.attendance, incoming.attendance)) {
+      throw new Error("Forbidden: View-Only access for Attendance & Punch In/Out.");
+    }
+    if (!perms.eod.edit && changed(existingScoped.eodReports, incoming.eodReports)) {
+      throw new Error("Forbidden: View-Only access for EOD Reports.");
+    }
+    if (
+      !perms.leave.edit &&
+      (changed(existingScoped.leaves, incoming.leaves) ||
+        changed(existingScoped.holidays, incoming.holidays))
+    ) {
+      throw new Error("Forbidden: View-Only access for Leave Management.");
+    }
+    if (!perms.messages_tickets.edit && changed(existingScoped.tickets, incoming.tickets)) {
+      throw new Error("Forbidden: View-Only access for Messages & Support Tickets.");
+    }
+    if (!perms.vault.edit && changed(existingScoped.vaultItems, incoming.vaultItems)) {
+      throw new Error("Forbidden: View-Only access for Vault / Credentials.");
+    }
+    if (
+      !perms.dashboard.edit &&
+      (changed(existingScoped.leads, incoming.leads) ||
+        changed(existingScoped.awards, incoming.awards))
+    ) {
+      throw new Error("Forbidden: View-Only access for Dashboard & Daily Vision.");
+    }
+  }
+
+  if (isAdmin && !isSuperAdmin) {
+    const prevTaskById = new Map((existing.tasks ?? []).map((t) => [t.id, t]));
+    const publicUserById = new Map(publicUsers.map((u) => [u.id, u]));
+    for (const nextT of incoming.tasks) {
+      const prevT = prevTaskById.get(nextT.id);
+      const isCreatingOrReassigning = !prevT || prevT.assigneeId !== nextT.assigneeId;
+      if (isCreatingOrReassigning && nextT.assigneeId !== callerId) {
+        const assignee = publicUserById.get(nextT.assigneeId);
+        if (isMonitorOnlyForViewer(assignee, { id: callerId, role: context.role })) {
+          throw new Error(
+            `Forbidden: Monitor-Only mode is enabled for ${assignee?.fullName ?? "this user"}. You can monitor their work, but cannot assign tasks to them.`,
+          );
+        }
+      }
+    }
+  }
+
+  // 1. Vault items
+  const incomingVaultMap = new Map(incoming.vaultItems.map((v) => [v.id, v]));
+  const mergedVaults: VaultItem[] = [];
+  const handledVaultIds = new Set<string>();
+
+  for (const prevV of existing.vaultItems ?? []) {
+    const nextV = incomingVaultMap.get(prevV.id);
+    if (prevV.creatorId === callerId) {
+      if (nextV) {
+        handledVaultIds.add(prevV.id);
+        mergedVaults.push({
+          ...nextV,
+          creatorId: callerId,
+          unlockedAt: nextV.unlockedAt ?? null,
+        });
+      }
+    } else if (prevV.recipientId === callerId) {
+      handledVaultIds.add(prevV.id);
+      mergedVaults.push({
+        ...prevV,
+        checkedByRecipient: nextV?.checkedByRecipient ?? prevV.checkedByRecipient,
+        unlockedAt: nextV?.unlockedAt ?? prevV.unlockedAt ?? null,
+      });
+    } else {
+      handledVaultIds.add(prevV.id);
+      mergedVaults.push(prevV);
+    }
+  }
+  for (const nextV of incoming.vaultItems) {
+    if (!handledVaultIds.has(nextV.id) && nextV.creatorId === callerId) {
+      mergedVaults.push({
+        ...nextV,
+        creatorId: callerId,
+        unlockedAt: nextV.unlockedAt ?? null,
+      });
+    }
+  }
+
+  // 2. Tasks: preserve existing tasks when missing from stale or team-scoped snapshots
+  const incomingTaskMap = new Map(incoming.tasks.map((t) => [t.id, t]));
+  const mergedTasks: Task[] = [];
+  const handledTaskIds = new Set<string>();
+
+  for (const prevT of existing.tasks ?? []) {
+    const nextT = incomingTaskMap.get(prevT.id);
+    handledTaskIds.add(prevT.id);
+    if (isPrivileged) {
+      mergedTasks.push(nextT ? (nextT as Task) : prevT);
+    } else if (prevT.assigneeId === callerId || prevT.assignedById === callerId) {
+      if (nextT) {
+        const forbiddenSelfReview =
+          (nextT.status === "approved" || nextT.status === "rejected") &&
+          prevT.status !== nextT.status;
+        mergedTasks.push({
+          ...(nextT as Task),
+          assigneeId: prevT.assigneeId,
+          assignedById: prevT.assignedById,
+          status: forbiddenSelfReview ? prevT.status : nextT.status,
+        });
+      } else {
+        mergedTasks.push(prevT);
+      }
+    } else {
+      mergedTasks.push(prevT);
+    }
+  }
+  for (const nextT of incoming.tasks) {
+    if (!handledTaskIds.has(nextT.id)) {
+      if (isPrivileged || nextT.assigneeId === callerId || nextT.assignedById === callerId) {
+        mergedTasks.push({
+          ...(nextT as Task),
+          assigneeId: isPrivileged ? nextT.assigneeId : callerId,
+          assignedById: isPrivileged ? nextT.assignedById : callerId,
+          status:
+            !isPrivileged && (nextT.status === "approved" || nextT.status === "rejected")
+              ? "assigned"
+              : nextT.status,
+        });
+      }
+    }
+  }
+
+  // 3. Leaves
+  const incomingLeaveMap = new Map(incoming.leaves.map((l) => [l.id, l]));
+  const mergedLeaves: LeaveRequest[] = [];
+  const handledLeaveIds = new Set<string>();
+  for (const prevL of existing.leaves ?? []) {
+    const nextL = incomingLeaveMap.get(prevL.id);
+    handledLeaveIds.add(prevL.id);
+    if (isPrivileged) {
+      mergedLeaves.push(nextL ?? prevL);
+    } else if (prevL.userId === callerId) {
+      mergedLeaves.push(nextL ? { ...nextL, userId: callerId, status: prevL.status } : prevL);
+    } else {
+      mergedLeaves.push(prevL);
+    }
+  }
+  for (const nextL of incoming.leaves) {
+    if (!handledLeaveIds.has(nextL.id) && (isPrivileged || nextL.userId === callerId)) {
+      mergedLeaves.push({
+        ...nextL,
+        userId: isPrivileged ? nextL.userId : callerId,
+        status: isPrivileged ? nextL.status : "pending",
+      });
+    }
+  }
+
+  // 4. EOD / Reviews
+  const mergeUserOwned = <T extends { id: string; userId: string }>(
+    prevList: T[],
+    nextList: T[],
+  ): T[] => {
+    const nextMap = new Map(nextList.map((x) => [x.id, x]));
+    const out: T[] = [];
+    const seen = new Set<string>();
+    for (const prev of prevList) {
+      seen.add(prev.id);
+      if (isPrivileged) {
+        out.push(nextMap.get(prev.id) ?? prev);
+      } else if (prev.userId === callerId) {
+        const updated = nextMap.get(prev.id);
+        out.push(updated ? { ...updated, userId: callerId } : prev);
+      } else {
+        out.push(prev);
+      }
+    }
+    for (const item of nextList) {
+      if (!seen.has(item.id) && (isPrivileged || item.userId === callerId)) {
+        out.push(isPrivileged ? item : { ...item, userId: callerId });
+      }
+    }
+    return out;
+  };
+
+  // 5. Conversations & Messages are stored in dedicated PG tables
+  const mergedConvs: Conversation[] = existing.conversations ?? [];
+  const mergedMessages: Message[] = existing.messages ?? [];
+
+  // 6. Tickets
+  const mergedTickets: Ticket[] = isPrivileged
+    ? incoming.tickets
+    : [
+        ...(existing.tickets ?? []).filter((t) => t.createdById !== callerId),
+        ...incoming.tickets
+          .filter((t) => t.createdById === callerId)
+          .map((t) => {
+            const prev = (existing.tickets ?? []).find((x) => x.id === t.id);
+            const existingInternals = (prev?.comments ?? []).filter((c) => c.internal);
+            const publicComments = (t.comments ?? []).filter((c) => !c.internal);
+            return {
+              ...t,
+              createdById: callerId,
+              comments: [...publicComments, ...existingInternals],
+            };
+          }),
+      ];
+
+  // 7. Notifications
+  const existingNotifIds = new Set((existing.notifications ?? []).map((n) => n.id));
+  const incomingNotifMap = new Map(incoming.notifications.map((n) => [n.id, n]));
+  const mergedNotifications: AppNotification[] = [];
+  for (const prevN of existing.notifications ?? []) {
+    if (prevN.userId === callerId) {
+      const updated = incomingNotifMap.get(prevN.id);
+      mergedNotifications.push(updated ?? prevN);
+    } else {
+      mergedNotifications.push(prevN);
+    }
+  }
+  const newNotificationsForPush: AppNotification[] = [];
+  for (const nextN of incoming.notifications) {
+    if (!existingNotifIds.has(nextN.id)) {
+      mergedNotifications.push(nextN);
+      newNotificationsForPush.push(nextN);
+    }
+  }
+
+  // 8. Audit
+  const existingAuditIds = new Set((existing.audit ?? []).map((a) => a.id));
+  const newAuditEntries = incoming.audit.filter(
+    (a) => !existingAuditIds.has(a.id) && a.actorId === callerId,
+  );
+  const mergedAudit: AuditLog[] = isSuperAdmin
+    ? incoming.audit
+    : [...newAuditEntries, ...(existing.audit ?? [])].slice(0, 5000);
+
+  const adminPerms: Perm[] = existing.adminPerms ?? [];
+  const activeGeofence: OfficeGeofenceConfig = existing.officeGeofence ?? {
+    ...DEFAULT_OFFICE_GEOFENCE,
+  };
+
+  // Protect attendance punchIn and geofence audit metadata from stale client overwrites
+  const mergedAttendance: AttendanceRecord[] = (() => {
+    const nextById = new Map(incoming.attendance.map((a) => [a.id, a]));
+    const nextByUserDate = new Map(incoming.attendance.map((a) => [`${a.userId}:${a.date}`, a]));
+    const out: AttendanceRecord[] = [];
+    const seenIds = new Set<string>();
+    const seenUserDates = new Set<string>();
+
+    for (const prev of existing.attendance ?? []) {
+      seenIds.add(prev.id);
+      const userDateKey = `${prev.userId}:${prev.date}`;
+      seenUserDates.add(userDateKey);
+
+      if (!isPrivileged && prev.userId !== callerId) {
+        out.push(prev);
+        continue;
+      }
+
+      const updated = nextById.get(prev.id) ?? nextByUserDate.get(userDateKey);
+      if (!updated) {
+        out.push(prev);
+        continue;
+      }
+      seenIds.add(updated.id);
+
+      const adminExplicitNonPresentOverride =
+        isPrivileged &&
+        !updated.punchIn &&
+        (updated.status === "absent" ||
+          updated.status === "week_off" ||
+          updated.status === "casual_leave" ||
+          updated.status === "sick_leave");
+
+      const resolvedPunchIn = adminExplicitNonPresentOverride
+        ? null
+        : (prev.punchIn ?? (isPrivileged || !activeGeofence.enabled ? updated.punchIn : null));
+
+      out.push({
+        ...prev,
+        ...updated,
+        id: prev.id,
+        userId: isPrivileged ? updated.userId : callerId,
+        punchIn: resolvedPunchIn,
+        punchOut: updated.punchOut ?? prev.punchOut ?? null,
+        hours: updated.hours || prev.hours || 0,
+        punchInLatitude: prev.punchInLatitude ?? updated.punchInLatitude ?? null,
+        punchInLongitude: prev.punchInLongitude ?? updated.punchInLongitude ?? null,
+        punchInDistanceMeters: prev.punchInDistanceMeters ?? updated.punchInDistanceMeters ?? null,
+        ...(prev.geofenceStatus
+          ? { geofenceStatus: prev.geofenceStatus }
+          : updated.geofenceStatus
+            ? { geofenceStatus: updated.geofenceStatus }
+            : {}),
+        matchedOfficeId: prev.matchedOfficeId ?? updated.matchedOfficeId ?? null,
+        matchedOfficeName: prev.matchedOfficeName ?? updated.matchedOfficeName ?? null,
+        lateMinutes: prev.lateMinutes ?? updated.lateMinutes ?? 0,
+        requiredLogoutAt: prev.requiredLogoutAt ?? updated.requiredLogoutAt ?? null,
+      });
+    }
+
+    for (const item of incoming.attendance) {
+      const userDateKey = `${item.userId}:${item.date}`;
+      if (seenIds.has(item.id) || seenUserDates.has(userDateKey)) continue;
+      if (!isPrivileged && item.userId !== callerId) continue;
+      out.push({
+        ...item,
+        userId: isPrivileged ? item.userId : callerId,
+      });
+    }
+    return out;
+  })();
+
+  const mergedEodReports = mergeUserOwned(existing.eodReports ?? [], incoming.eodReports);
+
+  // Server-side enforcement: non-super-admin users must complete today's task proof/update
+  // (or have zero tasks assigned) AND write today's daily EOD report before punching out.
+  if (!isSuperAdmin) {
+    const prevAttById = new Map((existing.attendance ?? []).map((a) => [a.id, a]));
+    for (const nextAtt of mergedAttendance) {
+      if (nextAtt.userId !== callerId) continue;
+      const prevAtt = prevAttById.get(nextAtt.id);
+      const isSelfPunchOut =
+        Boolean(nextAtt.punchIn) &&
+        !prevAtt?.punchOut &&
+        Boolean(nextAtt.punchOut) &&
+        nextAtt.status !== "week_off";
+      if (!isSelfPunchOut) continue;
+
+      const hasEodReport = mergedEodReports.some(
+        (r) =>
+          r.userId === callerId &&
+          r.date === nextAtt.date &&
+          r.worked.trim().length > 0 &&
+          r.completed.trim().length > 0,
+      );
+      const completedToday = getTodaysCompletedTasks(mergedTasks, callerId, nextAtt.date);
+      const assignedToday = getTodaysAssignedTasks(mergedTasks, callerId, nextAtt.date);
+      const hasTaskCompletionOrNoneAssigned =
+        completedToday.length > 0 || assignedToday.length === 0;
+
+      if (!hasEodReport || !hasTaskCompletionOrNoneAssigned) {
+        throw new Error(
+          "Forbidden: Submit today's task proof/update and write your daily EOD report before punching out.",
+        );
+      }
+    }
+  }
+
+  const nextState: AppState = {
+    users: stripCredentialsFromUsers(publicUsers),
+    attendance: mergedAttendance,
+    tasks: mergedTasks,
+    leaves: mergedLeaves,
+    leads: isPrivileged ? incoming.leads : (existing.leads ?? []),
+    conversations: mergedConvs,
+    messages: mergedMessages,
+    tickets: mergedTickets,
+    awards: isPrivileged ? incoming.awards : (existing.awards ?? []),
+    notifications: mergedNotifications,
+    audit: mergedAudit,
+    eodReports: mergedEodReports,
+    holidays: isPrivileged ? incoming.holidays : (existing.holidays ?? []),
+    monthlyReviews: mergeUserOwned(existing.monthlyReviews ?? [], incoming.monthlyReviews),
+    vaultItems: mergedVaults,
+    officeGeofence: activeGeofence,
+    branding: existing.branding ?? { ...DEFAULT_PORTAL_BRANDING },
+    userPresence: existing.userPresence ?? {},
+    battalions: existing.battalions ?? [],
+    momDocuments: existing.momDocuments ?? [],
+    momBrandAssets: existing.momBrandAssets ?? [],
+    ticketSeq: Math.max(existing.ticketSeq ?? 1000, incoming.ticketSeq),
+    sessionUserId: null,
+    adminPerms,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({
+      id: PORTAL_STATE_ID,
+      data: nextState,
+    })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: {
+        data: nextState,
+        updatedAt: new Date(),
+      },
+    });
+
+  if (newNotificationsForPush.length > 0) {
+    const { publishToUsers } = await import("./realtime.server.ts");
+    for (const n of newNotificationsForPush) {
+      publishToUsers([n.userId], "notification:new", { notification: n });
+    }
+  }
+
+  try {
+    const changedAreas: string[] = [];
+    const orgWideAreas: string[] = [];
+    const affectedUserIds = new Set<string>();
+
+    const collectChangedOwners = <T extends { id: string }>(
+      area: string,
+      prevList: T[],
+      nextList: T[],
+      extractUsers: (item: T) => Array<string | null | undefined>,
+    ) => {
+      const prevMap = new Map(prevList.map((item) => [item.id, JSON.stringify(item)]));
+      const nextMap = new Map(nextList.map((item) => [item.id, JSON.stringify(item)]));
+      let changed = false;
+      for (const item of nextList) {
+        if (prevMap.get(item.id) !== nextMap.get(item.id)) {
+          changed = true;
+          for (const uid of extractUsers(item)) {
+            if (uid) affectedUserIds.add(uid);
+          }
+        }
+      }
+      for (const prevItem of prevList) {
+        if (!nextMap.has(prevItem.id)) {
+          changed = true;
+          for (const uid of extractUsers(prevItem)) {
+            if (uid) affectedUserIds.add(uid);
+          }
+        }
+      }
+      if (changed) changedAreas.push(area);
+    };
+
+    collectChangedOwners("tasks", existing.tasks ?? [], nextState.tasks, (t) => [
+      t.assigneeId,
+      t.assignedById,
+    ]);
+    collectChangedOwners("attendance", existing.attendance ?? [], nextState.attendance, (a) => [
+      a.userId,
+    ]);
+    collectChangedOwners("leaves", existing.leaves ?? [], nextState.leaves, (l) => [l.userId]);
+    collectChangedOwners("tickets", existing.tickets ?? [], nextState.tickets, (t) => [
+      t.createdById,
+      t.ownerId,
+    ]);
+    collectChangedOwners("eod", existing.eodReports ?? [], nextState.eodReports, (e) => [e.userId]);
+    collectChangedOwners(
+      "reviews",
+      existing.monthlyReviews ?? [],
+      nextState.monthlyReviews,
+      (r) => [r.userId],
+    );
+    collectChangedOwners("vault", existing.vaultItems ?? [], nextState.vaultItems, (v) => [
+      v.creatorId,
+      v.recipientId,
+    ]);
+
+    if (JSON.stringify(existing.holidays ?? []) !== JSON.stringify(nextState.holidays ?? [])) {
+      orgWideAreas.push("holidays");
+    }
+    if (JSON.stringify(existing.leads ?? []) !== JSON.stringify(nextState.leads ?? [])) {
+      orgWideAreas.push("leads");
+    }
+    if (JSON.stringify(existing.awards ?? []) !== JSON.stringify(nextState.awards ?? [])) {
+      orgWideAreas.push("awards");
+    }
+
+    if (orgWideAreas.length > 0 || changedAreas.length > 0) {
+      const { publishBroadcast, publishToUsers } = await import("./realtime.server.ts");
+      if (orgWideAreas.length > 0) {
+        publishBroadcast("portal:updated", {
+          actorId: callerId,
+          areas: [...orgWideAreas, ...changedAreas],
+        });
+      } else {
+        const publicUserMap = new Map(publicUsers.map((u) => [u.id, u]));
+        const targets = new Set<string>();
+        const includesTeamMonitorArea =
+          changedAreas.includes("attendance") ||
+          changedAreas.includes("tasks") ||
+          changedAreas.includes("eod");
+        for (const u of publicUsers) {
+          if (!u.active || u.id === callerId) continue;
+          if (u.role === "super_admin" || (includesTeamMonitorArea && u.role === "admin")) {
+            targets.add(u.id);
+          }
+        }
+        for (const uid of affectedUserIds) {
+          const targetUser = publicUserMap.get(uid);
+          if (targetUser?.active && uid !== callerId) {
+            targets.add(uid);
+          }
+          for (const adminId of getUserReportingAdminIds(targetUser)) {
+            const mgr = publicUserMap.get(adminId);
+            if (mgr?.active && adminId !== callerId) {
+              targets.add(adminId);
+            }
+          }
+        }
+        if (targets.size > 0) {
+          publishToUsers(Array.from(targets), "portal:updated", {
+            actorId: callerId,
+            areas: changedAreas,
+          });
+        }
+      }
+    }
+  } catch (realtimeErr) {
+    console.error("[Workpulse Realtime] Broadcast skipped:", realtimeErr);
+  }
+
+  try {
+    const { touchUserLastActive } = await import("./auth.server.ts");
+    await touchUserLastActive(callerId);
+  } catch {
+    /* non-fatal activity update */
+  }
+
+  try {
+    const proto = req?.headers?.get("x-forwarded-proto") ?? "https";
+    const host = req?.headers?.get("x-forwarded-host") ?? req?.headers?.get("host") ?? "";
+    const baseUrl = req?.headers?.get("origin") || (host ? `${proto.split(",")[0]}://${host}` : "");
+
+    const {
+      notifyLeadership,
+      notifyOnLeaveChanges,
+      notifySuperAdminsOnPunchIn,
+      notifySuperAdminsOnPunchOutAndCheckDailyEod,
+    } = await import("./portal-notifications.server.ts");
+
+    const publicUsersById = new Map(publicUsers.map((u) => [u.id, u]));
+    const callerUser = publicUsersById.get(callerId);
+
+    // 1. Punch In notifications
+    const prevAttById = new Map((existing.attendance ?? []).map((a) => [a.id, a]));
+    for (const nextAtt of mergedAttendance) {
+      const prevAtt = prevAttById.get(nextAtt.id);
+      if (!prevAtt?.punchIn && nextAtt.punchIn) {
+        await notifySuperAdminsOnPunchIn({ userId: nextAtt.userId, record: nextAtt });
+      }
+    }
+
+    // 2. Punch Out + Daily EOD digest notifications
+    await notifySuperAdminsOnPunchOutAndCheckDailyEod({
+      prevAttendance: existing.attendance ?? [],
+      nextAttendance: mergedAttendance,
+      prevEodReports: existing.eodReports ?? [],
+      nextEodReports: nextState.eodReports,
+      users: publicUsers,
+    });
+
+    // 3. Task Submitted / Proof Added notifications
+    const prevTaskById = new Map((existing.tasks ?? []).map((t) => [t.id, t]));
+    for (const nextTask of mergedTasks) {
+      const prevTask = prevTaskById.get(nextTask.id);
+      const addedProof = (nextTask.proofs?.length ?? 0) > (prevTask?.proofs?.length ?? 0);
+      const movedToSubmittedOrDone =
+        prevTask?.status !== nextTask.status &&
+        (nextTask.status === "submitted" || nextTask.status === "completed");
+      if (!addedProof && !movedToSubmittedOrDone) continue;
+
+      const actor = callerUser ??
+        publicUsersById.get(nextTask.assigneeId) ?? {
+          id: callerId,
+          fullName: callerId,
+          email: "",
+          department: "Team",
+          designation: "Team Member",
+          role: context.role,
+        };
+      await notifyLeadership({
+        actorUser: actor,
+        eventType: "task_submitted",
+        title: `Task Submitted: ${nextTask.title}`,
+        message: `${actor.fullName} submitted task: ${nextTask.title}`,
+        link: "/tasks",
+        teamsText: `**${actor.fullName}** (${actor.department}) submitted task: **${nextTask.title}**`,
+      });
+    }
+
+    // 4. Daily EOD Report Submitted notifications
+    const prevEodById = new Map((existing.eodReports ?? []).map((e) => [e.id, e]));
+    for (const eod of nextState.eodReports) {
+      const prevEod = prevEodById.get(eod.id);
+      if (prevEod && prevEod.submittedAt === eod.submittedAt) continue;
+      const actor = publicUsersById.get(eod.userId) ??
+        callerUser ?? {
+          id: eod.userId,
+          fullName: eod.userId,
+          email: "",
+          department: "Team",
+          designation: "Team Member",
+          role: context.role,
+        };
+      await notifyLeadership({
+        actorUser: actor,
+        eventType: "eod_submitted",
+        title: `EOD Report: ${actor.fullName}`,
+        message: `${actor.fullName} submitted today's EOD report`,
+        link: "/eod",
+        teamsText: `**${actor.fullName}** (${actor.department}) submitted today's EOD report (${eod.date})\n\n• **Worked On:** ${eod.worked || "—"}\n• **Completed:** ${eod.completed || "—"}`,
+      });
+    }
+
+    // 5. Leave notifications
+    await notifyOnLeaveChanges({
+      prevLeaves: existing.leaves ?? [],
+      nextLeaves: mergedLeaves,
+      users: publicUsers,
+      baseUrl,
+    });
+  } catch (notifyErr) {
+    console.error("[SACE Notify] State save alert dispatch failed:", notifyErr);
+  }
+
+  return { ok: true as const, timestamp: new Date().toISOString() };
+}
+
+export async function listTasksForAuth(context: { userId: string; role: User["role"] }) {
+  const scoped = await loadScopedPortalStateForAuth(context);
+  return {
+    ok: true as const,
+    success: true as const,
+    tasks: scoped.data.tasks,
+  };
+}
+
+const UpsertTaskPayloadSchema = z.union([z.object({ task: TaskItemSchema }), TaskItemSchema]);
+
+export async function upsertTaskForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const parsed = UpsertTaskPayloadSchema.parse(rawInput);
+  const incomingTask = ("task" in parsed ? parsed.task : parsed) as Task;
+
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`upsert-task:${context.userId}`, { limit: 120, windowMs: 60_000 });
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows, perms] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+    getEffectivePermissionsForUser(context.userId, context.role),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const publicUsers = userRows.map(toPublicUser);
+  const isSuperAdmin = context.role === "super_admin";
+  const isAdmin = context.role === "admin";
+  const isPrivileged = isSuperAdmin || isAdmin;
+  const callerId = context.userId;
+
+  if (!isSuperAdmin && !perms.tasks.edit) {
+    throw new Error("Forbidden: View-Only access for Tasks & Planner.");
+  }
+
+  const existingTasks = [...(existing.tasks ?? [])];
+  const existingIdx = existingTasks.findIndex((t) => t.id === incomingTask.id);
+  const prevTask = existingIdx >= 0 ? existingTasks[existingIdx] : undefined;
+
+  if (isAdmin && !isSuperAdmin) {
+    const isCreatingOrReassigning = !prevTask || prevTask.assigneeId !== incomingTask.assigneeId;
+    if (isCreatingOrReassigning && incomingTask.assigneeId !== callerId) {
+      const assignee = publicUsers.find((u) => u.id === incomingTask.assigneeId);
+      if (isMonitorOnlyForViewer(assignee, { id: callerId, role: context.role })) {
+        throw new Error(
+          `Forbidden: Monitor-Only mode is enabled for ${assignee?.fullName ?? "this user"}. You can monitor their work, but cannot assign tasks to them.`,
+        );
+      }
+    }
+  }
+
+  let savedTask: Task;
+  if (prevTask) {
+    if (!isPrivileged && prevTask.assigneeId !== callerId && prevTask.assignedById !== callerId) {
+      throw new Error("Forbidden: You can only update tasks assigned to or created by you.");
+    }
+    const forbiddenSelfReview =
+      !isPrivileged &&
+      (incomingTask.status === "approved" || incomingTask.status === "rejected") &&
+      prevTask.status !== incomingTask.status;
+
+    savedTask = {
+      ...prevTask,
+      ...incomingTask,
+      assigneeId: isPrivileged ? incomingTask.assigneeId : prevTask.assigneeId,
+      assignedById: isPrivileged ? incomingTask.assignedById : prevTask.assignedById,
+      status: forbiddenSelfReview ? prevTask.status : incomingTask.status,
+    };
+    existingTasks[existingIdx] = savedTask;
+  } else {
+    savedTask = {
+      ...incomingTask,
+      assigneeId: isPrivileged ? incomingTask.assigneeId || callerId : callerId,
+      assignedById: isPrivileged ? incomingTask.assignedById || callerId : callerId,
+      status:
+        !isPrivileged && (incomingTask.status === "approved" || incomingTask.status === "rejected")
+          ? "assigned"
+          : incomingTask.status,
+    };
+    existingTasks.unshift(savedTask);
+  }
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(publicUsers),
+    tasks: existingTasks,
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({
+      id: PORTAL_STATE_ID,
+      data: nextState,
+    })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: {
+        data: nextState,
+        updatedAt: new Date(),
+      },
+    });
+
+  try {
+    const { touchUserLastActive } = await import("./auth.server.ts");
+    await touchUserLastActive(callerId);
+  } catch {
+    /* non-fatal */
+  }
+
+  try {
+    const addedProof = (savedTask.proofs?.length ?? 0) > (prevTask?.proofs?.length ?? 0);
+    const movedToSubmittedOrDone =
+      prevTask?.status !== savedTask.status &&
+      (savedTask.status === "submitted" || savedTask.status === "completed");
+    if (addedProof || movedToSubmittedOrDone) {
+      const { notifyLeadership } = await import("./portal-notifications.server.ts");
+      const actor = publicUsers.find((u) => u.id === callerId) ??
+        publicUsers.find((u) => u.id === savedTask.assigneeId) ?? {
+          id: callerId,
+          fullName: callerId,
+          email: "",
+          department: "Team",
+          designation: "Team Member",
+          role: context.role,
+        };
+      await notifyLeadership({
+        actorUser: actor,
+        eventType: "task_submitted",
+        title: `Task Submitted: ${savedTask.title}`,
+        message: `${actor.fullName} submitted task: ${savedTask.title}`,
+        link: "/tasks",
+        teamsText: `**${actor.fullName}** (${actor.department}) submitted task: **${savedTask.title}**`,
+      });
+    }
+  } catch (notifyErr) {
+    console.error("[SACE Notify] Task upsert alert dispatch failed:", notifyErr);
+  }
+
+  try {
+    const { publishToUsers } = await import("./realtime.server.ts");
+    const targets = new Set<string>();
+    for (const u of publicUsers) {
+      if (!u.active || u.id === callerId) continue;
+      if (u.role === "super_admin" || u.role === "admin") {
+        targets.add(u.id);
+      }
+    }
+    if (savedTask.assigneeId && savedTask.assigneeId !== callerId) {
+      targets.add(savedTask.assigneeId);
+    }
+    if (savedTask.assignedById && savedTask.assignedById !== callerId) {
+      targets.add(savedTask.assignedById);
+    }
+    if (targets.size > 0) {
+      publishToUsers(Array.from(targets), "portal:updated", {
+        actorId: callerId,
+        areas: ["tasks"],
+      });
+    }
+  } catch (rtErr) {
+    console.error("[Workpulse Realtime] Task broadcast skipped:", rtErr);
+  }
+
+  return {
+    ok: true as const,
+    success: true as const,
+    task: savedTask,
+  };
+}
+
+export async function saveOfficeGeofenceConfigForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const data = OfficeGeofenceSchema.parse(rawInput);
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`geofence-config:${context.userId}`, { limit: 30, windowMs: 60_000 });
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const { assertModuleAccess } = await import("./permissions.server.ts");
+  await assertModuleAccess(context.userId, context.role, "settings_integrations", "edit");
+
+  const canConfigure =
+    context.role === "super_admin" ||
+    context.role === "admin" ||
+    (existing.adminPerms ?? []).includes("system_settings");
+
+  if (!canConfigure) {
+    throw new Error("Forbidden: Admin access required to modify office geofence settings.");
+  }
+
+  const now = new Date().toISOString();
+  const normalizedOffices = (
+    data.offices && data.offices.length > 0
+      ? data.offices
+      : [
+          {
+            id: "office-hq",
+            name: data.officeName,
+            latitude: data.latitude,
+            longitude: data.longitude,
+            radiusMeters: data.radiusMeters,
+            enabled: true,
+          },
+        ]
+  ).map((o) => ({
+    id: o.id.trim(),
+    name: o.name.trim(),
+    latitude: Number(o.latitude.toFixed(6)),
+    longitude: Number(o.longitude.toFixed(6)),
+    radiusMeters: Math.round(o.radiusMeters),
+    enabled: o.enabled,
+  }));
+
+  const primaryOffice = normalizedOffices[0]!;
+  const shiftStartTime = data.shiftStartTime ?? existing.officeGeofence?.shiftStartTime ?? "09:30";
+  const shiftEndTime = data.shiftEndTime ?? existing.officeGeofence?.shiftEndTime ?? "18:30";
+  const lateCarryoverEnabled =
+    data.lateCarryoverEnabled ?? existing.officeGeofence?.lateCarryoverEnabled ?? true;
+  const autoLogoutEnabled =
+    data.autoLogoutEnabled ?? existing.officeGeofence?.autoLogoutEnabled ?? true;
+  const rawGrace =
+    data.autoLogoutGraceMinutes ?? existing.officeGeofence?.autoLogoutGraceMinutes ?? 30;
+  const autoLogoutGraceMinutes = Math.max(0, Math.min(480, Math.round(rawGrace)));
+  const portalTimeZone = resolvePortalTimeZone(
+    data.portalTimeZone ?? existing.officeGeofence?.portalTimeZone,
+  );
+
+  const updatedConfig: OfficeGeofenceConfig = {
+    enabled: data.enabled,
+    officeName: primaryOffice.name,
+    latitude: primaryOffice.latitude,
+    longitude: primaryOffice.longitude,
+    radiusMeters: primaryOffice.radiusMeters,
+    offices: normalizedOffices,
+    shiftStartTime,
+    shiftEndTime,
+    lateCarryoverEnabled,
+    autoLogoutEnabled,
+    autoLogoutGraceMinutes,
+    portalTimeZone,
+    updatedAt: now,
+    updatedBy: context.userId,
+  };
+
+  const auditEntry: AuditLog = {
+    id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    actorId: context.userId,
+    action: "office_geofence_updated",
+    detail: `Configured ${normalizedOffices.length} office location(s) (primary "${updatedConfig.officeName}"), shift ${shiftStartTime}–${shiftEndTime} (${portalTimeZone}), auto-logout ${autoLogoutEnabled ? `${autoLogoutGraceMinutes}m grace` : "Off"}, geofence ${updatedConfig.enabled ? "Enabled" : "Disabled"}.`,
+    at: now,
+  };
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(userRows.map(toPublicUser)),
+    officeGeofence: updatedConfig,
+    audit: [auditEntry, ...(existing.audit ?? [])].slice(0, 5000),
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({ id: PORTAL_STATE_ID, data: nextState })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: { data: nextState, updatedAt: new Date() },
+    });
+
+  const { publishBroadcast } = await import("./realtime.server.ts");
+  publishBroadcast("portal:updated", {
+    actorId: context.userId,
+    areas: ["settings"],
+  });
+
+  return { ok: true as const, config: updatedConfig };
+}
+
+export async function punchInWithGeofenceForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const data = PunchInGeofenceSchema.parse(rawInput);
+  const { assertModuleAccess } = await import("./permissions.server.ts");
+  await assertModuleAccess(context.userId, context.role, "attendance", "edit");
+
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`punch-in:${context.userId}`, { limit: 20, windowMs: 60_000 });
+
+  const cryptoMod = await import("node:crypto");
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const rawConfig: OfficeGeofenceConfig = existing.officeGeofence ?? {
+    ...DEFAULT_OFFICE_GEOFENCE,
+  };
+  const portalTimeZone = resolvePortalTimeZone(rawConfig.portalTimeZone);
+  const callingUser = userRows.find((u) => u.id === context.userId);
+  const userWorkMode: "WFO" | "WFH" = callingUser?.workMode === "WFH" ? "WFH" : "WFO";
+  const userRequiresGeofence =
+    callingUser?.geoFenceMandatory !== false && callingUser?.workMode !== "WFH";
+  const config: OfficeGeofenceConfig = {
+    ...DEFAULT_OFFICE_GEOFENCE,
+    ...rawConfig,
+    portalTimeZone,
+    enabled: Boolean(rawConfig.enabled) && userRequiresGeofence,
+    shiftStartTime:
+      callingUser?.shiftStartTime ||
+      rawConfig.shiftStartTime ||
+      DEFAULT_OFFICE_GEOFENCE.shiftStartTime ||
+      "09:30",
+    shiftEndTime:
+      callingUser?.shiftEndTime ||
+      rawConfig.shiftEndTime ||
+      DEFAULT_OFFICE_GEOFENCE.shiftEndTime ||
+      "18:30",
+    offices: getConfiguredOffices(rawConfig),
+  };
+
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const portalDateKey = formatDateKeyInZone(nowDate, portalTimeZone);
+  const todayKey = data.clientDateKey || portalDateKey;
+  const lat = Number(data.latitude.toFixed(6));
+  const lon = Number(data.longitude.toFixed(6));
+
+  const evaluation = evaluateGeofence(lat, lon, config);
+
+  const existingAttendance = [...(existing.attendance ?? [])];
+  let existingIdx = existingAttendance.findIndex(
+    (a) =>
+      a.userId === context.userId && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+  );
+  if (existingIdx < 0) {
+    existingIdx = existingAttendance.findIndex(
+      (a) => a.userId === context.userId && (a.date === todayKey || a.date === portalDateKey),
+    );
+  }
+
+  if (
+    existingIdx >= 0 &&
+    existingAttendance[existingIdx]?.punchIn &&
+    !existingAttendance[existingIdx]?.punchOut
+  ) {
+    const existingRec = existingAttendance[existingIdx]!;
+    const punchInMs = Date.parse(existingRec.punchIn!);
+    const elapsedSeconds = Number.isFinite(punchInMs)
+      ? Math.max(0, Math.floor((Date.now() - punchInMs) / 1000))
+      : 0;
+    return {
+      ok: true as const,
+      success: true as const,
+      alreadyPunchedIn: true,
+      allowed: true,
+      status: existingRec.geofenceStatus ?? evaluation.status,
+      distanceMeters: existingRec.punchInDistanceMeters ?? evaluation.distanceMeters,
+      radiusMeters: evaluation.radiusMeters,
+      officeName: existingRec.matchedOfficeName ?? evaluation.officeName,
+      lateMinutes: existingRec.lateMinutes ?? 0,
+      requiredLogoutAt: existingRec.requiredLogoutAt ?? null,
+      record: existingRec,
+      activePunchIn: {
+        id: existingRec.id,
+        date: existingRec.date,
+        punch_in_time: existingRec.punchIn!,
+        elapsed_seconds: elapsedSeconds,
+        work_mode: userWorkMode,
+        office_name: existingRec.matchedOfficeName ?? evaluation.officeName,
+        late_minutes: existingRec.lateMinutes ?? 0,
+        required_logout_at: existingRec.requiredLogoutAt ?? null,
+      },
+    };
+  }
+
+  const auditLog: AuditLog = {
+    id: cryptoMod.randomUUID().slice(0, 12),
+    actorId: context.userId,
+    action: evaluation.allowed ? "punch_in_geofence_verified" : "punch_in_geofence_blocked",
+    detail: `Punch-in ${evaluation.allowed ? "approved" : "blocked"} (${evaluation.status}) at (${lat}, ${lon}) · ${evaluation.distanceMeters}m from ${evaluation.officeName} (limit ${evaluation.radiusMeters}m, source: ${data.source ?? "dashboard"})`,
+    at: nowIso,
+  };
+
+  if (!evaluation.allowed) {
+    const blockedState: AppState = {
+      ...existing,
+      users: stripCredentialsFromUsers(userRows.map(toPublicUser)),
+      audit: [auditLog, ...(existing.audit ?? [])].slice(0, 5000),
+      sessionUserId: null,
+    };
+    await db
+      .insert(schema.portalState)
+      .values({ id: PORTAL_STATE_ID, data: blockedState })
+      .onConflictDoUpdate({
+        target: schema.portalState.id,
+        set: { data: blockedState, updatedAt: new Date() },
+      });
+
+    return {
+      ok: false as const,
+      success: false as const,
+      allowed: false,
+      status: evaluation.status,
+      distanceMeters: evaluation.distanceMeters,
+      radiusMeters: evaluation.radiusMeters,
+      officeName: evaluation.officeName,
+      lateMinutes: 0,
+      requiredLogoutAt: null,
+      error: `Access Denied: You are outside all configured office boundaries (${evaluation.distanceMeters}m from nearest office ${evaluation.officeName}).`,
+    };
+  }
+
+  const shiftSchedule = calculateShiftScheduleForPunchIn(nowDate, config);
+
+  let savedRecord: AttendanceRecord;
+  if (existingIdx >= 0) {
+    const prev = existingAttendance[existingIdx]!;
+    savedRecord = {
+      ...prev,
+      date: todayKey,
+      punchIn: nowIso,
+      punchOut: null,
+      hours: 0,
+      status: "present",
+      punchInLatitude: lat,
+      punchInLongitude: lon,
+      punchInDistanceMeters: evaluation.distanceMeters,
+      geofenceStatus: evaluation.status,
+      matchedOfficeId: evaluation.officeId,
+      matchedOfficeName: evaluation.officeName,
+      lateMinutes: shiftSchedule.lateMinutes,
+      requiredLogoutAt: shiftSchedule.requiredLogoutAt,
+    };
+    existingAttendance[existingIdx] = savedRecord;
+  } else {
+    savedRecord = {
+      id: cryptoMod.randomUUID().slice(0, 12),
+      userId: context.userId,
+      date: todayKey,
+      punchIn: nowIso,
+      punchOut: null,
+      hours: 0,
+      status: "present",
+      punchInLatitude: lat,
+      punchInLongitude: lon,
+      punchInDistanceMeters: evaluation.distanceMeters,
+      geofenceStatus: evaluation.status,
+      matchedOfficeId: evaluation.officeId,
+      matchedOfficeName: evaluation.officeName,
+      lateMinutes: shiftSchedule.lateMinutes,
+      requiredLogoutAt: shiftSchedule.requiredLogoutAt,
+    };
+    existingAttendance.push(savedRecord);
+  }
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(userRows.map(toPublicUser)),
+    attendance: existingAttendance,
+    audit: [auditLog, ...(existing.audit ?? [])].slice(0, 5000),
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({ id: PORTAL_STATE_ID, data: nextState })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: { data: nextState, updatedAt: new Date() },
+    });
+
+  try {
+    const { touchUserLastActive } = await import("./auth.server.ts");
+    await touchUserLastActive(context.userId, true);
+  } catch {
+    /* non-fatal activity update */
+  }
+
+  try {
+    const { notifySuperAdminsOnPunchIn } = await import("./portal-notifications.server.ts");
+    await notifySuperAdminsOnPunchIn({ userId: context.userId, record: savedRecord });
+  } catch (notifyErr) {
+    console.error("[SACE Notify] Punch-in alert dispatch failed:", notifyErr);
+  }
+
+  try {
+    const { publishToUsers } = await import("./realtime.server.ts");
+    const activeUsers = userRows.map(toPublicUser).filter((u) => u.active);
+    const actor = activeUsers.find((u) => u.id === context.userId);
+    const targets = new Set<string>();
+    for (const u of activeUsers) {
+      if ((u.role === "super_admin" || u.role === "admin") && u.id !== context.userId) {
+        targets.add(u.id);
+      }
+    }
+    for (const mgrId of getUserReportingAdminIds(actor)) {
+      if (mgrId !== context.userId) targets.add(mgrId);
+    }
+    if (targets.size > 0) {
+      publishToUsers(Array.from(targets), "portal:updated", {
+        actorId: context.userId,
+        areas: ["attendance"],
+      });
+    }
+  } catch {
+    /* ignore realtime errors */
+  }
+
+  return {
+    ok: true as const,
+    success: true as const,
+    alreadyPunchedIn: false,
+    allowed: true,
+    status: evaluation.status,
+    distanceMeters: evaluation.distanceMeters,
+    radiusMeters: evaluation.radiusMeters,
+    officeName: evaluation.officeName,
+    lateMinutes: shiftSchedule.lateMinutes,
+    requiredLogoutAt: shiftSchedule.requiredLogoutAt,
+    record: savedRecord,
+    activePunchIn: {
+      id: savedRecord.id,
+      date: savedRecord.date,
+      punch_in_time: savedRecord.punchIn!,
+      elapsed_seconds: 0,
+      work_mode: userWorkMode,
+      office_name: savedRecord.matchedOfficeName ?? evaluation.officeName,
+      late_minutes: savedRecord.lateMinutes ?? 0,
+      required_logout_at: savedRecord.requiredLogoutAt ?? null,
+    },
+  };
+}
+
+export async function savePortalBrandingConfigForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const data = PortalBrandingSchema.parse(rawInput);
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`branding-config:${context.userId}`, { limit: 30, windowMs: 60_000 });
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const { assertModuleAccess } = await import("./permissions.server.ts");
+  await assertModuleAccess(context.userId, context.role, "settings_integrations", "edit");
+
+  const canConfigure =
+    context.role === "super_admin" ||
+    context.role === "admin" ||
+    (existing.adminPerms ?? []).includes("system_settings");
+
+  if (!canConfigure) {
+    throw new Error("Forbidden: Admin access required to modify portal branding.");
+  }
+
+  let safeLogoUrl: string | null = data.logoUrl;
+  if (typeof safeLogoUrl === "string" && safeLogoUrl.startsWith("data:image/svg+xml;base64,")) {
+    const b64 = safeLogoUrl.slice("data:image/svg+xml;base64,".length);
+    const decodedSvg = Buffer.from(b64, "base64").toString("utf8");
+    const cleanedSvg = sanitizeSvgMarkup(decodedSvg);
+    safeLogoUrl = `data:image/svg+xml;base64,${Buffer.from(cleanedSvg, "utf8").toString("base64")}`;
+  }
+
+  const now = new Date().toISOString();
+  const updatedBranding: PortalBrandingConfig = {
+    logoUrl: safeLogoUrl,
+    organisationName: data.organisationName.trim(),
+    tagline: data.tagline.trim(),
+    primaryColor: normalizeHexColor(data.primaryColor, DEFAULT_PORTAL_BRANDING.primaryColor),
+    accentColor: normalizeHexColor(data.accentColor, DEFAULT_PORTAL_BRANDING.accentColor),
+    fontFamily: data.fontFamily,
+    updatedAt: now,
+    updatedBy: context.userId,
+  };
+
+  const auditEntry: AuditLog = {
+    id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    actorId: context.userId,
+    action: "portal_branding_updated",
+    detail: `Updated portal branding ("${updatedBranding.organisationName}", primary ${updatedBranding.primaryColor}, accent ${updatedBranding.accentColor}, font ${updatedBranding.fontFamily}).`,
+    at: now,
+  };
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(userRows.map(toPublicUser)),
+    branding: updatedBranding,
+    audit: [auditEntry, ...(existing.audit ?? [])].slice(0, 5000),
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({ id: PORTAL_STATE_ID, data: nextState })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: { data: nextState, updatedAt: new Date() },
+    });
+
+  const { publishBroadcast } = await import("./realtime.server.ts");
+  publishBroadcast("portal:updated", {
+    actorId: context.userId,
+    areas: ["branding"],
+  });
+
+  return { ok: true as const, branding: updatedBranding };
+}

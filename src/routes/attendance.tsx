@@ -141,8 +141,12 @@ function AttendancePage() {
   const todayKey = dateKey(new Date());
   const myRecordToday =
     activePunchIn?.record ??
-    state.attendance.find((a) => a.userId === me.id && a.date === todayKey);
-  const isPunchedIn = !!myRecordToday?.punchIn && !myRecordToday?.punchOut;
+    state.attendance.find((a) => a.userId === me.id && a.date === todayKey) ??
+    state.attendance.find(
+      (a) => a.userId === me.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+    );
+  const isPunchedIn =
+    (!!myRecordToday?.punchIn && !myRecordToday?.punchOut) || Boolean(activePunchIn?.punch_in_time);
 
   // Punch actions for active user (enforces geofence + backend audit trail)
   const punchIn = async () => {

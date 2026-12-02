@@ -81,6 +81,9 @@ export interface OfficeGeofenceConfig {
   shiftStartTime?: string; // "HH:mm"
   shiftEndTime?: string; // "HH:mm"
   lateCarryoverEnabled?: boolean;
+  autoLogoutEnabled?: boolean;
+  autoLogoutGraceMinutes?: number;
+  portalTimeZone?: string;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -101,6 +104,8 @@ export interface AttendanceRecord {
   matchedOfficeName?: string;
   lateMinutes?: number;
   requiredLogoutAt?: string | null;
+  autoLoggedOut?: boolean;
+  autoLogoutAt?: string | null;
 }
 
 export interface ActivePunchIn {
@@ -176,6 +181,8 @@ export interface EodReport {
   hours: number;
   taskIds: string[];
   submittedAt: string;
+  status?: "submitted" | "still_working";
+  autoLoggedOut?: boolean;
 }
 
 export type LeaveType = "casual" | "sick";

@@ -205,13 +205,29 @@ function EodPage() {
                     <div className="flex items-center gap-3">
                       <Initials name={u?.fullName ?? "?"} color={u?.avatarColor} size={36} />
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <p className="font-semibold text-foreground">
                             {u?.fullName ?? "Unknown"}
                           </p>
                           <Badge variant="outline" className="text-[10px] uppercase font-mono">
                             {u?.department}
                           </Badge>
+                          {r.status === "still_working" && (
+                            <Badge
+                              variant="outline"
+                              className="border-amber-500/40 bg-amber-500/10 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
+                            >
+                              Still working
+                            </Badge>
+                          )}
+                          {r.autoLoggedOut && (
+                            <Badge
+                              variant="outline"
+                              className="border-primary/40 bg-primary/10 text-[10px] font-semibold text-primary"
+                            >
+                              Auto Logged Out
+                            </Badge>
+                          )}
                         </div>
                         <p className="text-xs text-muted-foreground">
                           {r.date} ·{" "}

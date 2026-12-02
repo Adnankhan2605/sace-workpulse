@@ -630,7 +630,10 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
   const todayKey = dateKey(new Date());
   const rec =
     activePunchIn?.record ??
-    state.attendance.find((a) => a.userId === me?.id && a.date === todayKey);
+    state.attendance.find((a) => a.userId === me?.id && a.date === todayKey) ??
+    state.attendance.find(
+      (a) => a.userId === me?.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+    );
 
   const {
     isPunchedIn,

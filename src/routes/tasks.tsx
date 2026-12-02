@@ -1737,7 +1737,9 @@ function NewTaskDialog({
             className="w-full mt-2"
             disabled={!form.title.trim()}
             onClick={() => {
-              const targetUser = teamMembers.find((u) => u.id === form.assigneeId);
+              const resolvedAssigneeId =
+                canAssignOthers && form.assigneeId ? form.assigneeId : me!.id;
+              const targetUser = teamMembers.find((u) => u.id === resolvedAssigneeId);
               if (targetUser && isMonitorOnlyTarget(targetUser)) {
                 toast.error(
                   "Monitor Only authority: you cannot assign new tasks to this team member.",
@@ -1747,9 +1749,9 @@ function NewTaskDialog({
               update((d) => {
                 d.tasks.unshift({
                   id: newId(),
-                  title: form.title,
+                  title: form.title.trim(),
                   description: form.description,
-                  assigneeId: form.assigneeId,
+                  assigneeId: resolvedAssigneeId,
                   assignedById: me!.id,
                   priority: form.priority,
                   status: "assigned",
@@ -1762,15 +1764,15 @@ function NewTaskDialog({
                   comments: [],
                 });
               });
-              if (form.assigneeId !== me!.id) {
+              if (resolvedAssigneeId !== me!.id) {
                 notify(
-                  form.assigneeId,
+                  resolvedAssigneeId,
                   "New Task Assigned",
-                  `${me?.fullName} assigned you: "${form.title}"`,
+                  `${me?.fullName} assigned you: "${form.title.trim()}"`,
                   "/tasks",
                 );
               }
-              log("Task created", form.title);
+              log("Task created", form.title.trim());
               toast.success("Task added to plan");
               setOpen(false);
               setForm({ ...form, title: "", description: "" });

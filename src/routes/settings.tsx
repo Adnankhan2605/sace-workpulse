@@ -38,8 +38,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { useApp } from "@/lib/store";
 import {
   DEFAULT_OFFICE_GEOFENCE,
+  DEFAULT_PORTAL_TIMEZONE,
+  PORTAL_TIMEZONE_OPTIONS,
   formatShiftTime12h,
   getConfiguredOffices,
+  getShiftDurationMinutes,
   requestCurrentPosition,
 } from "@/lib/geofence";
 import { PASSWORD_POLICY_ERROR, isStrongPassword, validateAndNormalizeImage } from "@/lib/security";
@@ -97,6 +100,15 @@ function SettingsPage() {
   const [shiftEndTime, setShiftEndTime] = React.useState(currentGeofence.shiftEndTime ?? "18:30");
   const [lateCarryoverEnabled, setLateCarryoverEnabled] = React.useState(
     currentGeofence.lateCarryoverEnabled ?? true,
+  );
+  const [autoLogoutEnabled, setAutoLogoutEnabled] = React.useState(
+    currentGeofence.autoLogoutEnabled ?? true,
+  );
+  const [autoLogoutGraceMinutes, setAutoLogoutGraceMinutes] = React.useState<number>(
+    currentGeofence.autoLogoutGraceMinutes ?? 30,
+  );
+  const [portalTimeZone, setPortalTimeZone] = React.useState(
+    currentGeofence.portalTimeZone ?? DEFAULT_PORTAL_TIMEZONE,
   );
   const [geoBusy, setGeoBusy] = React.useState(false);
   const [detectingOfficeId, setDetectingOfficeId] = React.useState<string | null>(null);
@@ -166,6 +178,9 @@ function SettingsPage() {
       setShiftStartTime(state.officeGeofence.shiftStartTime ?? "09:30");
       setShiftEndTime(state.officeGeofence.shiftEndTime ?? "18:30");
       setLateCarryoverEnabled(state.officeGeofence.lateCarryoverEnabled ?? true);
+      setAutoLogoutEnabled(state.officeGeofence.autoLogoutEnabled ?? true);
+      setAutoLogoutGraceMinutes(state.officeGeofence.autoLogoutGraceMinutes ?? 30);
+      setPortalTimeZone(state.officeGeofence.portalTimeZone ?? DEFAULT_PORTAL_TIMEZONE);
     }
   }, [state.officeGeofence]);
 
@@ -267,6 +282,15 @@ function SettingsPage() {
       return;
     }
 
+    if (
+      !Number.isFinite(autoLogoutGraceMinutes) ||
+      autoLogoutGraceMinutes < 0 ||
+      autoLogoutGraceMinutes > 480
+    ) {
+      toast.error("Auto Logged Out grace time must be between 0 and 480 minutes.");
+      return;
+    }
+
     const sanitizedOffices = offices.map((o) => ({
       ...o,
       name: o.name.trim(),
@@ -285,6 +309,9 @@ function SettingsPage() {
       shiftStartTime,
       shiftEndTime,
       lateCarryoverEnabled,
+      autoLogoutEnabled,
+      autoLogoutGraceMinutes: Math.round(autoLogoutGraceMinutes),
+      portalTimeZone,
     });
     setGeoBusy(false);
 
@@ -292,7 +319,7 @@ function SettingsPage() {
       toast.error(res.error ?? "Failed to save office geofence configuration.");
       return;
     }
-    toast.success("Multi-office geofencing & shift timing settings saved.");
+    toast.success("Office geofencing, shift hours & Auto Logged Out settings saved.");
   }
 
   async function pickAvatar(file: File | undefined) {
@@ -698,6 +725,29 @@ function SettingsPage() {
               </div>
             </div>
 
+            <div className="space-y-1.5 pt-1 border-t border-border/60">
+              <Label htmlFor="portal-timezone-select" className="text-xs font-semibold">
+                Office Timezone (Used for Shift Hours &amp; Admin Notifications)
+              </Label>
+              <select
+                id="portal-timezone-select"
+                value={portalTimeZone}
+                onChange={(e) => setPortalTimeZone(e.target.value)}
+                disabled={!canEditSettings || geoBusy}
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {PORTAL_TIMEZONE_OPTIONS.map((tz) => (
+                  <option key={tz.value} value={tz.value}>
+                    {tz.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-muted-foreground">
+                All punch-in, punch-out, and EOD notification times sent to Admins &amp; Super
+                Admins are formatted in this timezone.
+              </p>
+            </div>
+
             <div className="flex items-start justify-between gap-3 pt-1 border-t border-border/60">
               <div className="space-y-0.5">
                 <Label htmlFor="late-carryover-toggle" className="text-xs font-semibold">
@@ -715,6 +765,117 @@ function SettingsPage() {
                 onCheckedChange={setLateCarryoverEnabled}
                 disabled={!canEditSettings || geoBusy}
               />
+            </div>
+          </div>
+
+          {/* Auto Logged Out & Grace Time Configuration */}
+          <div className="space-y-3 rounded-xl border border-primary/25 bg-primary/5 p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-primary" />
+                  <Label
+                    htmlFor="auto-logout-toggle"
+                    className="text-xs font-semibold uppercase tracking-wide text-foreground"
+                  >
+                    Auto Logged Out
+                  </Label>
+                </div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  Automatically logs out team members only after they serve their full shift hours
+                  plus the configured grace time without manually punching out.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-xs text-muted-foreground">
+                  {autoLogoutEnabled ? "Enabled" : "Off"}
+                </span>
+                <Switch
+                  id="auto-logout-toggle"
+                  checked={autoLogoutEnabled}
+                  onCheckedChange={setAutoLogoutEnabled}
+                  disabled={!canEditSettings || geoBusy}
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 items-end pt-1">
+              <div className="space-y-1.5">
+                <Label htmlFor="auto-logout-grace" className="text-xs font-semibold">
+                  Grace Time After Shift Completion (Minutes)
+                </Label>
+                <Input
+                  id="auto-logout-grace"
+                  type="number"
+                  min={0}
+                  max={480}
+                  step={5}
+                  value={autoLogoutGraceMinutes}
+                  onChange={(e) => setAutoLogoutGraceMinutes(Math.max(0, Number(e.target.value)))}
+                  className="h-9 font-mono tabular-nums bg-background"
+                  disabled={!canEditSettings || geoBusy || !autoLogoutEnabled}
+                  required
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+                {[15, 30, 45, 60, 90].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={!canEditSettings || geoBusy || !autoLogoutEnabled}
+                    onClick={() => setAutoLogoutGraceMinutes(preset)}
+                    className={cn(
+                      "rounded-md border px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                      Number(autoLogoutGraceMinutes) === preset
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border bg-background text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {preset}m
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-border/80 bg-background/90 p-3 text-[11px] text-muted-foreground space-y-1.5 leading-relaxed">
+              <p className="font-semibold text-foreground">
+                How Auto Logged Out Works (
+                {Math.round(getShiftDurationMinutes(shiftStartTime, shiftEndTime) / 6) / 10}h shift
+                + {autoLogoutGraceMinutes}m grace):
+              </p>
+              <ul className="list-disc pl-4 space-y-1">
+                <li>
+                  <strong>Example:</strong> If a team member has a 9-hour shift and logs in at{" "}
+                  <strong>12:00 PM</strong>, their 9-hour shift finishes at <strong>9:00 PM</strong>
+                  . If they still haven&apos;t manually logged out after the{" "}
+                  <strong>{autoLogoutGraceMinutes}-minute</strong> grace time (at{" "}
+                  <strong>
+                    {(() => {
+                      const totalMins = 21 * 60 + Number(autoLogoutGraceMinutes || 0);
+                      const h24 = Math.floor(totalMins / 60) % 24;
+                      const m = totalMins % 60;
+                      const suffix = h24 >= 12 ? "PM" : "AM";
+                      const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+                      return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
+                    })()}
+                  </strong>
+                  ), auto-logout triggers.
+                </li>
+                <li>
+                  <strong>With Completed Tasks / Proofs:</strong> Auto-submits their EOD report with
+                  today&apos;s completed tasks &amp; proofs, shifts remaining pending tasks to the{" "}
+                  <strong>next working day</strong>, and notifies their{" "}
+                  <strong>Reporting Admin &amp; Super Admin</strong>.
+                </li>
+                <li>
+                  <strong>If Nothing Was Completed:</strong> Shifts <strong>all</strong> of their
+                  tasks to the <strong>next working day</strong>, marks today&apos;s EOD report as{" "}
+                  <strong className="text-amber-600 dark:text-amber-400">
+                    &ldquo;Still working&rdquo;
+                  </strong>
+                  , and notifies their <strong>Reporting Admin &amp; Super Admin</strong>.
+                </li>
+              </ul>
             </div>
           </div>
 

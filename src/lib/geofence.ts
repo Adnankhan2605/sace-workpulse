@@ -5,6 +5,18 @@ import type {
   OfficeLocation,
 } from "./types";
 
+export const DEFAULT_PORTAL_TIMEZONE = "Asia/Kolkata";
+
+export const PORTAL_TIMEZONE_OPTIONS = [
+  { value: "Asia/Kolkata", label: "India Standard Time (IST · Asia/Kolkata)" },
+  { value: "Australia/Adelaide", label: "Adelaide (ACDT/ACST · Australia/Adelaide)" },
+  { value: "Asia/Dubai", label: "Dubai (GST · Asia/Dubai)" },
+  { value: "Asia/Singapore", label: "Singapore (SGT · Asia/Singapore)" },
+  { value: "Europe/London", label: "London (GMT/BST · Europe/London)" },
+  { value: "America/New_York", label: "New York (EST/EDT · America/New_York)" },
+  { value: "UTC", label: "Coordinated Universal Time (UTC)" },
+] as const;
+
 export const DEFAULT_OFFICE_GEOFENCE: OfficeGeofenceConfig = {
   enabled: true,
   officeName: "SACE Headquarters",
@@ -24,6 +36,9 @@ export const DEFAULT_OFFICE_GEOFENCE: OfficeGeofenceConfig = {
   shiftStartTime: "09:30",
   shiftEndTime: "18:30",
   lateCarryoverEnabled: true,
+  autoLogoutEnabled: true,
+  autoLogoutGraceMinutes: 30,
+  portalTimeZone: DEFAULT_PORTAL_TIMEZONE,
 };
 
 const EARTH_RADIUS_METERS = 6_371_000;
@@ -185,6 +200,114 @@ export function parseShiftTimeHHMM(
   return { hours, minutes };
 }
 
+export function resolvePortalTimeZone(tz?: string | null): string {
+  const candidate = (tz ?? "").trim() || DEFAULT_PORTAL_TIMEZONE;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate }).format(new Date());
+    return candidate;
+  } catch {
+    return DEFAULT_PORTAL_TIMEZONE;
+  }
+}
+
+export function getZonedDateParts(
+  date: Date,
+  timeZone: string = DEFAULT_PORTAL_TIMEZONE,
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const tz = resolvePortalTimeZone(timeZone);
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(date);
+  const num = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const rawHour = num("hour");
+  return {
+    year: num("year"),
+    month: num("month"),
+    day: num("day"),
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute: num("minute"),
+    second: num("second"),
+  };
+}
+
+export function formatDateKeyInZone(
+  date: Date = new Date(),
+  timeZone: string = DEFAULT_PORTAL_TIMEZONE,
+): string {
+  const p = getZonedDateParts(date, timeZone);
+  return `${String(p.year).padStart(4, "0")}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+}
+
+export function formatTimeInZone(
+  isoOrDate: string | Date | null | undefined,
+  timeZone: string = DEFAULT_PORTAL_TIMEZONE,
+): string {
+  if (!isoOrDate) return "—";
+  const dt = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(dt.getTime())) return typeof isoOrDate === "string" ? isoOrDate : "—";
+  const tz = resolvePortalTimeZone(timeZone);
+  return dt.toLocaleTimeString("en-US", {
+    timeZone: tz,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+export function zonedWallTimeToUtcDate(
+  year: number,
+  month: number,
+  day: number,
+  hours: number,
+  minutes: number,
+  timeZone: string = DEFAULT_PORTAL_TIMEZONE,
+): Date {
+  const tz = resolvePortalTimeZone(timeZone);
+  let guessMs = Date.UTC(year, month - 1, day, hours, minutes, 0, 0);
+  // Two-pass fixed-point iteration resolves DST transitions cleanly without external libraries
+  for (let i = 0; i < 2; i++) {
+    const parts = getZonedDateParts(new Date(guessMs), tz);
+    const desiredAsUtc = Date.UTC(year, month - 1, day, hours, minutes, 0, 0);
+    const actualAsUtc = Date.UTC(
+      parts.year,
+      parts.month - 1,
+      parts.day,
+      parts.hour,
+      parts.minute,
+      parts.second,
+      0,
+    );
+    const delta = desiredAsUtc - actualAsUtc;
+    if (delta === 0) break;
+    guessMs += delta;
+  }
+  return new Date(guessMs);
+}
+
+export function getShiftDurationMinutes(
+  startHHMM?: string | null,
+  endHHMM?: string | null,
+): number {
+  const start = parseShiftTimeHHMM(startHHMM ?? undefined, { hours: 9, minutes: 30 });
+  const end = parseShiftTimeHHMM(endHHMM ?? undefined, { hours: 18, minutes: 30 });
+  const startMins = start.hours * 60 + start.minutes;
+  let endMins = end.hours * 60 + end.minutes;
+  if (endMins <= startMins) {
+    endMins += 24 * 60;
+  }
+  const diff = endMins - startMins;
+  return diff >= 60 ? diff : 540; // Default 9h if invalid
+}
+
 export interface ShiftScheduleResult {
   shiftStartAt: string;
   standardLogoutAt: string;
@@ -193,40 +316,100 @@ export interface ShiftScheduleResult {
 }
 
 /**
- * Computes lateness relative to standard shift login time and shifts the
- * required logout time forward by +lateMinutes when late carry-over is active.
+ * Computes lateness relative to standard shift login time in the portal's configured timezone
+ * and shifts the required logout time forward by +lateMinutes when late carry-over is active.
  */
 export function calculateShiftScheduleForPunchIn(
   punchInDate: Date,
   config?: OfficeGeofenceConfig | null,
 ): ShiftScheduleResult {
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
+  const tz = resolvePortalTimeZone(cfg.portalTimeZone);
   const startParts = parseShiftTimeHHMM(cfg.shiftStartTime, { hours: 9, minutes: 30 });
   const endParts = parseShiftTimeHHMM(cfg.shiftEndTime, { hours: 18, minutes: 30 });
+  const punchParts = getZonedDateParts(punchInDate, tz);
 
-  const shiftStart = new Date(punchInDate);
-  shiftStart.setHours(startParts.hours, startParts.minutes, 0, 0);
+  const shiftStart = zonedWallTimeToUtcDate(
+    punchParts.year,
+    punchParts.month,
+    punchParts.day,
+    startParts.hours,
+    startParts.minutes,
+    tz,
+  );
 
-  const standardLogout = new Date(punchInDate);
-  standardLogout.setHours(endParts.hours, endParts.minutes, 0, 0);
+  let standardLogout = zonedWallTimeToUtcDate(
+    punchParts.year,
+    punchParts.month,
+    punchParts.day,
+    endParts.hours,
+    endParts.minutes,
+    tz,
+  );
   if (standardLogout.getTime() <= shiftStart.getTime()) {
-    standardLogout.setDate(standardLogout.getDate() + 1);
+    standardLogout = new Date(standardLogout.getTime() + 24 * 60 * 60_000);
   }
 
   const diffMs = punchInDate.getTime() - shiftStart.getTime();
   const lateMinutes = diffMs > 60_000 ? Math.floor(diffMs / 60_000) : 0;
   const carryoverActive = cfg.lateCarryoverEnabled !== false;
 
-  const requiredLogout =
+  const shiftDurationMs = getShiftDurationMinutes(cfg.shiftStartTime, cfg.shiftEndTime) * 60_000;
+  const fullShiftFromPunchMs = punchInDate.getTime() + shiftDurationMs;
+
+  const requiredLogoutMs =
     carryoverActive && lateMinutes > 0
-      ? new Date(standardLogout.getTime() + lateMinutes * 60_000)
-      : standardLogout;
+      ? Math.max(standardLogout.getTime() + lateMinutes * 60_000, fullShiftFromPunchMs)
+      : standardLogout.getTime();
 
   return {
     shiftStartAt: shiftStart.toISOString(),
     standardLogoutAt: standardLogout.toISOString(),
-    requiredLogoutAt: requiredLogout.toISOString(),
+    requiredLogoutAt: new Date(requiredLogoutMs).toISOString(),
     lateMinutes,
+  };
+}
+
+export interface AutoLogoutSchedule {
+  shiftDurationMinutes: number;
+  graceMinutes: number;
+  shiftCompleteAt: string;
+  autoLogoutAt: string;
+}
+
+/**
+ * Computes exact auto-logout deadline = max(punchIn + shiftDuration, requiredLogoutAt) + graceMinutes.
+ * Auto-logout never triggers until the employee has served their full shift hours plus grace time.
+ */
+export function computeAutoLogoutSchedule(
+  punchInIso: string | null | undefined,
+  config?: OfficeGeofenceConfig | null,
+  userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null },
+  requiredLogoutAt?: string | null,
+): AutoLogoutSchedule | null {
+  if (!punchInIso) return null;
+  const punchInMs = new Date(punchInIso).getTime();
+  if (Number.isNaN(punchInMs)) return null;
+
+  const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
+  const shiftDurationMinutes = getShiftDurationMinutes(
+    userShift?.shiftStartTime || cfg.shiftStartTime,
+    userShift?.shiftEndTime || cfg.shiftEndTime,
+  );
+  const shiftEndFromPunchMs = punchInMs + shiftDurationMinutes * 60_000;
+  const reqMs = requiredLogoutAt ? new Date(requiredLogoutAt).getTime() : 0;
+  const shiftCompleteMs = Math.max(shiftEndFromPunchMs, Number.isFinite(reqMs) ? reqMs : 0);
+  const rawGrace = Number(cfg.autoLogoutGraceMinutes ?? 30);
+  const graceMinutes = Number.isFinite(rawGrace)
+    ? Math.max(0, Math.min(480, Math.round(rawGrace)))
+    : 30;
+  const autoLogoutAtMs = shiftCompleteMs + graceMinutes * 60_000;
+
+  return {
+    shiftDurationMinutes,
+    graceMinutes,
+    shiftCompleteAt: new Date(shiftCompleteMs).toISOString(),
+    autoLogoutAt: new Date(autoLogoutAtMs).toISOString(),
   };
 }
 

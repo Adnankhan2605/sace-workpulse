@@ -9,6 +9,19 @@ if (typeof process !== "undefined" && process.env["TSS_PRERENDERING"] !== "true"
     .catch((err) => {
       console.error("[SACE Startup] PostgreSQL startup check failed:", err);
     });
+
+  const g = globalThis as { _workpulseAutoLogoutIntervalStarted?: boolean };
+  if (!g._workpulseAutoLogoutIntervalStarted) {
+    g._workpulseAutoLogoutIntervalStarted = true;
+    const timer = setInterval(() => {
+      void import("./lib/auto-logout.server.ts")
+        .then((m) => m.runAutoLogoutSweep())
+        .catch(() => {
+          /* ignore background auto-logout error */
+        });
+    }, 60_000);
+    timer.unref?.();
+  }
 }
 
 type ServerEntry = {
@@ -924,7 +937,7 @@ async function handleProfileApi(request: Request): Promise<Response | null> {
 
 async function handleAttendanceStatusApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/attendance/status") {
+  if (url.pathname !== "/api/attendance/status" && url.pathname !== "/api/attendance/punch-in") {
     return null;
   }
 
@@ -937,15 +950,12 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
       },
     });
 
-  if (request.method !== "GET") {
-    return json({ ok: false, error: "Method not allowed." }, 405);
-  }
-
   const { hasPostgresConfig } = await import("./db/index.ts");
   if (!hasPostgresConfig()) {
     return json(
       {
         ok: false,
+        success: false,
         error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
       },
       503,
@@ -956,8 +966,40 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
     await import("./lib/auth.server.ts");
   const auth = await resolveAuthenticatedUserFromRequest(request);
   if (!auth) {
-    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+    return json(
+      { ok: false, success: false, error: "Unauthorized: Please sign in to continue." },
+      401,
+    );
   }
+
+  if (url.pathname === "/api/attendance/punch-in") {
+    if (request.method !== "POST") {
+      return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+    }
+    try {
+      const payload = await request.json();
+      const { punchInWithGeofenceForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await punchInWithGeofenceForAuth(
+        { userId: auth.userId, role: auth.role },
+        payload,
+      );
+      return json(result, 200);
+    } catch (err) {
+      console.error("[Attendance Punch-In API Error]", err);
+      const message = err instanceof Error ? err.message : "Failed to record punch-in.";
+      const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+      return json({ ok: false, success: false, allowed: false, error: message }, status);
+    }
+  }
+
+  if (request.method !== "GET") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
+  const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
+  await runAutoLogoutSweep().catch((sweepErr) => {
+    console.error("[Attendance Status Sweep Error]", sweepErr);
+  });
 
   const [, attendanceStatus] = await Promise.all([
     touchUserLastActive(auth.userId),
@@ -967,6 +1009,7 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
   return json(
     {
       ok: true,
+      success: true,
       activePunchIn: attendanceStatus.activePunchIn,
       todayRecord: attendanceStatus.todayRecord,
     },
@@ -1176,6 +1219,10 @@ async function handleOwnerApi(request: Request): Promise<Response | null> {
 
   try {
     if (path === "/api/owner/analytics" && request.method === "GET") {
+      const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
+      await runAutoLogoutSweep().catch(() => {
+        /* ignore non-fatal sweep error */
+      });
       const { getOwnerAnalyticsRecord } = await import("./lib/owner.server.ts");
       const data = await getOwnerAnalyticsRecord(auth.userId, auth.role);
       return json(data, 200);
@@ -1631,6 +1678,10 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       if (!auth) {
         return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
       }
+      const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
+      await runAutoLogoutSweep().catch(() => {
+        /* ignore non-fatal sweep error */
+      });
       const { getEffectivePermissionsForUser } = await import("./lib/permissions.server.ts");
       const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
         touchUserLastActive(auth.userId),
@@ -1738,6 +1789,191 @@ async function handleHealthApi(request: Request): Promise<Response | null> {
   );
 }
 
+async function handlePortalStateApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/portal/state") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  if (request.method === "POST" || request.method === "PUT") {
+    try {
+      const payload = await request.json();
+      const { saveScopedPortalStateForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await saveScopedPortalStateForAuth(
+        { userId: auth.userId, role: auth.role },
+        payload,
+        request,
+      );
+      return json(result, 200);
+    } catch (err) {
+      console.error("[Portal State Save API Error]", err);
+      const message = err instanceof Error ? err.message : "Unable to save workspace state.";
+      const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+      return json({ ok: false, error: message }, status);
+    }
+  }
+
+  try {
+    const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
+    await runAutoLogoutSweep().catch((sweepErr) => {
+      console.error("[Portal State Sweep Error]", sweepErr);
+    });
+    const { loadScopedPortalStateForAuth } = await import("./lib/portal-state.server.ts");
+    const result = await loadScopedPortalStateForAuth({ userId: auth.userId, role: auth.role });
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Portal State API Error]", err);
+    return json({ ok: false, error: "Unable to load workspace state." }, 500);
+  }
+}
+
+async function handleTasksApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/tasks") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+    return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        success: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json(
+      { ok: false, success: false, error: "Unauthorized: Please sign in to continue." },
+      401,
+    );
+  }
+
+  try {
+    const { listTasksForAuth, upsertTaskForAuth } = await import("./lib/portal-state.server.ts");
+    if (request.method === "GET") {
+      const result = await listTasksForAuth({ userId: auth.userId, role: auth.role });
+      return json(result, 200);
+    }
+    const payload = await request.json();
+    const result = await upsertTaskForAuth({ userId: auth.userId, role: auth.role }, payload);
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Tasks API Error]", err);
+    const message = err instanceof Error ? err.message : "Failed to save task.";
+    const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+    return json({ ok: false, success: false, error: message }, status);
+  }
+}
+
+async function handleSettingsConfigApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/settings/geofence" && url.pathname !== "/api/settings/branding") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "POST" && request.method !== "PUT") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  try {
+    const payload = await request.json();
+    if (url.pathname === "/api/settings/geofence") {
+      const { saveOfficeGeofenceConfigForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await saveOfficeGeofenceConfigForAuth(
+        { userId: auth.userId, role: auth.role },
+        payload,
+      );
+      return json(result, 200);
+    }
+    const { savePortalBrandingConfigForAuth } = await import("./lib/portal-state.server.ts");
+    const result = await savePortalBrandingConfigForAuth(
+      { userId: auth.userId, role: auth.role },
+      payload,
+    );
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Settings Config API Error]", err);
+    const message = err instanceof Error ? err.message : "Failed to save settings.";
+    const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+    return json({ ok: false, error: message }, status);
+  }
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
@@ -1756,6 +1992,18 @@ export default {
       const authResponse = await handleAuthApi(request);
       if (authResponse) {
         return withSecurityHeaders(authResponse);
+      }
+      const portalStateResponse = await handlePortalStateApi(request);
+      if (portalStateResponse) {
+        return withSecurityHeaders(portalStateResponse);
+      }
+      const tasksResponse = await handleTasksApi(request);
+      if (tasksResponse) {
+        return withSecurityHeaders(tasksResponse);
+      }
+      const settingsConfigResponse = await handleSettingsConfigApi(request);
+      if (settingsConfigResponse) {
+        return withSecurityHeaders(settingsConfigResponse);
       }
       const permissionsResponse = await handlePermissionsApi(request);
       if (permissionsResponse) {

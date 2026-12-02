@@ -306,8 +306,12 @@ function MemberDashboard({
 
   const record =
     activePunchIn?.record ??
-    state.attendance.find((a) => a.userId === me!.id && a.date === todayKey);
-  const punchedIn = !!record?.punchIn && !record?.punchOut;
+    state.attendance.find((a) => a.userId === me!.id && a.date === todayKey) ??
+    state.attendance.find(
+      (a) => a.userId === me!.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+    );
+  const punchedIn =
+    (!!record?.punchIn && !record?.punchOut) || Boolean(activePunchIn?.punch_in_time);
 
   // Real-time live hours count until logged out
   const liveHoursCount =
