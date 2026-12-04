@@ -14,11 +14,7 @@ import {
   getConfiguredOffices,
   resolvePortalTimeZone,
 } from "./geofence.ts";
-import {
-  getUserReportingAdminIds,
-  isMonitorOnlyForViewer,
-  isUserReportingToAdmin,
-} from "./reporting.ts";
+import { getUserReportingAdminIds, isMonitorOnlyForViewer } from "./reporting.ts";
 import { getTodaysAssignedTasks, getTodaysCompletedTasks } from "./eod-helpers.ts";
 import type { ModulePermissionsMap } from "./permissions.ts";
 import type {
@@ -433,14 +429,8 @@ function scopeStateForCaller(
   const isPrivileged = isSuperAdmin || isAdmin;
 
   const teamIds = new Set<string>([callerId]);
-  if (isSuperAdmin) {
+  if (isSuperAdmin || isAdmin) {
     for (const u of allUsers) teamIds.add(u.id);
-  } else if (isAdmin) {
-    for (const u of allUsers) {
-      if (isUserReportingToAdmin(u, callerId) || u.role === "admin" || u.role === "super_admin") {
-        teamIds.add(u.id);
-      }
-    }
   }
 
   const scopedUsers: User[] = allUsers.map((u) => ({
@@ -569,31 +559,60 @@ export async function loadScopedPortalStateForAuth(context: {
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
-  const { initializeDatabaseOnStartup, toPublicUser } = await import("./auth.server.ts");
+  const { initializeDatabaseOnStartup, loadAuthoritativeUsersFromPostgres } =
+    await import("./auth.server.ts");
   const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
   const { listConversationsAndMessagesForUser } = await import("./messages.server.ts");
   const { createEmptyPortalState } = await import("./seed.ts");
 
   await initializeDatabaseOnStartup();
 
-  const [stateRows, userRows, perms, pgChat] = await Promise.all([
+  const [stateRows, perms, pgChat, dbNotifRows] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
-    db.select().from(schema.users),
     getEffectivePermissionsForUser(context.userId, context.role),
     listConversationsAndMessagesForUser(context.userId).catch((err) => {
       console.error("[Workpulse Chat] Failed loading dedicated PG chat tables:", err);
       return null;
     }),
+    db
+      .select()
+      .from(schema.notifications)
+      .where(eq(schema.notifications.userId, context.userId))
+      .catch(() => []),
   ]);
 
   const rawState: AppState =
     (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const publicUsers = userRows.map(toPublicUser);
-  const authoritativeTasks = await loadAuthoritativeTasksFromPostgres(rawState.tasks);
+  const [publicUsers, authoritativeTasks] = await Promise.all([
+    loadAuthoritativeUsersFromPostgres(rawState.users),
+    loadAuthoritativeTasksFromPostgres(rawState.tasks),
+  ]);
+
+  const notifById = new Map((rawState.notifications ?? []).map((n) => [n.id, n]));
+  for (const r of dbNotifRows) {
+    const existingN = notifById.get(r.id);
+    if (!existingN) {
+      notifById.set(r.id, {
+        id: r.id,
+        userId: r.userId,
+        title: r.title,
+        body: r.body,
+        at: r.at,
+        read: Boolean(r.read),
+        ...(r.href ? { href: r.href } : {}),
+      });
+    } else if (r.read && !existingN.read) {
+      notifById.set(r.id, { ...existingN, read: true });
+    }
+  }
+  const combinedNotifications = Array.from(notifById.values()).sort(
+    (a, b) => new Date(b.at).getTime() - new Date(a.at).getTime(),
+  );
 
   const mergedRawState: AppState = {
     ...rawState,
     tasks: authoritativeTasks,
+    notifications: combinedNotifications,
     ...(pgChat
       ? {
           conversations: pgChat.conversations,
@@ -621,26 +640,30 @@ export async function saveScopedPortalStateForAuth(
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
-  const { initializeDatabaseOnStartup, stripCredentialsFromUsers, toPublicUser } =
-    await import("./auth.server.ts");
+  const {
+    initializeDatabaseOnStartup,
+    loadAuthoritativeUsersFromPostgres,
+    stripCredentialsFromUsers,
+  } = await import("./auth.server.ts");
   const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
   const { createEmptyPortalState } = await import("./seed.ts");
 
   await initializeDatabaseOnStartup();
 
-  const [stateRows, userRows, perms] = await Promise.all([
+  const [stateRows, perms] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
-    db.select().from(schema.users),
     getEffectivePermissionsForUser(context.userId, context.role),
   ]);
 
   const rawExisting = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const authoritativeExistingTasks = await loadAuthoritativeTasksFromPostgres(rawExisting.tasks);
+  const [publicUsers, authoritativeExistingTasks] = await Promise.all([
+    loadAuthoritativeUsersFromPostgres(rawExisting.users),
+    loadAuthoritativeTasksFromPostgres(rawExisting.tasks),
+  ]);
   const existing: AppState = {
     ...rawExisting,
     tasks: authoritativeExistingTasks,
   };
-  const publicUsers = userRows.map(toPublicUser);
   const isSuperAdmin = context.role === "super_admin";
   const isAdmin = context.role === "admin";
   const isPrivileged = isSuperAdmin || isAdmin;
@@ -900,9 +923,13 @@ export async function saveScopedPortalStateForAuth(
   const existingNotifIds = new Set((existing.notifications ?? []).map((n) => n.id));
   const incomingNotifMap = new Map(incoming.notifications.map((n) => [n.id, n]));
   const mergedNotifications: AppNotification[] = [];
+  const markedReadNotifIds: string[] = [];
   for (const prevN of existing.notifications ?? []) {
     if (prevN.userId === callerId) {
       const updated = incomingNotifMap.get(prevN.id);
+      if (updated && updated.read && !prevN.read) {
+        markedReadNotifIds.push(updated.id);
+      }
       mergedNotifications.push(updated ?? prevN);
     } else {
       mergedNotifications.push(prevN);
@@ -913,6 +940,20 @@ export async function saveScopedPortalStateForAuth(
     if (!existingNotifIds.has(nextN.id)) {
       mergedNotifications.push(nextN);
       newNotificationsForPush.push(nextN);
+    } else if (nextN.userId === callerId && nextN.read) {
+      markedReadNotifIds.push(nextN.id);
+    }
+  }
+  if (markedReadNotifIds.length > 0) {
+    try {
+      for (const nId of markedReadNotifIds) {
+        await db
+          .update(schema.notifications)
+          .set({ read: true })
+          .where(eq(schema.notifications.id, nId));
+      }
+    } catch {
+      // Non-fatal
     }
   }
 
@@ -1354,18 +1395,8 @@ export async function listTasksForAuth(context: { userId: string; role: User["ro
   const isPrivileged = isSuperAdmin || isAdmin;
 
   const teamIds = new Set<string>([context.userId]);
-  if (isSuperAdmin) {
+  if (isSuperAdmin || isAdmin) {
     for (const u of allUsers) teamIds.add(u.id);
-  } else if (isAdmin) {
-    for (const u of allUsers) {
-      if (
-        isUserReportingToAdmin(u, context.userId) ||
-        u.role === "admin" ||
-        u.role === "super_admin"
-      ) {
-        teamIds.add(u.id);
-      }
-    }
   }
 
   const scopedTasks = isPrivileged

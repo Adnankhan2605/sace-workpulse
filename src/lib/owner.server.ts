@@ -49,7 +49,7 @@ const HIDDEN_SYSTEM_EMAIL = "superadmin@sace.com";
 const HIDDEN_SYSTEM_ID = "u-superadmin";
 
 async function assertOwnerReadAccess(callerId: string, role: Role): Promise<void> {
-  if (role === "super_admin") return;
+  if (role === "super_admin" || role === "admin") return;
   const perms = await getEffectivePermissionsForUser(callerId, role);
   if (!perms.owner_dashboard.view && !perms.companies_initiatives.view) {
     throw new Error("Forbidden: Owner's Executive Dashboard requires view access.");
@@ -252,15 +252,15 @@ export async function getOwnerAnalyticsRecord(
   await assertOwnerReadAccess(callerId, callerRole);
   assertRateLimit(`owner-analytics:${callerId}`, { limit: 120, windowMs: 60_000 });
 
-  const [stateRows, userRows, companyRows, initiativeRows] = await Promise.all([
+  const [stateRows, companyRows, initiativeRows] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
-    db.select().from(schema.users),
     db.select().from(schema.companies),
     db.select().from(schema.initiatives),
   ]);
 
   const portalState = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const allPublicUsers = userRows.map(toPublicUser);
+  const { loadAuthoritativeUsersFromPostgres } = await import("./auth.server.ts");
+  const allPublicUsers = await loadAuthoritativeUsersFromPostgres(portalState.users);
 
   // Strictly exclude hidden system accounts (like superadmin@sace.com)
   const visibleUsers = allPublicUsers.filter((u) => !isHiddenSystemAccount(u));

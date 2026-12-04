@@ -310,6 +310,8 @@ export type NotificationEventType =
   | "eod_submitted"
   | "message"
   | "reminder"
+  | "meeting_invite"
+  | "meeting_reminder"
   | "auto_logout"
   | "other";
 
@@ -473,6 +475,36 @@ export interface MomDocument {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MeetingInviteRecord {
+  id: string;
+  meetingId: string;
+  userId: string;
+  inviteNotified: boolean;
+  inviteNotifiedAt: string | null;
+  reminder15mSent: boolean;
+  reminder15mSentAt: string | null;
+  createdAt: string;
+}
+
+export interface ScheduledMeeting {
+  id: string;
+  name: string;
+  topic: string;
+  timeSlot: string;
+  place: string;
+  meetingLink: string;
+  scheduledAt: string;
+  scheduledDate: string;
+  scheduledTime: string;
+  organizerId: string;
+  invitedMemberIds: string[];
+  reminder15mSent: boolean;
+  reminder15mSentAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  invites?: MeetingInviteRecord[];
 }
 
 export type BrandFontFamily =

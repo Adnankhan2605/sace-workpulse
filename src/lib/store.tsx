@@ -25,6 +25,7 @@ import {
 import {
   inferNotificationEventType,
   playMessageNotificationSound,
+  playReminderSound,
   playUpdateNotificationSound,
   shouldPlayNotificationSoundForRole,
 } from "./reminder-sound";
@@ -410,6 +411,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             hasSeededNotifDiffRef.current = true;
           } else {
             let newMsgNotif = false;
+            let newReminderNotif = false;
             let newOtherNotif = false;
             for (const n of unreadForMe) {
               if (
@@ -428,13 +430,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 ) {
                   if (eventType === "message") {
                     newMsgNotif = true;
+                  } else if (eventType === "reminder" || eventType === "meeting_reminder") {
+                    newReminderNotif = true;
                   } else {
                     newOtherNotif = true;
+                  }
+                  if (eventType === "meeting_invite" || eventType === "meeting_reminder") {
+                    toast(n.title, {
+                      description: n.body,
+                      duration: eventType === "meeting_reminder" ? 12_000 : 8_000,
+                    });
+                    window.dispatchEvent(new CustomEvent("workpulse:mom-updated"));
                   }
                 }
               }
             }
-            if (newMsgNotif) {
+            if (newReminderNotif) {
+              void playReminderSound(activeId);
+            } else if (newMsgNotif) {
               void playMessageNotificationSound(activeId);
             } else if (newOtherNotif) {
               void playUpdateNotificationSound(activeId);
@@ -887,10 +900,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   createdAt: notif.at,
                 })
               ) {
-                if (eventType === "message") {
+                if (eventType === "reminder" || eventType === "meeting_reminder") {
+                  void playReminderSound(sessionUserId);
+                } else if (eventType === "message") {
                   void playMessageNotificationSound(sessionUserId);
                 } else {
                   void playUpdateNotificationSound(sessionUserId);
+                }
+                if (eventType === "meeting_invite" || eventType === "meeting_reminder") {
+                  toast(notif.title, {
+                    description: notif.body,
+                    duration: eventType === "meeting_reminder" ? 12_000 : 8_000,
+                  });
+                  window.dispatchEvent(new CustomEvent("workpulse:mom-updated"));
                 }
               }
             }
@@ -912,7 +934,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (payload.areas?.includes("permissions")) {
             void refreshPermissions();
           }
-          if (payload.areas?.includes("mom")) {
+          if (payload.areas?.includes("mom") || payload.areas?.includes("meetings")) {
             window.dispatchEvent(new CustomEvent("workpulse:mom-updated"));
           }
           window.dispatchEvent(new CustomEvent("workpulse:portal-updated", { detail: payload }));
@@ -1070,7 +1092,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAccounts = React.useCallback(async () => {
     if (!sessionUserId) return;
-    await Promise.all([loadScopedState(), refreshPermissions()]);
+    const token = (getClientSessionToken() ?? "").trim();
+    const [, , usersPayload] = await Promise.all([
+      loadScopedState(),
+      refreshPermissions(),
+      fetch("/api/users", {
+        method: "GET",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+      })
+        .then((r) => (r.ok ? (r.json() as Promise<{ ok?: boolean; users?: User[] }>) : null))
+        .catch(() => null),
+    ]);
+    if (usersPayload?.ok && Array.isArray(usersPayload.users) && usersPayload.users.length > 0) {
+      const latestUsers = usersPayload.users;
+      setUsers(latestUsers);
+      setState((prev) => ({
+        ...prev,
+        users: latestUsers,
+      }));
+    }
   }, [sessionUserId, loadScopedState, refreshPermissions]);
 
   const refreshTasks = React.useCallback(async (explicitToken?: string): Promise<Task[] | null> => {
@@ -1212,8 +1256,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [update],
   );
 
-  const merged: AppState = { ...state, users, adminPerms, sessionUserId };
-  const me = users.find((u) => u.id === sessionUserId) ?? null;
+  const allUsers = React.useMemo<User[]>(() => {
+    const byId = new Map<string, User>();
+    for (const u of state.users ?? []) {
+      if (u && typeof u.id === "string" && u.id) {
+        byId.set(u.id, u);
+      }
+    }
+    for (const u of users) {
+      if (u && typeof u.id === "string" && u.id) {
+        byId.set(u.id, u);
+      }
+    }
+    return Array.from(byId.values());
+  }, [state.users, users]);
+
+  const merged: AppState = { ...state, users: allUsers, adminPerms, sessionUserId };
+  const me = allUsers.find((u) => u.id === sessionUserId) ?? null;
   meRef.current = me;
 
   const activePunchIn = React.useMemo<ActivePunchIn | null>(() => {
@@ -1249,6 +1308,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const effectiveModulePermissions = React.useMemo<ModulePermissionsMap>(() => {
     if (!me) return DEFAULT_MEMBER_MODULE_PERMISSIONS;
     if (me.role === "super_admin") return createFullPermissionsMap();
+    if (me.role === "admin") {
+      return {
+        ...modulePermissions,
+        user_management: {
+          view: true,
+          edit: Boolean(modulePermissions.user_management?.edit),
+        },
+      };
+    }
     return modulePermissions;
   }, [me, modulePermissions]);
 
@@ -1256,6 +1324,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     (moduleKey: ModuleKey) => {
       if (!me) return false;
       if (me.role === "super_admin") return true;
+      if (me.role === "admin" && moduleKey === "user_management") return true;
       return Boolean(effectiveModulePermissions[moduleKey]?.view);
     },
     [me, effectiveModulePermissions],
@@ -1309,9 +1378,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const markModuleRead = React.useCallback(
     (route: string) => {
       if (!sessionUserId) return;
+      const isMeetingsRoute =
+        route === "/meetings" ||
+        route === "/mom" ||
+        route.startsWith("/meetings/") ||
+        route.startsWith("/mom/");
       update((d) => {
         d.notifications.forEach((n) => {
-          if (n.userId === sessionUserId && n.href?.startsWith(route)) {
+          if (n.userId !== sessionUserId) return;
+          if (isMeetingsRoute) {
+            if (n.href?.startsWith("/meetings") || n.href?.startsWith("/mom")) {
+              n.read = true;
+            }
+          } else if (n.href?.startsWith(route)) {
             n.read = true;
           }
         });
@@ -1393,12 +1472,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ).length;
     const vaultCount = Math.max(uncheckedVaults, unreadVaultNotifs);
 
+    const unreadMeetingsNotifs = merged.notifications.filter(
+      (n) =>
+        n.userId === me.id &&
+        !n.read &&
+        (n.href?.startsWith("/meetings") || n.href?.startsWith("/mom")),
+    ).length;
+
     return {
       "/messages": messagesCount,
       "/tasks": tasksCount,
       "/leave": leaveCount,
       "/tickets": ticketsCount,
       "/vault": vaultCount,
+      "/meetings": unreadMeetingsNotifs,
+      "/mom": unreadMeetingsNotifs,
     };
   }, [
     me,
@@ -2048,7 +2136,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     visibleUsers: () => {
       if (!me) return [];
-      if (me.role === "super_admin" || me.role === "admin") return users;
+      if (me.role === "super_admin" || me.role === "admin") return allUsers;
       return [me];
     },
 

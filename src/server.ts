@@ -10,7 +10,10 @@ if (typeof process !== "undefined" && process.env["TSS_PRERENDERING"] !== "true"
       console.error("[SACE Startup] PostgreSQL startup check failed:", err);
     });
 
-  const g = globalThis as { _workpulseAutoLogoutIntervalStarted?: boolean };
+  const g = globalThis as {
+    _workpulseAutoLogoutIntervalStarted?: boolean;
+    _workpulseMeetingReminderIntervalStarted?: boolean;
+  };
   if (!g._workpulseAutoLogoutIntervalStarted) {
     g._workpulseAutoLogoutIntervalStarted = true;
     const timer = setInterval(() => {
@@ -21,6 +24,17 @@ if (typeof process !== "undefined" && process.env["TSS_PRERENDERING"] !== "true"
         });
     }, 60_000);
     timer.unref?.();
+  }
+  if (!g._workpulseMeetingReminderIntervalStarted) {
+    g._workpulseMeetingReminderIntervalStarted = true;
+    const meetingReminderTimer = setInterval(() => {
+      void import("./lib/meetings.server.ts")
+        .then((m) => m.sweepMeeting15MinReminders())
+        .catch(() => {
+          /* ignore background meeting reminder sweep error */
+        });
+    }, 15_000);
+    meetingReminderTimer.unref?.();
   }
 }
 
@@ -521,14 +535,17 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
 async function handleMomApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
-  if (!path.startsWith("/api/mom")) {
+  if (!path.startsWith("/api/mom") && !path.startsWith("/api/meetings")) {
     return null;
   }
 
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), {
       status,
-      headers: { "content-type": "application/json; charset=utf-8" },
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store, no-cache, must-revalidate",
+      },
     });
 
   try {
@@ -558,13 +575,51 @@ async function handleMomApi(request: Request): Promise<Response | null> {
     const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
     const auth = await resolveAuthenticatedUserFromRequest(request);
     if (!auth) {
-      return json({ ok: false, error: "Unauthorized: Please sign in to access MOM." }, 401);
+      return json({ ok: false, error: "Unauthorized: Please sign in to access Meetings." }, 401);
     }
 
-    if (path === "/api/mom/workspace" && request.method === "GET") {
-      const { listMomWorkspace } = await import("./lib/mom.server.ts");
-      const data = await listMomWorkspace(auth.userId, auth.role);
-      return json(data, 200);
+    if (
+      (path === "/api/mom/workspace" || path === "/api/meetings/workspace") &&
+      request.method === "GET"
+    ) {
+      const [{ listMomWorkspace }, { listScheduledMeetingsForUser }] = await Promise.all([
+        import("./lib/mom.server.ts"),
+        import("./lib/meetings.server.ts"),
+      ]);
+      const [data, meetings] = await Promise.all([
+        listMomWorkspace(auth.userId, auth.role),
+        listScheduledMeetingsForUser(auth.userId, auth.role),
+      ]);
+      return json({ ...data, meetings }, 200);
+    }
+
+    if (path === "/api/meetings" && request.method === "GET") {
+      const { listScheduledMeetingsForUser } = await import("./lib/meetings.server.ts");
+      const meetings = await listScheduledMeetingsForUser(auth.userId, auth.role);
+      return json({ ok: true, meetings }, 200);
+    }
+
+    if (path === "/api/meetings" && request.method === "POST") {
+      const payload = await request.json();
+      const { createScheduledMeetingForUser } = await import("./lib/meetings.server.ts");
+      const result = await createScheduledMeetingForUser(auth.userId, auth.role, payload);
+      return json(result, 201);
+    }
+
+    if (
+      path === "/api/meetings/check-reminders" &&
+      (request.method === "GET" || request.method === "POST")
+    ) {
+      const { sweepMeeting15MinReminders } = await import("./lib/meetings.server.ts");
+      const result = await sweepMeeting15MinReminders();
+      return json({ ok: true, ...result }, 200);
+    }
+
+    if (path.startsWith("/api/meetings/") && request.method === "DELETE") {
+      const meetingId = decodeURIComponent(path.slice("/api/meetings/".length));
+      const { deleteScheduledMeetingForUser } = await import("./lib/meetings.server.ts");
+      const result = await deleteScheduledMeetingForUser(auth.userId, auth.role, meetingId);
+      return json(result, 200);
     }
 
     if (path === "/api/mom/generate" && request.method === "POST") {
@@ -720,8 +775,18 @@ async function handleMomApi(request: Request): Promise<Response | null> {
 
     return json({ ok: false, error: "Method not allowed." }, 405);
   } catch (err) {
-    console.error("[MOM API Error]", err);
-    const message = err instanceof Error ? err.message : "MOM request failed.";
+    console.error("[Meetings/MOM API Error]", err);
+    if (
+      err &&
+      typeof err === "object" &&
+      "issues" in err &&
+      Array.isArray((err as { issues?: Array<{ message?: string }> }).issues)
+    ) {
+      const firstMsg =
+        (err as { issues: Array<{ message?: string }> }).issues[0]?.message || "Validation failed.";
+      return json({ ok: false, error: firstMsg }, 400);
+    }
+    const message = err instanceof Error ? err.message : "Meetings request failed.";
     const lower = message.toLowerCase();
     const status = message.startsWith("Forbidden:")
       ? 403

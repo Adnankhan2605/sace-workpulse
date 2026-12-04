@@ -666,6 +666,48 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "updated_at" text NOT NULL
     )
   `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "notifications" (
+      "id" text PRIMARY KEY NOT NULL,
+      "user_id" text NOT NULL,
+      "title" text NOT NULL,
+      "body" text NOT NULL,
+      "at" text NOT NULL,
+      "read" boolean DEFAULT false NOT NULL,
+      "href" text
+    )
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "meetings" (
+      "id" text PRIMARY KEY NOT NULL,
+      "name" text NOT NULL,
+      "topic" text NOT NULL,
+      "time_slot" text NOT NULL,
+      "place" text NOT NULL,
+      "meeting_link" text DEFAULT '' NOT NULL,
+      "scheduled_at" text NOT NULL,
+      "scheduled_date" text NOT NULL,
+      "scheduled_time" text NOT NULL,
+      "organizer_id" text NOT NULL,
+      "invited_member_ids" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "reminder_15m_sent" boolean DEFAULT false NOT NULL,
+      "reminder_15m_sent_at" text,
+      "created_at" text NOT NULL,
+      "updated_at" text NOT NULL
+    )
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "meeting_invites" (
+      "id" text PRIMARY KEY NOT NULL,
+      "meeting_id" text NOT NULL,
+      "user_id" text NOT NULL,
+      "invite_notified" boolean DEFAULT false NOT NULL,
+      "invite_notified_at" text,
+      "reminder_15m_sent" boolean DEFAULT false NOT NULL,
+      "reminder_15m_sent_at" text,
+      "created_at" text NOT NULL
+    )
+  `);
 }
 
 async function runStartupMigration(): Promise<void> {
@@ -737,6 +779,127 @@ async function runStartupMigration(): Promise<void> {
 
   const { migratePortalTasksToTable } = await import("./portal-state.server.ts");
   await migratePortalTasksToTable();
+
+  await loadAuthoritativeUsersFromPostgres();
+}
+
+export async function loadAuthoritativeUsersFromPostgres(
+  fallbackPortalUsers?: User[],
+): Promise<User[]> {
+  let userRows = await db.select().from(schema.users);
+  let portalUsers = fallbackPortalUsers;
+
+  if (!Array.isArray(portalUsers)) {
+    try {
+      const stateRows = await db
+        .select({ data: schema.portalState.data })
+        .from(schema.portalState)
+        .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+        .limit(1);
+      const stateData = stateRows[0]?.data as Partial<AppState> | undefined;
+      portalUsers = Array.isArray(stateData?.users) ? stateData.users : [];
+    } catch {
+      portalUsers = [];
+    }
+  }
+
+  const existingById = new Map(userRows.map((u) => [u.id, u]));
+  const existingByEmail = new Map(userRows.map((u) => [u.email.trim().toLowerCase(), u]));
+
+  const seedPassword = (process.env["SEED_DEFAULT_PASSWORD"] ?? "").trim() || "SacePortal@2026!";
+  let defaultHash: string | null = null;
+  let didMutate = false;
+
+  for (const rawU of portalUsers) {
+    if (!rawU || typeof rawU !== "object") continue;
+    const id = typeof rawU.id === "string" ? rawU.id.trim() : "";
+    const email = typeof rawU.email === "string" ? rawU.email.trim().toLowerCase() : "";
+    if (!id || !email) continue;
+    if (isHiddenSystemAccount({ id, email })) continue;
+
+    const matched = existingById.get(id) ?? existingByEmail.get(email);
+    if (!matched) {
+      if (!defaultHash) {
+        defaultHash = hashPassword(seedPassword);
+      }
+      const rawPassword =
+        typeof rawU.password === "string" && rawU.password.trim().length > 0
+          ? rawU.password.startsWith("scrypt$")
+            ? rawU.password
+            : hashPassword(rawU.password)
+          : defaultHash;
+      const normalizedRole: Role =
+        rawU.role === "super_admin" || rawU.role === "admin" ? rawU.role : "member";
+      const reportingIds = Array.isArray(rawU.reportingAdminIds)
+        ? rawU.reportingAdminIds.filter((x): x is string => typeof x === "string" && x.length > 0)
+        : rawU.reportingAdminId
+          ? [rawU.reportingAdminId]
+          : [];
+      const username =
+        (typeof rawU.username === "string" && rawU.username.trim()) || email.split("@")[0] || id;
+      try {
+        await db
+          .insert(schema.users)
+          .values({
+            id,
+            fullName: (rawU.fullName || username).trim(),
+            username,
+            email,
+            password: rawPassword,
+            designation: (rawU.designation || "Team Member").trim(),
+            department: (rawU.department || "General").trim() || "General",
+            role: normalizedRole,
+            reportingAdminId: reportingIds[0] ?? null,
+            reportingAdminIds: reportingIds,
+            reportingAdminAuthority:
+              rawU.reportingAdminAuthority === "monitor_only"
+                ? "monitor_only"
+                : "assign_and_monitor",
+            reportingAdminAuthorities:
+              rawU.reportingAdminAuthorities && typeof rawU.reportingAdminAuthorities === "object"
+                ? rawU.reportingAdminAuthorities
+                : {},
+            active: rawU.active !== false,
+            dailyVision: rawU.dailyVision ?? null,
+            avatarColor: rawU.avatarColor || "#5B00A3",
+            avatarUrl: rawU.avatarUrl ?? null,
+            casualBalance: typeof rawU.casualBalance === "number" ? rawU.casualBalance : 12,
+            sickBalance: typeof rawU.sickBalance === "number" ? rawU.sickBalance : 12,
+            shiftStartTime: rawU.shiftStartTime ?? null,
+            shiftEndTime: rawU.shiftEndTime ?? null,
+            weekOffs: Array.isArray(rawU.weekOffs) ? rawU.weekOffs : null,
+            workMode: rawU.workMode ?? "WFO",
+            geoFenceMandatory: rawU.geoFenceMandatory !== false,
+            lastLoginAt: rawU.lastLoginAt ?? null,
+            lastActiveAt: rawU.lastActiveAt ?? null,
+          })
+          .onConflictDoNothing();
+        didMutate = true;
+      } catch (err) {
+        console.warn("[SACE Auth] Backfill user from portal_state warning:", err);
+      }
+    } else {
+      const portalDept = (rawU.department ?? "").trim();
+      const dbDept = (matched.department ?? "").trim();
+      if (portalDept && portalDept !== "General" && (!dbDept || dbDept === "General")) {
+        try {
+          await db
+            .update(schema.users)
+            .set({ department: portalDept })
+            .where(eq(schema.users.id, matched.id));
+          didMutate = true;
+        } catch {
+          /* ignore non-fatal department backfill error */
+        }
+      }
+    }
+  }
+
+  if (didMutate) {
+    userRows = await db.select().from(schema.users);
+  }
+
+  return userRows.map(toPublicUser).filter((u) => !isHiddenSystemAccount(u));
 }
 
 export async function initializeDatabaseOnStartup(): Promise<void> {

@@ -175,7 +175,14 @@ export async function getEffectivePermissionsForUser(
     getUserOverridesFromDb(userId),
   ]);
   const baseDefaults = role === "admin" ? roleDefaults.admin : roleDefaults.member;
-  return resolveEffectivePermissions(role, baseDefaults, overrides);
+  const resolved = resolveEffectivePermissions(role, baseDefaults, overrides);
+  if (role === "admin") {
+    resolved.user_management = {
+      view: true,
+      edit: Boolean(resolved.user_management?.edit),
+    };
+  }
+  return resolved;
 }
 
 export async function hasModuleAccess(
@@ -184,6 +191,8 @@ export async function hasModuleAccess(
   moduleKey: ModuleKey,
   level: "view" | "edit",
 ): Promise<boolean> {
+  if (role === "super_admin") return true;
+  if (role === "admin" && moduleKey === "user_management" && level === "view") return true;
   const perms = await getEffectivePermissionsForUser(userId, role);
   const mod = perms[moduleKey];
   return level === "edit" ? mod.edit : mod.view;
@@ -197,7 +206,10 @@ export async function assertModuleAccess(
 ): Promise<ModulePermissionsMap> {
   const perms = await getEffectivePermissionsForUser(userId, role);
   const mod = perms[moduleKey];
-  const allowed = level === "edit" ? mod.edit : mod.view;
+  const allowed =
+    role === "super_admin" ||
+    (role === "admin" && moduleKey === "user_management" && level === "view") ||
+    (level === "edit" ? mod.edit : mod.view);
   if (!allowed) {
     const label = PORTAL_MODULE_MAP[moduleKey]?.label ?? moduleKey;
     throw new Error(
@@ -260,7 +272,7 @@ export async function getPermissionsWorkspace(caller: {
     getEffectivePermissionsForUser(caller.userId, caller.role),
   ]);
 
-  if (caller.role !== "super_admin") {
+  if (caller.role !== "super_admin" && caller.role !== "admin") {
     return {
       ok: true,
       rolePermissions,
@@ -270,9 +282,10 @@ export async function getPermissionsWorkspace(caller: {
     };
   }
 
-  const [overrideRows, userRows] = await Promise.all([
+  const { loadAuthoritativeUsersFromPostgres } = await import("./auth.server.ts");
+  const [overrideRows, publicUsers] = await Promise.all([
     db.select().from(schema.userPermissionOverrides),
-    db.select().from(schema.users),
+    loadAuthoritativeUsersFromPostgres(),
   ]);
 
   const userOverrides: Record<string, Partial<Record<ModuleKey, ModulePermission>>> = {};
@@ -282,8 +295,7 @@ export async function getPermissionsWorkspace(caller: {
     map[row.moduleKey] = normalizeModulePermission({ view: row.canView, edit: row.canEdit });
   }
 
-  const users: PermissionsWorkspaceUser[] = userRows
-    .map(toPublicUser)
+  const users: PermissionsWorkspaceUser[] = publicUsers
     .filter((u) => {
       const email = (u.email ?? "").trim().toLowerCase();
       return (

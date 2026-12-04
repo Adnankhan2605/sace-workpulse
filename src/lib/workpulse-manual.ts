@@ -379,18 +379,19 @@ export const WORKPULSE_MANUAL_CHAPTERS: ManualChapter[] = [
   },
   {
     number: "08",
-    title: "Minutes of Meeting (MOM)",
-    subtitle: "Multilingual audio capture, document parsing, CMS editor, stamps & sharing",
+    title: "Meetings",
+    subtitle:
+      "Meeting scheduler with targeted invites & 15-min reminders, plus multilingual audio capture, document parsing, CMS editor, stamps & sharing",
     access: "Super Admin, Admin, Team Member",
-    navigation: "Sidebar -> MOM",
+    navigation: "Sidebar -> Meetings",
     subsections: [
       {
-        heading: "8.1 Creating, Branding & Exporting MOM",
+        heading: "8.1 Scheduling Meetings & Creating Minutes of the Meeting (MOM)",
         steps: [
           {
-            title: "Create a New MOM",
+            title: "Schedule a Meeting (+ Icon) & Create MOM",
             detail:
-              "Click Create MOM and choose your input source: record live multilingual audio directly in the browser, upload an audio recording, or upload an existing PDF / Word (.docx) meeting document.",
+              "Use the Scheduler + button to schedule a meeting with Meeting Name, Topic, Time, Place, Meeting Link, Invited Members, and Schedule Date & Time (sending targeted invites and 15-min reminders), or click Create MOM to record live multilingual audio or upload audio/PDF/Word documents.",
           },
           {
             title: "Edit Content & Action Items",

@@ -42,11 +42,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import {
-  getDisplayAuthorityBadgeValue,
-  getUserReportingAdminIds,
-  isUserReportingToAdmin,
-} from "@/lib/reporting";
+import { getDisplayAuthorityBadgeValue, getUserReportingAdminIds } from "@/lib/reporting";
 import { useApp } from "@/lib/store";
 import type { Role } from "@/lib/types";
 
@@ -83,6 +79,7 @@ function TeamPage() {
     canEditModule,
     saveUser,
     deleteAccount,
+    refreshAccounts,
     log,
     visibleUsers,
   } = useApp();
@@ -91,8 +88,12 @@ function TeamPage() {
   const [profileUser, setProfileUser] = React.useState<EditableProfileUser | null>(null);
   const [selectedDepartment, setSelectedDepartment] = React.useState<string>("all");
 
-  const people = visibleUsers();
+  React.useEffect(() => {
+    void refreshAccounts();
+  }, [refreshAccounts]);
+
   const isAdminOrSuperAdmin = me?.role === "admin" || me?.role === "super_admin";
+  const people = isAdminOrSuperAdmin ? state.users : visibleUsers();
 
   const departmentCounts = React.useMemo(() => {
     const counts = new Map<string, number>();
@@ -269,10 +270,7 @@ function TeamPage() {
                     u.id !== "u-hakeem" &&
                     u.id !== "u-superadmin" &&
                     (isSuperAdmin ||
-                      (me?.role === "admin" &&
-                        can("manage_users") &&
-                        u.role === "member" &&
-                        isUserReportingToAdmin(u, me.id)));
+                      (me?.role === "admin" && can("manage_users") && u.role === "member"));
                   return (
                     <Card key={u.id} className="rounded-2xl">
                       <CardContent className="p-5">

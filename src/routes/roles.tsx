@@ -255,13 +255,27 @@ function CreateAccount() {
 }
 
 function AccountList() {
-  const { state, me, saveUser, deleteAccount, log, visibleUsers, canEditModule } = useApp();
+  const {
+    state,
+    me,
+    can,
+    saveUser,
+    deleteAccount,
+    refreshAccounts,
+    log,
+    visibleUsers,
+    canEditModule,
+  } = useApp();
   const [resetTarget, setResetTarget] = React.useState<User | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = React.useState("");
   const [resetBusy, setResetBusy] = React.useState(false);
   const [policyTarget, setPolicyTarget] = React.useState<EditablePolicyUser | null>(null);
   const [profileTarget, setProfileTarget] = React.useState<EditableProfileUser | null>(null);
   const [selectedDepartment, setSelectedDepartment] = React.useState<string>("all");
+
+  React.useEffect(() => {
+    void refreshAccounts();
+  }, [refreshAccounts]);
 
   const isSuperAdmin = me?.role === "super_admin";
   const isAdminOrSuperAdmin = me?.role === "admin" || me?.role === "super_admin";
@@ -273,7 +287,7 @@ function AccountList() {
       ),
     [state.users],
   );
-  const displayedUsers = isSuperAdmin ? state.users : visibleUsers();
+  const displayedUsers = isAdminOrSuperAdmin ? state.users : visibleUsers();
 
   const departmentCounts = React.useMemo(() => {
     const counts = new Map<string, number>();
@@ -397,7 +411,15 @@ function AccountList() {
                 const canEditProfile =
                   isSuperAdmin || (canEditUsers && u.role === "member") || u.id === me?.id;
                 const canManageMember = isSuperAdmin || (canEditUsers && u.role === "member");
-                const canDelete = isSuperAdmin && u.id !== me?.id && u.id !== "u-hakeem";
+                const canDelete =
+                  u.id !== me?.id &&
+                  u.id !== "u-hakeem" &&
+                  u.id !== "u-superadmin" &&
+                  (isSuperAdmin ||
+                    (me?.role === "admin" &&
+                      canEditUsers &&
+                      can("manage_users") &&
+                      u.role === "member"));
                 return (
                   <div
                     key={u.id}

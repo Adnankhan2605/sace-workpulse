@@ -823,11 +823,11 @@ export async function saveMomDocumentRecord(
       newNotifs.push({
         id: crypto.randomUUID().slice(0, 12),
         userId: uid,
-        title: "MOM shared with you",
+        title: "Meeting Minutes shared with you",
         body: `${callerName} shared Minutes of the Meeting: "${nextDoc.title}"`,
         at: now,
         read: false,
-        href: "/mom",
+        href: "/meetings",
       });
     }
   }

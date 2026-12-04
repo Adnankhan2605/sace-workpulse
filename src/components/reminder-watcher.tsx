@@ -41,6 +41,15 @@ export function ReminderWatcher() {
     } catch {
       // ignore transient fetch errors
     }
+    try {
+      await fetch("/api/meetings/check-reminders", {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+      });
+    } catch {
+      // ignore transient meeting reminder sweep errors
+    }
   }, [ready, me]);
 
   React.useEffect(() => {

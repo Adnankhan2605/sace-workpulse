@@ -56,9 +56,11 @@ async function syncUsersToPortalState(): Promise<void> {
 }
 
 export async function listUsersRecord(caller: CallerContext): Promise<User[]> {
-  await assertModuleAccess(caller.userId, caller.role, "user_management", "view");
-  const rows = await db.select().from(schema.users);
-  const publicUsers = stripCredentialsFromUsers(rows.map(toPublicUser));
+  if (caller.role !== "super_admin" && caller.role !== "admin") {
+    await assertModuleAccess(caller.userId, caller.role, "user_management", "view");
+  }
+  const { loadAuthoritativeUsersFromPostgres } = await import("./auth.server.ts");
+  const publicUsers = stripCredentialsFromUsers(await loadAuthoritativeUsersFromPostgres());
   if (caller.role === "super_admin" || caller.role === "admin") {
     return publicUsers;
   }
@@ -622,16 +624,17 @@ export async function deleteAccountRecord(
 
   if (caller.role === "admin") {
     const adminPerms = await getAdminPermsFromState();
-    if (!adminPerms.includes("manage_users")) {
+    const canEditUserModule = await hasModuleAccess(
+      caller.userId,
+      caller.role,
+      "user_management",
+      "edit",
+    );
+    if (!adminPerms.includes("manage_users") && !canEditUserModule) {
       throw new Error("Forbidden: You do not have permission to delete team accounts.");
     }
-    if (
-      targetUser.role !== "member" ||
-      !isUserReportingToAdmin(toPublicUser(targetUser), caller.userId)
-    ) {
-      throw new Error(
-        "Forbidden: Admins can only delete Team Member accounts that report directly to them.",
-      );
+    if (targetUser.role !== "member") {
+      throw new Error("Forbidden: Admins can only delete Team Member accounts.");
     }
   } else if (caller.role !== "super_admin" && targetUser.role !== "member") {
     throw new Error("Forbidden: Only a Super Admin can delete Admin or Super Admin accounts.");

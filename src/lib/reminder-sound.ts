@@ -51,13 +51,28 @@ export function hasNotificationSoundPlayed(id?: string | null): boolean {
  * or its title/body/href fallback for older persisted notifications.
  */
 export function inferNotificationEventType(
-  notif: Pick<AppNotification, "eventType" | "title" | "body" | "href">,
+  notif: Pick<AppNotification, "id" | "eventType" | "title" | "body" | "href">,
 ): NotificationEventType {
   if (notif.eventType) return notif.eventType;
+  const id = (notif.id || "").toLowerCase();
   const title = (notif.title || "").toLowerCase();
   const body = (notif.body || "").toLowerCase();
   const href = (notif.href || "").toLowerCase();
 
+  if (
+    id.startsWith("mtg-15m-") ||
+    title.includes("starts in 15 minutes") ||
+    title.includes("meeting in 15")
+  ) {
+    return "meeting_reminder";
+  }
+  if (
+    id.startsWith("mtg-inv-") ||
+    title.includes("meeting scheduled:") ||
+    title.includes("meeting invite")
+  ) {
+    return "meeting_invite";
+  }
   if (
     title.includes("punched in") ||
     title.includes("punch in") ||
@@ -106,12 +121,12 @@ export function inferNotificationEventType(
 
 /**
  * Strict role- and event-scoped gate for notification audio playback:
- * - Standard Users (`member`): play ONLY on new `message` or `reminder`.
+ * - Standard Users (`member`): play ONLY on new `message`, `reminder`, `meeting_invite`, or `meeting_reminder`.
  * - Admins & Super Admins (`admin`, `super_admin`): play ONLY on:
  *   1. Someone punches in or punches out (`punch_in`, `punch_out`, `auto_logout`)
  *   2. Someone creates a task or submits task proof (`task_created`, `task_submitted`)
  *   3. Someone submits an EOD (`eod_submitted`)
- *   4. A message arrives (`message`, or `reminder`)
+ *   4. A message, meeting invite, or reminder arrives (`message`, `reminder`, `meeting_invite`, `meeting_reminder`)
  */
 export function shouldPlayNotificationSoundForRole(params: {
   role?: Role | null;
@@ -137,7 +152,11 @@ export function shouldPlayNotificationSoundForRole(params: {
 
   let allowed = false;
   if (role === "member") {
-    allowed = eventType === "message" || eventType === "reminder";
+    allowed =
+      eventType === "message" ||
+      eventType === "reminder" ||
+      eventType === "meeting_invite" ||
+      eventType === "meeting_reminder";
   } else if (role === "admin" || role === "super_admin") {
     allowed =
       eventType === "punch_in" ||
@@ -147,7 +166,9 @@ export function shouldPlayNotificationSoundForRole(params: {
       eventType === "task_submitted" ||
       eventType === "eod_submitted" ||
       eventType === "message" ||
-      eventType === "reminder";
+      eventType === "reminder" ||
+      eventType === "meeting_invite" ||
+      eventType === "meeting_reminder";
   }
 
   if (allowed && notificationId) {

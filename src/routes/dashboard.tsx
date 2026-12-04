@@ -738,6 +738,7 @@ function AdminDashboard({
     canViewModule,
     canEditModule,
     visibleUsers,
+    refreshAccounts,
     update,
     saveUser,
     notify,
@@ -752,6 +753,11 @@ function AdminDashboard({
   const [createUserOpen, setCreateUserOpen] = React.useState(false);
   const [profileTarget, setProfileTarget] = React.useState<EditableProfileUser | null>(null);
   const [selectedRosterDept, setSelectedRosterDept] = React.useState<string>("all");
+
+  React.useEffect(() => {
+    void refreshAccounts();
+  }, [refreshAccounts]);
+
   const admins = React.useMemo(
     () =>
       state.users.filter(
@@ -761,7 +767,7 @@ function AdminDashboard({
   );
   const today = new Date();
   const todayKey = dateKey(today);
-  const team = visibleUsers().filter((u) => u.id !== me!.id);
+  const team = visibleUsers();
   const teamIds = team.map((u) => u.id);
 
   const rosterDepartmentCounts = React.useMemo(() => {
@@ -854,7 +860,7 @@ function AdminDashboard({
     <>
       <PageHeader
         title="DASHBOARD"
-        description={`${team.length} people reporting into you · ${today.toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" })} · ${punchedOutToday}/${punchedInToday} logged out · ${eodSubmittedToday} EODs submitted`}
+        description={`${team.length} accounts across ${rosterDepartmentCounts.length} department${rosterDepartmentCounts.length === 1 ? "" : "s"} · ${today.toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" })} · ${punchedOutToday}/${punchedInToday} logged out · ${eodSubmittedToday} EODs submitted`}
         actions={
           <div className="flex flex-wrap items-center gap-2.5">
             <DualTimezoneClock variant="card" />

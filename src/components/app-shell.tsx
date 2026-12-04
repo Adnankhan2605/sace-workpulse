@@ -112,8 +112,8 @@ const NAV: NavItem[] = [
     moduleKey: "eod",
   },
   {
-    to: "/mom",
-    label: "MOM",
+    to: "/meetings",
+    label: "Meetings",
     icon: FileSignature,
     roles: ["super_admin", "admin", "member"],
     moduleKey: "mom",
@@ -327,7 +327,7 @@ export function NoAccess() {
 function getNotificationModuleIcon(href?: string) {
   if (!href) return Bell;
   if (href.startsWith("/messages")) return MessageSquare;
-  if (href.startsWith("/mom")) return FileSignature;
+  if (href.startsWith("/meetings") || href.startsWith("/mom")) return FileSignature;
   if (href.startsWith("/tasks")) return ClipboardList;
   if (href.startsWith("/leave")) return Plane;
   if (href.startsWith("/tickets")) return LifeBuoy;
@@ -339,7 +339,8 @@ function getNotificationModuleIcon(href?: string) {
 function getNotificationModuleColor(href?: string) {
   if (!href) return "bg-purple-500/15 text-purple-600 dark:text-purple-400";
   if (href.startsWith("/messages")) return "bg-purple-500/15 text-purple-600 dark:text-purple-400";
-  if (href.startsWith("/mom")) return "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400";
+  if (href.startsWith("/meetings") || href.startsWith("/mom"))
+    return "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400";
   if (href.startsWith("/tasks")) return "bg-amber-500/15 text-amber-600 dark:text-amber-400";
   if (href.startsWith("/leave")) return "bg-blue-500/15 text-blue-600 dark:text-blue-400";
   if (href.startsWith("/tickets")) return "bg-rose-500/15 text-rose-600 dark:text-rose-400";
@@ -946,7 +947,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </div>
       <nav className="flex-1 space-y-1 overflow-y-auto px-3 pb-4 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
         {items.map((item) => {
-          const active = pathname === item.to;
+          const active =
+            pathname === item.to ||
+            (item.to === "/meetings" &&
+              (pathname === "/mom" ||
+                pathname.startsWith("/mom/") ||
+                pathname.startsWith("/meetings/")));
           const badgeCount = unreadCounts[item.to] ?? 0;
           return (
             <React.Fragment key={item.to}>

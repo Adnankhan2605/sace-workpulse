@@ -303,3 +303,32 @@ export const personalTodos = pgTable("personal_todos", {
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const meetings = pgTable("meetings", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  topic: text("topic").notNull(),
+  timeSlot: text("time_slot").notNull(),
+  place: text("place").notNull(),
+  meetingLink: text("meeting_link").notNull().default(""),
+  scheduledAt: text("scheduled_at").notNull(),
+  scheduledDate: text("scheduled_date").notNull(),
+  scheduledTime: text("scheduled_time").notNull(),
+  organizerId: text("organizer_id").notNull(),
+  invitedMemberIds: jsonb("invited_member_ids").$type<string[]>().notNull().default([]),
+  reminder15mSent: boolean("reminder_15m_sent").notNull().default(false),
+  reminder15mSentAt: text("reminder_15m_sent_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const meetingInvites = pgTable("meeting_invites", {
+  id: text("id").primaryKey(),
+  meetingId: text("meeting_id").notNull(),
+  userId: text("user_id").notNull(),
+  inviteNotified: boolean("invite_notified").notNull().default(false),
+  inviteNotifiedAt: text("invite_notified_at"),
+  reminder15mSent: boolean("reminder_15m_sent").notNull().default(false),
+  reminder15mSentAt: text("reminder_15m_sent_at"),
+  createdAt: text("created_at").notNull(),
+});

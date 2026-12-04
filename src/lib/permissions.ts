@@ -80,9 +80,10 @@ export const PORTAL_MODULES: PortalModuleDefinition[] = [
   },
   {
     key: "mom",
-    label: "Minutes of Meeting (MOM)",
-    description: "Audio/document MOM generation, editor, letterhead, stamps & sharing",
-    routes: ["/mom"],
+    label: "Meetings",
+    description:
+      "Schedule meetings with targeted invites & 15-min reminders, and generate/edit Minutes of the Meeting (MOM)",
+    routes: ["/meetings", "/mom"],
     category: "operations",
   },
   {
@@ -256,6 +257,7 @@ const ROUTE_TO_MODULE: Record<string, ModuleKey> = {
   "/eod": "eod",
   "/reports": "eod",
   "/battalion": "battalion",
+  "/meetings": "mom",
   "/mom": "mom",
   "/messages": "messages_tickets",
   "/tickets": "messages_tickets",

@@ -47,7 +47,7 @@ export default function DepartmentPerformanceWidget() {
 
   const teamMembers = React.useMemo(() => {
     if (!me || !isAdminRole) return [];
-    return visibleUsers().filter((u) => u.active !== false && u.id !== me.id);
+    return visibleUsers();
   }, [me, isAdminRole, visibleUsers]);
 
   const departments = React.useMemo(() => {
