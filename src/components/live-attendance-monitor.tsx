@@ -106,7 +106,7 @@ export function LiveAttendanceMonitor({
   onSelectEmployee?: (userId: string) => void;
   className?: string;
 }) {
-  const { me, state, visibleUsers } = useApp();
+  const { me, state, visibleUsers, refreshAccounts } = useApp();
   const [search, setSearch] = React.useState("");
   const [departmentFilter, setDepartmentFilter] = React.useState("all");
   const [statusFilter, setStatusFilter] = React.useState<"all" | LiveSessionState>("all");
@@ -117,9 +117,17 @@ export function LiveAttendanceMonitor({
 
   React.useEffect(() => {
     if (!isLeadership) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
-    return () => window.clearInterval(timer);
-  }, [isLeadership]);
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 5_000);
+    const syncTimer = window.setInterval(() => {
+      void refreshAccounts();
+    }, 15_000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(syncTimer);
+    };
+  }, [isLeadership, refreshAccounts]);
 
   React.useEffect(() => {
     if (!isLeadership || typeof window === "undefined") return;
@@ -131,8 +139,14 @@ export function LiveAttendanceMonitor({
         setRecentUpdates((prev) => ({ ...prev, [detail.id!]: ts }));
       }
     };
-    const handlePortalUpdated = () => {
+    const handlePortalUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ actorId?: string; areas?: string[] }>).detail;
       setNowMs(Date.now());
+      if (detail?.actorId) {
+        const ts = new Date().toISOString();
+        setRecentUpdates((prev) => ({ ...prev, [detail.actorId!]: ts }));
+      }
+      void refreshAccounts();
     };
     window.addEventListener("workpulse:user-updated", handleUserUpdated);
     window.addEventListener("workpulse:portal-updated", handlePortalUpdated);
@@ -140,7 +154,7 @@ export function LiveAttendanceMonitor({
       window.removeEventListener("workpulse:user-updated", handleUserUpdated);
       window.removeEventListener("workpulse:portal-updated", handlePortalUpdated);
     };
-  }, [isLeadership]);
+  }, [isLeadership, refreshAccounts]);
 
   const todayStr = dateKey(new Date(nowMs));
 

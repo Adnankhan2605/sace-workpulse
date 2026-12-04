@@ -48,7 +48,7 @@ export interface User {
 }
 
 export type AttendanceStatus =
-  "present" | "absent" | "week_off" | "casual_leave" | "sick_leave" | "holiday";
+  "present" | "late" | "absent" | "week_off" | "casual_leave" | "sick_leave" | "holiday";
 
 export interface CompanyHoliday {
   id: string;
@@ -119,6 +119,12 @@ export interface ActivePunchIn {
   lateMinutes: number;
   requiredLogoutAt: string | null;
   record: AttendanceRecord;
+  punch_in_time?: string;
+  elapsed_seconds?: number;
+  work_mode?: WorkMode;
+  office_name?: string | null;
+  late_minutes?: number;
+  required_logout_at?: string | null;
 }
 
 export type TaskStatus =
@@ -296,6 +302,17 @@ export interface RecognitionAward {
   featured: boolean;
 }
 
+export type NotificationEventType =
+  | "punch_in"
+  | "punch_out"
+  | "task_created"
+  | "task_submitted"
+  | "eod_submitted"
+  | "message"
+  | "reminder"
+  | "auto_logout"
+  | "other";
+
 export interface AppNotification {
   id: string;
   userId: string;
@@ -304,6 +321,7 @@ export interface AppNotification {
   at: string;
   read: boolean;
   href?: string | undefined;
+  eventType?: NotificationEventType | undefined;
 }
 
 export interface AuditLog {

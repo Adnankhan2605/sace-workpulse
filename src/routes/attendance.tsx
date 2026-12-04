@@ -88,6 +88,7 @@ export const Route = createFileRoute("/attendance")({
 
 const DOT: Record<AttendanceStatus, string> = {
   present: "bg-success/12 border-success/30",
+  late: "bg-warning/15 border-warning/35",
   casual_leave: "bg-brand-purple/12 border-brand-purple/30",
   sick_leave: "bg-info/12 border-info/30",
   absent: "bg-destructive/10 border-destructive/25",
@@ -112,7 +113,9 @@ function AttendancePage() {
   const [activeTab, setActiveTab] = React.useState<"daily" | "calendar">(
     isAdmin ? "daily" : "calendar",
   );
-  const [selectedUserId, setSelectedUserId] = React.useState<string>(me?.id ?? "");
+  const [selectedUserId, setSelectedUserId] = React.useState<string>(
+    isAdmin ? "all" : (me?.id ?? ""),
+  );
   const [dailyDate, setDailyDate] = React.useState(() => dateKey(new Date()));
   const [cursor, setCursor] = React.useState(() => new Date());
   const [selectedDay, setSelectedDay] = React.useState<Date | null>(null);
@@ -132,7 +135,7 @@ function AttendancePage() {
 
   React.useEffect(() => {
     if (me && !selectedUserId) {
-      setSelectedUserId(me.id);
+      setSelectedUserId(me.role !== "member" ? "all" : me.id);
     }
   }, [me, selectedUserId]);
 
@@ -192,7 +195,11 @@ function AttendancePage() {
   const isDailyWeekend = parsedDaily.getDay() === 0 || parsedDaily.getDay() === 6;
 
   const roster = teamMembers.map((u) => {
-    const rec = state.attendance.find((a) => a.userId === u.id && a.date === dailyDate);
+    const matchingRecs = state.attendance.filter((a) => a.userId === u.id && a.date === dailyDate);
+    const rec =
+      matchingRecs.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
+      matchingRecs.find((a) => Boolean(a.punchIn)) ??
+      matchingRecs[0];
     const status = attendanceStatus(u.id, parsedDaily);
     const proofsCount = state.tasks.filter(
       (t) =>
@@ -238,7 +245,9 @@ function AttendancePage() {
       )
         return false;
       if (statusFilter === "absent" && item.status !== "absent") return false;
-      if (statusFilter === "present" && item.status !== "present") return false;
+      if (statusFilter === "late" && item.status !== "late") return false;
+      if (statusFilter === "present" && item.status !== "present" && item.status !== "late")
+        return false;
     }
     return true;
   });
@@ -304,7 +313,7 @@ function AttendancePage() {
           existing.status = "present";
           if (!existing.punchIn) existing.punchIn = `${dailyDate}T09:00:00`;
           if (!existing.punchOut) existing.punchOut = `${dailyDate}T18:00:00`;
-          existing.hours = 8.5;
+          existing.hours = 9;
         } else {
           d.attendance.push({
             id: newId(),
@@ -312,13 +321,13 @@ function AttendancePage() {
             date: dailyDate,
             punchIn: `${dailyDate}T09:00:00`,
             punchOut: `${dailyDate}T18:00:00`,
-            hours: 8.5,
+            hours: 9,
             status: "present",
           });
         }
       });
     });
-    toast.success(`Marked ${selectedUserIds.length} members as Present (Full Day)`);
+    toast.success(`Marked ${selectedUserIds.length} members as Present (9h Full Shift)`);
     setSelectedUserIds([]);
   };
 
@@ -371,26 +380,35 @@ function AttendancePage() {
     setSelectedUserIds([]);
   };
 
-  // Calendar Target User
-  const target = state.users.find((u) => u.id === selectedUserId) ?? me!;
+  // Calendar Target User (when selectedUserId === "all" for Admin/Super Admin, fallback to me for single-user helpers)
+  const target =
+    selectedUserId === "all" ? me! : (state.users.find((u) => u.id === selectedUserId) ?? me!);
   const year = cursor.getFullYear();
   const month = cursor.getMonth();
   const first = new Date(year, month, 1);
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const lead = first.getDay();
 
-  const recordFor = (d: Date) =>
-    state.attendance.find((a) => a.userId === target.id && a.date === dateKey(d));
+  const recordFor = (d: Date) => {
+    const key = dateKey(d);
+    const matching = state.attendance.filter((a) => a.userId === target.id && a.date === key);
+    return (
+      matching.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
+      matching.find((a) => Boolean(a.punchIn)) ??
+      matching[0]
+    );
+  };
 
+  const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}`;
   const monthRecords = state.attendance.filter(
-    (a) =>
-      a.userId === target.id && a.date.startsWith(`${year}-${String(month + 1).padStart(2, "0")}`),
+    (a) => a.userId === target.id && a.date.startsWith(monthPrefix),
   );
   const totalHours = monthRecords.reduce((s, r) => s + getRecordActualHours(r), 0);
 
   let workingDays = 0;
   let holidayWeekdays = 0;
   let presentDays = 0;
+  let lateDays = 0;
   let absents = 0;
   for (let i = 1; i <= daysInMonth; i++) {
     const d = new Date(year, month, i);
@@ -407,13 +425,13 @@ function AttendancePage() {
     }
     const st = attendanceStatus(target.id, d);
     if (st === "present") presentDays++;
+    if (st === "late") lateDays++;
     if (st === "absent") absents++;
   }
 
-  // Deduct 8h per holiday falling on a scheduled workday from monthly target expected hours
-  const holidayDeductedHours = holidayWeekdays * 8;
-  const standardExpectedHours = (workingDays + holidayWeekdays) * 8;
-  const expectedHours = Math.max(0, workingDays * 8);
+  // 9-hour shift target per working day (deduct 9h per holiday falling on a scheduled workday)
+  const holidayDeductedHours = holidayWeekdays * 9;
+  const expectedHours = Math.max(0, workingDays * 9);
   const attendanceRate =
     expectedHours > 0 ? Math.min(100, Math.round((totalHours / expectedHours) * 100)) : 0;
 
@@ -738,7 +756,8 @@ function AttendancePage() {
                     <SelectItem value="all">All Statuses</SelectItem>
                     <SelectItem value="working">Currently Working</SelectItem>
                     <SelectItem value="completed">Completed Day</SelectItem>
-                    <SelectItem value="present">Present (Any)</SelectItem>
+                    <SelectItem value="present">Present (≥ 9h)</SelectItem>
+                    <SelectItem value="late">Late / In Progress (&lt; 9h)</SelectItem>
                     <SelectItem value="leave">On Leave</SelectItem>
                     <SelectItem value="absent">Absent</SelectItem>
                   </SelectContent>
@@ -928,9 +947,23 @@ function AttendancePage() {
                                 </td>
                                 <td className="px-4 py-4">
                                   {isCurrentlyWorking ? (
-                                    <StatusPill value="present" label="Working" />
+                                    <StatusPill
+                                      value={getRecordActualHours(record) >= 9 ? "present" : "late"}
+                                      label={
+                                        getRecordActualHours(record) >= 9
+                                          ? "Present (≥ 9h)"
+                                          : "Working (< 9h)"
+                                      }
+                                    />
                                   ) : record?.punchOut ? (
-                                    <StatusPill value="completed" label="Day Complete" />
+                                    <StatusPill
+                                      value={getRecordActualHours(record) >= 9 ? "present" : "late"}
+                                      label={
+                                        getRecordActualHours(record) >= 9
+                                          ? "Present (≥ 9h)"
+                                          : "Late (< 9h)"
+                                      }
+                                    />
                                   ) : leave ? (
                                     <StatusPill
                                       value={
@@ -938,6 +971,8 @@ function AttendancePage() {
                                       }
                                       label={`${titleCase(leave.type)} Leave`}
                                     />
+                                  ) : status === "late" ? (
+                                    <StatusPill value="late" label="Late (< 9h)" />
                                   ) : (
                                     <StatusPill value={status} />
                                   )}
@@ -1000,6 +1035,7 @@ function AttendancePage() {
               expectedHours={expectedHours}
               attendanceRate={attendanceRate}
               presentDays={presentDays}
+              lateDays={lateDays}
               workingDays={workingDays}
               holidayWeekdays={holidayWeekdays}
               holidayDeductedHours={holidayDeductedHours}
@@ -1035,6 +1071,7 @@ function AttendancePage() {
           expectedHours={expectedHours}
           attendanceRate={attendanceRate}
           presentDays={presentDays}
+          lateDays={lateDays}
           workingDays={workingDays}
           holidayWeekdays={holidayWeekdays}
           holidayDeductedHours={holidayDeductedHours}
@@ -1074,6 +1111,7 @@ interface CalendarViewProps {
   expectedHours: number;
   attendanceRate: number;
   presentDays: number;
+  lateDays: number;
   workingDays: number;
   holidayWeekdays: number;
   holidayDeductedHours: number;
@@ -1108,6 +1146,7 @@ function AttendanceCalendarView(props: CalendarViewProps) {
     expectedHours,
     attendanceRate,
     presentDays,
+    lateDays,
     workingDays,
     holidayWeekdays,
     holidayDeductedHours,
@@ -1121,19 +1160,91 @@ function AttendanceCalendarView(props: CalendarViewProps) {
     selectedLeave,
   } = props;
 
+  const isAllStaffMode = canSeeOthers && selectedUserId === "all";
+  const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}`;
+
+  const allStaffMonthlyRows = React.useMemo(() => {
+    if (!canSeeOthers) return [];
+    return visibleUsers
+      .filter((u) => u.active !== false)
+      .map((u) => {
+        let uPresent = 0;
+        let uLate = 0;
+        let uAbsent = 0;
+        let uLeave = 0;
+        const dailyStatuses: {
+          day: number;
+          date: Date;
+          status: AttendanceStatus;
+          hours: number;
+        }[] = [];
+
+        for (let i = 1; i <= daysInMonth; i++) {
+          const d = new Date(year, month, i);
+          const dKey = dateKey(d);
+          const st = attendanceStatus(u.id, d);
+          if (st === "present") uPresent++;
+          else if (st === "late") uLate++;
+          else if (st === "absent") uAbsent++;
+          else if (st === "casual_leave" || st === "sick_leave") uLeave++;
+
+          const matching = (state.attendance as AttendanceRecord[]).filter(
+            (a) => a.userId === u.id && a.date === dKey,
+          );
+          const rec =
+            matching.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
+            matching.find((a) => Boolean(a.punchIn)) ??
+            matching[0];
+          dailyStatuses.push({
+            day: i,
+            date: d,
+            status: st,
+            hours: rec ? getRecordActualHours(rec) : 0,
+          });
+        }
+
+        const uRecords = (state.attendance as AttendanceRecord[]).filter(
+          (a) => a.userId === u.id && a.date.startsWith(monthPrefix),
+        );
+        const uHours = uRecords.reduce((s, r) => s + getRecordActualHours(r), 0);
+
+        return {
+          user: u,
+          present: uPresent,
+          late: uLate,
+          absent: uAbsent,
+          leave: uLeave,
+          totalHours: uHours,
+          dailyStatuses,
+        };
+      });
+  }, [
+    canSeeOthers,
+    visibleUsers,
+    daysInMonth,
+    year,
+    month,
+    attendanceStatus,
+    state.attendance,
+    monthPrefix,
+  ]);
+
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-4">
         {canSeeOthers && (
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Viewing:
+              Viewing Staff:
             </span>
             <Select value={selectedUserId} onValueChange={setSelectedUserId}>
-              <SelectTrigger className="w-64">
+              <SelectTrigger className="w-72">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value="all">
+                  All Staff Members ({visibleUsers.filter((u) => u.active !== false).length})
+                </SelectItem>
                 {visibleUsers.map((u) => (
                   <SelectItem key={u.id} value={u.id}>
                     {u.fullName} ({u.department || "General"})
@@ -1141,158 +1252,354 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                 ))}
               </SelectContent>
             </Select>
+            {!isAllStaffMode && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="text-xs h-9"
+                onClick={() => setSelectedUserId("all")}
+              >
+                <Users className="h-3.5 w-3.5 mr-1.5" />
+                View All Staff Matrix
+              </Button>
+            )}
           </div>
         )}
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Badge variant="outline" className="text-[11px] font-medium">
+            9-Hour Shift Rule: Present (≥ 9h) · Late / In Progress (&lt; 9h) · Absent (No
+            Login/Punch)
+          </Badge>
+        </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard
-          label="Present days"
-          value={presentDays}
-          hint={`${presentDays} of ${workingDays} working days`}
-        />
-        <StatCard
-          label="Total hours"
-          value={hoursLabel(totalHours)}
-          {...(expectedHours > 0
-            ? {
-                hint: `${expectedHours}h target${holidayDeductedHours > 0 ? ` (-${holidayDeductedHours}h holidays)` : ""}`,
-              }
-            : {})}
-          accent="purple"
-        />
-        <StatCard
-          label="Attendance rate"
-          value={`${attendanceRate}%`}
-          {...(expectedHours > 0
-            ? { hint: `${hoursLabel(totalHours)} of ${expectedHours}h target` }
-            : {})}
-          accent="teal"
-        />
-        <StatCard label="Absent days" value={absents} accent="success" />
-      </div>
+      {isAllStaffMode ? (
+        <Card className="rounded-2xl overflow-hidden border">
+          <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 border-b border-border/60">
+            <div>
+              <CardTitle className="text-base">
+                {first.toLocaleDateString([], { month: "long", year: "numeric" })} — All-Staff
+                Monthly Attendance Calendar
+              </CardTitle>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Inspect every staff member&apos;s monthly attendance under the 9-hour shift rule.
+                Click any staff row to inspect their individual daily calendar.
+              </p>
+            </div>
+            <div className="flex gap-1">
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Previous month"
+                onClick={() => setCursor(new Date(year, month - 1, 1))}
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Next month"
+                onClick={() => setCursor(new Date(year, month + 1, 1))}
+              >
+                <ChevronRight className="h-4 w-4" />
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="p-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-border bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold sticky left-0 bg-muted/95 z-10 min-w-[200px]">
+                      Staff Member
+                    </th>
+                    <th className="px-3 py-3 font-semibold text-center">Present (≥9h)</th>
+                    <th className="px-3 py-3 font-semibold text-center">Late (&lt;9h)</th>
+                    <th className="px-3 py-3 font-semibold text-center">Absent</th>
+                    <th className="px-3 py-3 font-semibold text-center">Leave</th>
+                    <th className="px-3 py-3 font-semibold text-center">Hours</th>
+                    <th className="px-4 py-3 font-semibold min-w-[420px]">
+                      Monthly Day-by-Day Strip (1–{daysInMonth})
+                    </th>
+                    <th className="px-4 py-3 font-semibold text-right">Calendar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {allStaffMonthlyRows.map((row) => (
+                    <tr
+                      key={row.user.id}
+                      onClick={() => setSelectedUserId(row.user.id)}
+                      className="cursor-pointer transition-colors hover:bg-muted/30"
+                    >
+                      <td className="px-4 py-3 sticky left-0 bg-card/95 z-10">
+                        <div className="flex items-center gap-2.5">
+                          <Initials
+                            name={row.user.fullName}
+                            color={row.user.avatarColor}
+                            src={row.user.avatarUrl}
+                            size={30}
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-foreground truncate">
+                              {row.user.fullName}
+                            </p>
+                            <p className="text-[11px] text-muted-foreground truncate">
+                              {row.user.designation} · {row.user.department || "General"}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-center font-semibold text-success tabular-nums">
+                        {row.present}
+                      </td>
+                      <td className="px-3 py-3 text-center font-semibold text-warning tabular-nums">
+                        {row.late}
+                      </td>
+                      <td className="px-3 py-3 text-center font-semibold text-destructive tabular-nums">
+                        {row.absent}
+                      </td>
+                      <td className="px-3 py-3 text-center font-semibold text-brand-purple tabular-nums">
+                        {row.leave}
+                      </td>
+                      <td className="px-3 py-3 text-center font-medium tabular-nums">
+                        {hoursLabel(row.totalHours)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {row.dailyStatuses.map((ds) => {
+                            const dotBg =
+                              ds.status === "present"
+                                ? "bg-success text-white"
+                                : ds.status === "late"
+                                  ? "bg-warning text-black"
+                                  : ds.status === "absent"
+                                    ? "bg-destructive/80 text-white"
+                                    : ds.status === "casual_leave" || ds.status === "sick_leave"
+                                      ? "bg-brand-purple text-white"
+                                      : ds.status === "holiday"
+                                        ? "bg-amber-500 text-black"
+                                        : "bg-muted text-muted-foreground";
+                            return (
+                              <span
+                                key={ds.day}
+                                title={`Day ${ds.day}: ${titleCase(ds.status)}${ds.hours > 0 ? ` (${hoursLabel(ds.hours)})` : ""}`}
+                                className={cn(
+                                  "inline-flex h-5 w-5 items-center justify-center rounded text-[10px] font-semibold tabular-nums",
+                                  dotBg,
+                                )}
+                              >
+                                {ds.day}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 text-xs gap-1"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedUserId(row.user.id);
+                          }}
+                        >
+                          <Eye className="h-3.5 w-3.5" /> Inspect
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="border-t border-border/60 px-4 py-3 flex flex-wrap gap-2">
+              {(
+                [
+                  "present",
+                  "late",
+                  "casual_leave",
+                  "sick_leave",
+                  "absent",
+                  "week_off",
+                  "holiday",
+                ] as AttendanceStatus[]
+              ).map((s) => (
+                <StatusPill key={s} value={s} />
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+            <StatCard
+              label="Present (≥ 9h)"
+              value={presentDays}
+              hint={`${presentDays} of ${workingDays} working days`}
+            />
+            <StatCard
+              label="Late / Active (< 9h)"
+              value={lateDays}
+              hint="Logged in or < 9h shift"
+              accent="amber"
+            />
+            <StatCard
+              label="Total hours"
+              value={hoursLabel(totalHours)}
+              {...(expectedHours > 0
+                ? {
+                    hint: `${expectedHours}h target (9h/day)${holidayDeductedHours > 0 ? ` (-${holidayDeductedHours}h holidays)` : ""}`,
+                  }
+                : {})}
+              accent="purple"
+            />
+            <StatCard
+              label="Attendance rate"
+              value={`${attendanceRate}%`}
+              {...(expectedHours > 0
+                ? { hint: `${hoursLabel(totalHours)} of ${expectedHours}h target` }
+                : {})}
+              accent="teal"
+            />
+            <StatCard label="Absent days" value={absents} accent="success" />
+          </div>
 
-      <Card className="rounded-2xl">
-        <CardHeader className="flex-row items-center justify-between">
-          <CardTitle className="text-base">
-            {first.toLocaleDateString([], { month: "long", year: "numeric" })} — {target.fullName}
-          </CardTitle>
-          <div className="flex gap-1">
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Previous month"
-              onClick={() => setCursor(new Date(year, month - 1, 1))}
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </Button>
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Next month"
-              onClick={() => setCursor(new Date(year, month + 1, 1))}
-            >
-              <ChevronRight className="h-4 w-4" />
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-7 gap-1 text-center text-xs font-semibold text-muted-foreground sm:gap-2">
-            {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
-              <div key={d} className="py-1">
-                {d}
-              </div>
-            ))}
-          </div>
-          <div className="mt-1 grid grid-cols-7 gap-1 sm:gap-2">
-            {Array.from({ length: lead }).map((_, i) => (
-              <div key={`lead-${i}`} />
-            ))}
-            {Array.from({ length: daysInMonth }).map((_, i) => {
-              const d = new Date(year, month, i + 1);
-              const status = attendanceStatus(target.id, d);
-              const rec = recordFor(d);
-              const isToday = dateKey(d) === dateKey(new Date());
-              const holiday = (state.holidays || []).find(
-                (h: CompanyHoliday) => h.date === dateKey(d),
-              );
-              const proofCount = state.tasks.filter(
-                (t: Task) =>
-                  t.assigneeId === target.id &&
-                  t.proofs.some((p: TaskProof) => p.submittedAt.slice(0, 10) === dateKey(d)),
-              ).length;
-              return (
-                <button
-                  key={dateKey(d)}
-                  onClick={() => setSelectedDay(d)}
-                  className={cn(
-                    "min-h-16 rounded-xl border p-1.5 text-left transition-colors hover:brightness-95 sm:min-h-24 sm:p-2",
-                    DOT[status],
-                    isToday && "ring-2 ring-primary",
-                  )}
+          <Card className="rounded-2xl">
+            <CardHeader className="flex-row items-center justify-between">
+              <CardTitle className="text-base">
+                {first.toLocaleDateString([], { month: "long", year: "numeric" })} —{" "}
+                {target.fullName}
+              </CardTitle>
+              <div className="flex gap-1">
+                <Button
+                  variant="outline"
+                  size="icon"
+                  aria-label="Previous month"
+                  onClick={() => setCursor(new Date(year, month - 1, 1))}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold">{i + 1}</span>
-                    {holiday && (
-                      <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-500 uppercase tracking-tight">
-                        Holiday
-                      </span>
-                    )}
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  aria-label="Next month"
+                  onClick={() => setCursor(new Date(year, month + 1, 1))}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-7 gap-1 text-center text-xs font-semibold text-muted-foreground sm:gap-2">
+                {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
+                  <div key={d} className="py-1">
+                    {d}
                   </div>
-                  <span className="mt-1 block text-[10px] leading-tight text-muted-foreground sm:text-xs">
-                    {status === "holiday" ? (
-                      <span className="font-semibold text-amber-500 truncate block">
-                        {holiday?.name || "Company Holiday"}
-                      </span>
-                    ) : status === "present" ? (
-                      `${fmtTime(rec?.punchIn)}–${fmtTime(rec?.punchOut)}`
-                    ) : status === "week_off" ? (
-                      holiday ? (
-                        <span className="text-amber-500 font-medium">Holiday ({holiday.name})</span>
-                      ) : (
-                        "Week off"
-                      )
-                    ) : (
-                      titleCase(status)
-                    )}
-                  </span>
-                  {status === "present" && (
-                    <span className="mt-0.5 hidden text-[10px] text-muted-foreground sm:block">
-                      {holiday ? (
-                        <span className="text-amber-500 font-medium">
-                          Holiday Worked · {hoursLabel(getRecordActualHours(rec))}
-                        </span>
-                      ) : (
-                        `${hoursLabel(getRecordActualHours(rec))} · ${proofCount} proof${proofCount === 1 ? "" : "s"}`
+                ))}
+              </div>
+              <div className="mt-1 grid grid-cols-7 gap-1 sm:gap-2">
+                {Array.from({ length: lead }).map((_, i) => (
+                  <div key={`lead-${i}`} />
+                ))}
+                {Array.from({ length: daysInMonth }).map((_, i) => {
+                  const d = new Date(year, month, i + 1);
+                  const status = attendanceStatus(target.id, d);
+                  const rec = recordFor(d);
+                  const isToday = dateKey(d) === dateKey(new Date());
+                  const holiday = (state.holidays || []).find(
+                    (h: CompanyHoliday) => h.date === dateKey(d),
+                  );
+                  const proofCount = state.tasks.filter(
+                    (t: Task) =>
+                      t.assigneeId === target.id &&
+                      t.proofs.some((p: TaskProof) => p.submittedAt.slice(0, 10) === dateKey(d)),
+                  ).length;
+                  const actualHrs = rec ? getRecordActualHours(rec) : 0;
+                  return (
+                    <button
+                      key={dateKey(d)}
+                      onClick={() => setSelectedDay(d)}
+                      className={cn(
+                        "min-h-16 rounded-xl border p-1.5 text-left transition-colors hover:brightness-95 sm:min-h-24 sm:p-2",
+                        DOT[status],
+                        isToday && "ring-2 ring-primary",
                       )}
-                    </span>
-                  )}
-                  {status === "holiday" && (
-                    <span className="mt-0.5 hidden text-[10px] text-amber-500/80 sm:block font-medium">
-                      8h credited to target
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold">{i + 1}</span>
+                        {holiday && (
+                          <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-amber-500 uppercase tracking-tight">
+                            Holiday
+                          </span>
+                        )}
+                      </div>
+                      <span className="mt-1 block text-[10px] leading-tight text-muted-foreground sm:text-xs">
+                        {status === "holiday" ? (
+                          <span className="font-semibold text-amber-500 truncate block">
+                            {holiday?.name || "Company Holiday"}
+                          </span>
+                        ) : status === "present" ? (
+                          `${fmtTime(rec?.punchIn)}–${rec?.punchOut ? fmtTime(rec.punchOut) : "Active"}`
+                        ) : status === "late" ? (
+                          rec?.punchIn ? (
+                            `${fmtTime(rec.punchIn)}–${rec.punchOut ? fmtTime(rec.punchOut) : "Active"}`
+                          ) : (
+                            "Logged In (< 9h)"
+                          )
+                        ) : status === "week_off" ? (
+                          holiday ? (
+                            <span className="text-amber-500 font-medium">
+                              Holiday ({holiday.name})
+                            </span>
+                          ) : (
+                            "Week off"
+                          )
+                        ) : (
+                          titleCase(status)
+                        )}
+                      </span>
+                      {(status === "present" || status === "late") && (
+                        <span className="mt-0.5 hidden text-[10px] text-muted-foreground sm:block">
+                          {holiday ? (
+                            <span className="text-amber-500 font-medium">
+                              Holiday Worked · {hoursLabel(actualHrs)}
+                            </span>
+                          ) : status === "late" ? (
+                            `${hoursLabel(actualHrs)} / 9h · ${rec && !rec.punchOut ? "In Progress" : "Late (< 9h)"}`
+                          ) : (
+                            `${hoursLabel(actualHrs)} · ${proofCount} proof${proofCount === 1 ? "" : "s"}`
+                          )}
+                        </span>
+                      )}
+                      {status === "holiday" && (
+                        <span className="mt-0.5 hidden text-[10px] text-amber-500/80 sm:block font-medium">
+                          9h credited to target
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
 
-          <div className="mt-5 flex flex-wrap gap-2">
-            {(
-              [
-                "present",
-                "casual_leave",
-                "sick_leave",
-                "absent",
-                "week_off",
-                "holiday",
-              ] as AttendanceStatus[]
-            ).map((s) => (
-              <StatusPill key={s} value={s} />
-            ))}
-          </div>
-        </CardContent>
-      </Card>
+              <div className="mt-5 flex flex-wrap gap-2">
+                {(
+                  [
+                    "present",
+                    "late",
+                    "casual_leave",
+                    "sick_leave",
+                    "absent",
+                    "week_off",
+                    "holiday",
+                  ] as AttendanceStatus[]
+                ).map((s) => (
+                  <StatusPill key={s} value={s} />
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+        </>
+      )}
 
       <Dialog open={!!selectedDay} onOpenChange={(o) => !o && setSelectedDay(null)}>
         <DialogContent className="rounded-2xl">
@@ -1320,12 +1627,12 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                     <p className="text-purple-100 mt-1">{selectedHoliday.description}</p>
                   )}
                   <p className="mt-1.5 text-[11px] text-purple-200 font-medium">
-                    ✨ 8 hours automatically deducted from your monthly target expected hours.
+                    ✨ 9 hours automatically deducted from your monthly target expected hours.
                   </p>
                 </div>
               )}
               <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">Status</span>
+                <span className="text-muted-foreground">Status (9h Shift Rule)</span>
                 <StatusPill value={attendanceStatus(target.id, selectedDay)} />
               </div>
               <div className="flex items-center justify-between">

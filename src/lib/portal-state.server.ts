@@ -240,48 +240,35 @@ function scopeStateForCaller(
     }
   }
 
-  const scopedUsers = allUsers.map((u) => {
-    if (isSuperAdmin || u.id === callerId) return u;
-    if (isAdmin && teamIds.has(u.id)) {
-      return {
-        ...u,
-        salary: undefined,
-        aadhaar: undefined,
-        pan: undefined,
-        bankAccount: undefined,
-        bankIfsc: undefined,
-        bankName: undefined,
-        emergencyContactName: undefined,
-        emergencyContactPhone: undefined,
-      };
-    }
-    return {
-      id: u.id,
-      employeeCode: u.employeeCode,
-      fullName: u.fullName,
-      email: u.email,
-      phone: "",
-      role: u.role,
-      department: u.department,
-      designation: u.designation,
-      reportingManager: u.reportingManager,
-      reportingAdminId: u.reportingAdminId,
-      reportingAdminIds: u.reportingAdminIds,
-      adminAccessMode: u.adminAccessMode,
-      monitorOnlyAdminIds: u.monitorOnlyAdminIds,
-      joinDate: u.joinDate,
-      workMode: u.workMode,
-      geoFenceMandatory: u.geoFenceMandatory,
-      active: u.active,
-      avatar: u.avatar,
-      presenceStatus: u.presenceStatus ?? "active",
-      customStatus: u.customStatus ?? "",
-      lastActiveAt: u.lastActiveAt ?? null,
-    } satisfies User;
-  });
+  const scopedUsers: User[] = allUsers.map((u) => ({
+    id: u.id,
+    fullName: u.fullName,
+    username: u.username,
+    email: u.email,
+    designation: u.designation,
+    department: u.department,
+    role: u.role,
+    reportingAdminId: u.reportingAdminId,
+    reportingAdminIds: u.reportingAdminIds,
+    reportingAdminAuthority: u.reportingAdminAuthority,
+    reportingAdminAuthorities: u.reportingAdminAuthorities,
+    active: u.active,
+    dailyVision: u.dailyVision,
+    avatarColor: u.avatarColor,
+    avatarUrl: u.avatarUrl ?? null,
+    casualBalance: isSuperAdmin || isAdmin || u.id === callerId ? u.casualBalance : 0,
+    sickBalance: isSuperAdmin || isAdmin || u.id === callerId ? u.sickBalance : 0,
+    shiftStartTime: u.shiftStartTime ?? null,
+    shiftEndTime: u.shiftEndTime ?? null,
+    weekOffs: u.weekOffs ?? null,
+    workMode: u.workMode ?? "WFO",
+    geoFenceMandatory: u.geoFenceMandatory ?? true,
+    lastLoginAt: u.lastLoginAt ?? null,
+    lastActiveAt: u.lastActiveAt ?? null,
+  }));
 
-  const visibleConvs = (fullState.conversations ?? []).filter((c) =>
-    c.participantIds.includes(callerId),
+  const visibleConvs = (fullState.conversations ?? []).filter(
+    (c) => c.kind === "announcement" || c.participantIds.includes(callerId),
   );
   const visibleConvIds = new Set(visibleConvs.map((c) => c.id));
   const visibleMessages = (fullState.messages ?? []).filter((m) =>
@@ -304,15 +291,15 @@ function scopeStateForCaller(
 
   const rawResult: AppState = {
     users: scopedUsers,
-    attendance: isSuperAdmin
+    attendance: isPrivileged
       ? (fullState.attendance ?? [])
       : (fullState.attendance ?? []).filter((a) => teamIds.has(a.userId)),
-    tasks: isSuperAdmin
+    tasks: isPrivileged
       ? (fullState.tasks ?? [])
       : (fullState.tasks ?? []).filter(
           (t) => teamIds.has(t.assigneeId) || t.assignedById === callerId,
         ),
-    leaves: isSuperAdmin
+    leaves: isPrivileged
       ? (fullState.leaves ?? [])
       : (fullState.leaves ?? []).filter((l) => teamIds.has(l.userId)),
     leads: isPrivileged ? (fullState.leads ?? []) : [],
@@ -326,11 +313,11 @@ function scopeStateForCaller(
       : isAdmin
         ? (fullState.audit ?? []).filter((a) => teamIds.has(a.actorId))
         : (fullState.audit ?? []).filter((a) => a.actorId === callerId),
-    eodReports: isSuperAdmin
+    eodReports: isPrivileged
       ? (fullState.eodReports ?? [])
       : (fullState.eodReports ?? []).filter((e) => teamIds.has(e.userId)),
     holidays: fullState.holidays ?? [],
-    monthlyReviews: isSuperAdmin
+    monthlyReviews: isPrivileged
       ? (fullState.monthlyReviews ?? [])
       : (fullState.monthlyReviews ?? []).filter((r) => teamIds.has(r.userId)),
     vaultItems: visibleVaultItems,
@@ -342,7 +329,8 @@ function scopeStateForCaller(
       (doc) =>
         isPrivileged ||
         doc.createdBy === callerId ||
-        (doc.sharedWithParticipantIds && doc.participantIds.includes(callerId)),
+        doc.visibility === "team" ||
+        (doc.visibility === "selected" && (doc.sharedWithIds ?? []).includes(callerId)),
     ),
     momBrandAssets: fullState.momBrandAssets ?? [],
     ticketSeq: fullState.ticketSeq ?? 1000,
@@ -378,18 +366,18 @@ export async function loadScopedPortalStateForAuth(context: {
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
-  const { ensureSeededAndMigrated, toPublicUser } = await import("./auth.server.ts");
+  const { initializeDatabaseOnStartup, toPublicUser } = await import("./auth.server.ts");
   const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
-  const { loadChatForUser } = await import("./messages.server.ts");
+  const { listConversationsAndMessagesForUser } = await import("./messages.server.ts");
   const { createEmptyPortalState } = await import("./seed.ts");
 
-  await ensureSeededAndMigrated();
+  await initializeDatabaseOnStartup();
 
   const [stateRows, userRows, perms, pgChat] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
     db.select().from(schema.users),
     getEffectivePermissionsForUser(context.userId, context.role),
-    loadChatForUser(context.userId).catch((err) => {
+    listConversationsAndMessagesForUser(context.userId).catch((err) => {
       console.error("[Workpulse Chat] Failed loading dedicated PG chat tables:", err);
       return null;
     }),
@@ -735,14 +723,28 @@ export async function saveScopedPortalStateForAuth(
         ? null
         : (prev.punchIn ?? (isPrivileged || !activeGeofence.enabled ? updated.punchIn : null));
 
+      const prevPunchInMs = resolvedPunchIn ? Date.parse(resolvedPunchIn) : NaN;
+      const updatedPunchOutMs = updated.punchOut ? Date.parse(updated.punchOut) : NaN;
+      const isValidNewPunchOut =
+        Boolean(updated.punchOut) &&
+        (!Number.isFinite(prevPunchInMs) ||
+          (Number.isFinite(updatedPunchOutMs) && updatedPunchOutMs > prevPunchInMs));
+      const resolvedPunchOut = adminExplicitNonPresentOverride
+        ? null
+        : prev.punchOut
+          ? prev.punchOut
+          : isValidNewPunchOut
+            ? updated.punchOut
+            : null;
+
       out.push({
         ...prev,
         ...updated,
         id: prev.id,
         userId: isPrivileged ? updated.userId : callerId,
         punchIn: resolvedPunchIn,
-        punchOut: updated.punchOut ?? prev.punchOut ?? null,
-        hours: updated.hours || prev.hours || 0,
+        punchOut: resolvedPunchOut,
+        hours: resolvedPunchOut ? updated.hours || prev.hours || 0 : 0,
         punchInLatitude: prev.punchInLatitude ?? updated.punchInLatitude ?? null,
         punchInLongitude: prev.punchInLongitude ?? updated.punchInLongitude ?? null,
         punchInDistanceMeters: prev.punchInDistanceMeters ?? updated.punchInDistanceMeters ?? null,
@@ -1193,11 +1195,12 @@ export async function upsertTaskForAuth(
   }
 
   try {
+    const isNewTask = !prevTask;
     const addedProof = (savedTask.proofs?.length ?? 0) > (prevTask?.proofs?.length ?? 0);
     const movedToSubmittedOrDone =
       prevTask?.status !== savedTask.status &&
       (savedTask.status === "submitted" || savedTask.status === "completed");
-    if (addedProof || movedToSubmittedOrDone) {
+    if (isNewTask || addedProof || movedToSubmittedOrDone) {
       const { notifyLeadership } = await import("./portal-notifications.server.ts");
       const actor = publicUsers.find((u) => u.id === callerId) ??
         publicUsers.find((u) => u.id === savedTask.assigneeId) ?? {
@@ -1208,14 +1211,30 @@ export async function upsertTaskForAuth(
           designation: "Team Member",
           role: context.role,
         };
-      await notifyLeadership({
-        actorUser: actor,
-        eventType: "task_submitted",
-        title: `Task Submitted: ${savedTask.title}`,
-        message: `${actor.fullName} submitted task: ${savedTask.title}`,
-        link: "/tasks",
-        teamsText: `**${actor.fullName}** (${actor.department}) submitted task: **${savedTask.title}**`,
-      });
+      const assigneeUser = publicUsers.find((u) => u.id === savedTask.assigneeId);
+      if (isNewTask && !addedProof && !movedToSubmittedOrDone) {
+        const assigneeLabel =
+          assigneeUser && assigneeUser.id !== actor.id
+            ? ` (assigned to ${assigneeUser.fullName})`
+            : "";
+        await notifyLeadership({
+          actorUser: actor,
+          eventType: "task_created",
+          title: `New Task Created: ${savedTask.title}`,
+          message: `${actor.fullName} created task "${savedTask.title}"${assigneeLabel}`,
+          link: "/tasks",
+          teamsText: `**${actor.fullName}** (${actor.department}) created task: **${savedTask.title}**${assigneeLabel}`,
+        });
+      } else {
+        await notifyLeadership({
+          actorUser: actor,
+          eventType: "task_submitted",
+          title: `Task Submitted: ${savedTask.title}`,
+          message: `${actor.fullName} submitted task: ${savedTask.title}`,
+          link: "/tasks",
+          teamsText: `**${actor.fullName}** (${actor.department}) submitted task: **${savedTask.title}**`,
+        });
+      }
     }
   } catch (notifyErr) {
     console.error("[SACE Notify] Task upsert alert dispatch failed:", notifyErr);
@@ -1449,9 +1468,8 @@ export async function punchInWithGeofenceForAuth(
   ) {
     const existingRec = existingAttendance[existingIdx]!;
     const punchInMs = Date.parse(existingRec.punchIn!);
-    const elapsedSeconds = Number.isFinite(punchInMs)
-      ? Math.max(0, Math.floor((Date.now() - punchInMs) / 1000))
-      : 0;
+    const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
+    const elapsedSeconds = Math.floor(elapsedMs / 1000);
     return {
       ok: true as const,
       success: true as const,
@@ -1467,6 +1485,14 @@ export async function punchInWithGeofenceForAuth(
       activePunchIn: {
         id: existingRec.id,
         date: existingRec.date,
+        punchIn: existingRec.punchIn!,
+        elapsedMs,
+        workMode: userWorkMode,
+        matchedOfficeName: existingRec.matchedOfficeName ?? evaluation.officeName,
+        geofenceStatus: existingRec.geofenceStatus ?? evaluation.status,
+        lateMinutes: existingRec.lateMinutes ?? 0,
+        requiredLogoutAt: existingRec.requiredLogoutAt ?? null,
+        record: existingRec,
         punch_in_time: existingRec.punchIn!,
         elapsed_seconds: elapsedSeconds,
         work_mode: userWorkMode,
@@ -1534,6 +1560,8 @@ export async function punchInWithGeofenceForAuth(
       matchedOfficeName: evaluation.officeName,
       lateMinutes: shiftSchedule.lateMinutes,
       requiredLogoutAt: shiftSchedule.requiredLogoutAt,
+      autoLoggedOut: false,
+      autoLogoutAt: null,
     };
     existingAttendance[existingIdx] = savedRecord;
   } else {
@@ -1553,14 +1581,24 @@ export async function punchInWithGeofenceForAuth(
       matchedOfficeName: evaluation.officeName,
       lateMinutes: shiftSchedule.lateMinutes,
       requiredLogoutAt: shiftSchedule.requiredLogoutAt,
+      autoLoggedOut: false,
+      autoLogoutAt: null,
     };
     existingAttendance.push(savedRecord);
   }
 
+  // Deduplicate any stale closed records for this user on todayKey so the open shift is canonical
+  const dedupedAttendance = existingAttendance.filter(
+    (a) =>
+      a.id === savedRecord.id ||
+      a.userId !== context.userId ||
+      (a.date !== todayKey && a.date !== portalDateKey),
+  );
+
   const nextState: AppState = {
     ...existing,
     users: stripCredentialsFromUsers(userRows.map(toPublicUser)),
-    attendance: existingAttendance,
+    attendance: dedupedAttendance,
     audit: [auditLog, ...(existing.audit ?? [])].slice(0, 5000),
     sessionUserId: null,
   };
@@ -1625,6 +1663,14 @@ export async function punchInWithGeofenceForAuth(
     activePunchIn: {
       id: savedRecord.id,
       date: savedRecord.date,
+      punchIn: savedRecord.punchIn!,
+      elapsedMs: 0,
+      workMode: userWorkMode,
+      matchedOfficeName: savedRecord.matchedOfficeName ?? evaluation.officeName,
+      geofenceStatus: savedRecord.geofenceStatus ?? evaluation.status,
+      lateMinutes: savedRecord.lateMinutes ?? 0,
+      requiredLogoutAt: savedRecord.requiredLogoutAt ?? null,
+      record: savedRecord,
       punch_in_time: savedRecord.punchIn!,
       elapsed_seconds: 0,
       work_mode: userWorkMode,
@@ -1632,6 +1678,210 @@ export async function punchInWithGeofenceForAuth(
       late_minutes: savedRecord.lateMinutes ?? 0,
       required_logout_at: savedRecord.requiredLogoutAt ?? null,
     },
+  };
+}
+
+export const PunchOutSchema = z.object({
+  clientDateKey: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  eodReport: z
+    .object({
+      id: z.string().min(1).max(128).optional(),
+      date: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+      worked: z.string().max(10_000).optional().default(""),
+      completed: z.string().max(10_000).optional().default(""),
+      blockers: z.string().max(10_000).optional().default(""),
+      hours: z.number().finite().min(0).max(24).optional(),
+      taskIds: z.array(z.string()).max(200).optional().default([]),
+    })
+    .optional(),
+});
+
+export async function punchOutForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const data = PunchOutSchema.parse(rawInput ?? {});
+  const { assertModuleAccess } = await import("./permissions.server.ts");
+  await assertModuleAccess(context.userId, context.role, "attendance", "edit");
+
+  const cryptoMod = await import("node:crypto");
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const publicUsers = userRows.map(toPublicUser);
+  const portalTimeZone = resolvePortalTimeZone(existing.officeGeofence?.portalTimeZone);
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const portalDateKey = formatDateKeyInZone(nowDate, portalTimeZone);
+  const todayKey = data.clientDateKey || portalDateKey;
+
+  const existingAttendance = [...(existing.attendance ?? [])];
+  let openIdx = existingAttendance.findIndex(
+    (a) =>
+      a.userId === context.userId && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
+  );
+  if (openIdx < 0) {
+    openIdx = existingAttendance.findIndex(
+      (a) => a.userId === context.userId && (a.date === todayKey || a.date === portalDateKey),
+    );
+  }
+
+  let updatedRecord: AttendanceRecord | null = null;
+  let computedHours = data.eodReport?.hours ?? 0;
+
+  if (openIdx >= 0 && existingAttendance[openIdx]?.punchIn) {
+    const prevRec = existingAttendance[openIdx]!;
+    const punchInMs = Date.parse(prevRec.punchIn!);
+    const rawHours = Number.isFinite(punchInMs)
+      ? Math.max(0.01, Math.round(((nowDate.getTime() - punchInMs) / 3_600_000) * 100) / 100)
+      : prevRec.hours || 0;
+    computedHours = rawHours;
+    updatedRecord = {
+      ...prevRec,
+      punchOut: prevRec.punchOut ?? nowIso,
+      hours: rawHours,
+      status: "present",
+    };
+    existingAttendance[openIdx] = updatedRecord;
+  }
+
+  const existingEodReports = [...(existing.eodReports ?? [])];
+  let savedEod: EodReport | null = null;
+  if (data.eodReport && (data.eodReport.worked.trim() || data.eodReport.completed.trim())) {
+    const targetDate = data.eodReport.date || updatedRecord?.date || todayKey;
+    const eodIdx = existingEodReports.findIndex(
+      (r) => r.userId === context.userId && r.date === targetDate,
+    );
+    savedEod = {
+      id:
+        (eodIdx >= 0 ? existingEodReports[eodIdx]?.id : undefined) ??
+        data.eodReport.id ??
+        cryptoMod.randomUUID().slice(0, 12),
+      userId: context.userId,
+      date: targetDate,
+      worked: data.eodReport.worked.trim(),
+      completed: data.eodReport.completed.trim(),
+      blockers: data.eodReport.blockers.trim(),
+      hours: data.eodReport.hours ?? computedHours,
+      taskIds: data.eodReport.taskIds ?? [],
+      submittedAt: nowIso,
+      status: "submitted",
+    };
+    if (eodIdx >= 0) {
+      existingEodReports[eodIdx] = savedEod;
+    } else {
+      existingEodReports.unshift(savedEod);
+    }
+  }
+
+  const auditLog: AuditLog = {
+    id: cryptoMod.randomUUID().slice(0, 12),
+    actorId: context.userId,
+    action: "punch_out_recorded",
+    detail: `Punched out at ${nowIso} (${computedHours}h logged)`,
+    at: nowIso,
+  };
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(publicUsers),
+    attendance: existingAttendance,
+    eodReports: existingEodReports,
+    audit: [auditLog, ...(existing.audit ?? [])].slice(0, 5000),
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({ id: PORTAL_STATE_ID, data: nextState })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: { data: nextState, updatedAt: new Date() },
+    });
+
+  try {
+    const { touchUserLastActive } = await import("./auth.server.ts");
+    await touchUserLastActive(context.userId, true);
+  } catch {
+    /* non-fatal */
+  }
+
+  try {
+    const { notifyLeadership, notifySuperAdminsOnPunchOutAndCheckDailyEod } =
+      await import("./portal-notifications.server.ts");
+    await notifySuperAdminsOnPunchOutAndCheckDailyEod({
+      prevAttendance: existing.attendance ?? [],
+      nextAttendance: existingAttendance,
+      prevEodReports: existing.eodReports ?? [],
+      nextEodReports: existingEodReports,
+      users: publicUsers,
+    });
+    if (savedEod) {
+      const actor = publicUsers.find((u) => u.id === context.userId) ?? {
+        id: context.userId,
+        fullName: context.userId,
+        email: "",
+        department: "Team",
+        designation: "Team Member",
+        role: context.role,
+      };
+      await notifyLeadership({
+        actorUser: actor,
+        eventType: "eod_submitted",
+        title: `EOD Report: ${actor.fullName}`,
+        message: `${actor.fullName} submitted today's EOD report`,
+        link: "/eod",
+        teamsText: `**${actor.fullName}** (${actor.department}) submitted today's EOD report (${savedEod.date})\n\n• **Worked On:** ${savedEod.worked || "—"}\n• **Completed:** ${savedEod.completed || "—"}`,
+      });
+    }
+  } catch (notifyErr) {
+    console.error("[SACE Notify] Punch-out alert dispatch failed:", notifyErr);
+  }
+
+  try {
+    const { publishToUsers } = await import("./realtime.server.ts");
+    const activeUsers = publicUsers.filter((u) => u.active);
+    const actor = activeUsers.find((u) => u.id === context.userId);
+    const targets = new Set<string>();
+    for (const u of activeUsers) {
+      if ((u.role === "super_admin" || u.role === "admin") && u.id !== context.userId) {
+        targets.add(u.id);
+      }
+    }
+    for (const mgrId of getUserReportingAdminIds(actor)) {
+      if (mgrId !== context.userId) targets.add(mgrId);
+    }
+    if (targets.size > 0) {
+      publishToUsers(Array.from(targets), "portal:updated", {
+        actorId: context.userId,
+        areas: savedEod ? ["attendance", "eod"] : ["attendance"],
+      });
+    }
+  } catch {
+    /* ignore realtime errors */
+  }
+
+  return {
+    ok: true as const,
+    success: true as const,
+    record: updatedRecord,
+    eodReport: savedEod,
+    activePunchIn: null,
   };
 }
 

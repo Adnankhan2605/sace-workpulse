@@ -1,10 +1,12 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { Clock, Download, Edit3, FilePenLine, Filter, Plus, UserCheck } from "lucide-react";
+import { CalendarRange, Download, Edit3, Plus, X } from "lucide-react";
+import { toast } from "sonner";
 import { AppShell, EmptyState, Initials, PageHeader } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -18,7 +20,9 @@ import {
   EOD_PERIODS,
   downloadEodPdf,
   eodPeriodLabel,
+  filterEodByDateRange,
   filterEodByPeriod,
+  formatCustomDateRangeLabel,
   periodRangeLabel,
   type EodPeriod,
 } from "@/lib/eod";
@@ -56,6 +60,8 @@ function EodPage() {
   const canEditEod = canEditModule("eod");
   const [period, setPeriod] = React.useState<EodPeriod>("all");
   const [personId, setPersonId] = React.useState<string>(isAdmin ? "all" : (me?.id ?? "all"));
+  const [fromDate, setFromDate] = React.useState<string>("");
+  const [toDate, setToDate] = React.useState<string>("");
   const [writeDialogOpen, setWriteDialogOpen] = React.useState(false);
   const [editingReport, setEditingReport] = React.useState<EodReport | null>(null);
 
@@ -73,8 +79,24 @@ function EodPage() {
   const inScope = state.eodReports.filter(
     (r) => scopeIds.includes(r.userId) && (personId === "all" || r.userId === personId),
   );
-  const reports = filterEodByPeriod(inScope, period);
-  const range = periodRangeLabel(period);
+
+  const hasCustomDates = Boolean(fromDate.trim() || toDate.trim());
+  const isInvalidDateRange = Boolean(fromDate && toDate && fromDate > toDate);
+
+  // When a custom From/To date range is selected, filter inclusively across inScope records;
+  // otherwise apply the quick period filter.
+  const reports = isInvalidDateRange
+    ? []
+    : hasCustomDates
+      ? filterEodByDateRange(
+          period === "all" ? inScope : filterEodByPeriod(inScope, period),
+          fromDate,
+          toDate,
+        )
+      : filterEodByPeriod(inScope, period);
+
+  const customRangeText = formatCustomDateRangeLabel(fromDate, toDate);
+  const range = customRangeText ?? periodRangeLabel(period);
 
   const personName =
     personId === "all"
@@ -84,6 +106,24 @@ function EodPage() {
   // Aggregate metrics
   const totalHours = reports.reduce((acc, r) => acc + (r.hours || 0), 0);
   const uniqueContributors = new Set(reports.map((r) => r.userId)).size;
+
+  const handleDownloadPdf = () => {
+    if (isInvalidDateRange) {
+      toast.error("Invalid date range: 'From Date' must be on or before 'To Date'.");
+      return;
+    }
+    const headerPeriod = customRangeText
+      ? `Custom Range (${customRangeText})`
+      : eodPeriodLabel(period);
+    downloadEodPdf({
+      title: `${headerPeriod} EOD — ${personName}`,
+      subtitle: `${range} · ${reports.length} report${reports.length === 1 ? "" : "s"}`,
+      reports,
+      users: state.users,
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+    });
+  };
 
   return (
     <>
@@ -108,14 +148,8 @@ function EodPage() {
             <Button
               size="sm"
               variant="outline"
-              onClick={() =>
-                downloadEodPdf({
-                  title: `${eodPeriodLabel(period)} EOD — ${personName}`,
-                  subtitle: `${range} · ${reports.length} report${reports.length === 1 ? "" : "s"}`,
-                  reports,
-                  users: state.users,
-                })
-              }
+              disabled={isInvalidDateRange}
+              onClick={handleDownloadPdf}
             >
               <Download className="h-4 w-4" /> Download PDF
             </Button>
@@ -149,9 +183,14 @@ function EodPage() {
         </div>
       </div>
 
-      <div className="mb-5 flex flex-wrap items-center gap-3">
-        <Select value={period} onValueChange={(v) => setPeriod(v as EodPeriod)}>
-          <SelectTrigger className="w-44">
+      <div className="mb-5 flex flex-wrap items-center gap-3 rounded-2xl border border-border/80 bg-card/60 p-3.5">
+        <Select
+          value={period}
+          onValueChange={(v) => {
+            setPeriod(v as EodPeriod);
+          }}
+        >
+          <SelectTrigger className="w-44 h-9 text-xs">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -164,7 +203,7 @@ function EodPage() {
         </Select>
         {isAdmin && (
           <Select value={personId} onValueChange={setPersonId}>
-            <SelectTrigger className="w-56">
+            <SelectTrigger className="w-56 h-9 text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -177,15 +216,77 @@ function EodPage() {
             </SelectContent>
           </Select>
         )}
+
+        {/* Custom From – To Date Range Pickers */}
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-background/80 px-2.5 py-1.5">
+          <CalendarRange className="h-3.5 w-3.5 text-primary shrink-0" />
+          <label
+            htmlFor="eod-from-date"
+            className="text-[11px] font-semibold text-muted-foreground"
+          >
+            From:
+          </label>
+          <Input
+            id="eod-from-date"
+            type="date"
+            value={fromDate}
+            max={toDate || undefined}
+            onChange={(e) => setFromDate(e.target.value)}
+            className="h-7 w-36 text-xs px-2"
+            aria-label="From Date"
+          />
+          <label htmlFor="eod-to-date" className="text-[11px] font-semibold text-muted-foreground">
+            To:
+          </label>
+          <Input
+            id="eod-to-date"
+            type="date"
+            value={toDate}
+            min={fromDate || undefined}
+            onChange={(e) => setToDate(e.target.value)}
+            className="h-7 w-36 text-xs px-2"
+            aria-label="To Date"
+          />
+          {hasCustomDates && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setFromDate("");
+                setToDate("");
+              }}
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground gap-1"
+              title="Clear custom date range"
+            >
+              <X className="h-3 w-3" /> Clear
+            </Button>
+          )}
+        </div>
+
         <span className="self-center text-xs font-medium text-muted-foreground bg-muted/60 px-2.5 py-1 rounded-md">
           {range}
         </span>
       </div>
 
+      {isInvalidDateRange && (
+        <div
+          role="alert"
+          className="mb-5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs font-medium text-destructive"
+        >
+          Invalid date range: <strong>From Date ({fromDate})</strong> cannot be later than{" "}
+          <strong>To Date ({toDate})</strong>. Please select a valid date range.
+        </div>
+      )}
+
       {reports.length === 0 ? (
         <EmptyState
           title="No EOD reports found for this filter"
-          hint="Try selecting 'All Reports' or click '+ Write report' to create a report for today or any previous date."
+          hint={
+            hasCustomDates
+              ? "No EOD records match the selected From–To date range. Try adjusting or clearing the date filter."
+              : "Try selecting 'All Reports' or click '+ Write report' to create a report for today or any previous date."
+          }
         />
       ) : (
         <div className="space-y-4">

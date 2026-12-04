@@ -90,7 +90,7 @@ export function verifyLeaveEmailActionToken(
 }
 
 export type LeadershipEventType =
-  "punch_in" | "punch_out" | "task_submitted" | "eod_submitted" | "auto_logout";
+  "punch_in" | "punch_out" | "task_created" | "task_submitted" | "eod_submitted" | "auto_logout";
 
 export function formatShiftDurationLabel(
   punchInIso: string | null | undefined,
@@ -209,6 +209,7 @@ export async function notifyLeadership(params: {
       href: params.link,
       read: false,
       at: nowIso,
+      eventType: params.eventType,
     }));
 
     if (createdNotifications.length > 0 && params.persistInPortalState !== false) {

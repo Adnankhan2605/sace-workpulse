@@ -5,6 +5,7 @@ import { Card, CardContent } from "@/components/ui/card";
 
 const TONES: Record<string, string> = {
   present: "bg-success/12 text-success border-success/25",
+  late: "bg-warning/15 text-warning border-warning/30",
   approved: "bg-success/12 text-success border-success/25",
   completed: "bg-success/12 text-success border-success/25",
   casual_leave: "bg-brand-purple/12 text-brand-purple border-brand-purple/25",

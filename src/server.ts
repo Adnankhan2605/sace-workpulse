@@ -106,7 +106,7 @@ function withSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
-  headers.set("Permissions-Policy", "camera=(), microphone=(self), geolocation=(self)");
+  headers.set("Permissions-Policy", "camera=(), microphone=*, geolocation=*");
   if (process.env["NODE_ENV"] === "production") {
     headers.set("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
   }
@@ -937,7 +937,11 @@ async function handleProfileApi(request: Request): Promise<Response | null> {
 
 async function handleAttendanceStatusApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/attendance/status" && url.pathname !== "/api/attendance/punch-in") {
+  if (
+    url.pathname !== "/api/attendance/status" &&
+    url.pathname !== "/api/attendance/punch-in" &&
+    url.pathname !== "/api/attendance/punch-out"
+  ) {
     return null;
   }
 
@@ -992,14 +996,26 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
     }
   }
 
+  if (url.pathname === "/api/attendance/punch-out") {
+    if (request.method !== "POST") {
+      return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+    }
+    try {
+      const payload = await request.json().catch(() => ({}));
+      const { punchOutForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await punchOutForAuth({ userId: auth.userId, role: auth.role }, payload);
+      return json(result, 200);
+    } catch (err) {
+      console.error("[Attendance Punch-Out API Error]", err);
+      const message = err instanceof Error ? err.message : "Failed to record punch-out.";
+      const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+      return json({ ok: false, success: false, error: message }, status);
+    }
+  }
+
   if (request.method !== "GET") {
     return json({ ok: false, error: "Method not allowed." }, 405);
   }
-
-  const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
-  await runAutoLogoutSweep().catch((sweepErr) => {
-    console.error("[Attendance Status Sweep Error]", sweepErr);
-  });
 
   const [, attendanceStatus] = await Promise.all([
     touchUserLastActive(auth.userId),
@@ -1678,10 +1694,6 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       if (!auth) {
         return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
       }
-      const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
-      await runAutoLogoutSweep().catch(() => {
-        /* ignore non-fatal sweep error */
-      });
       const { getEffectivePermissionsForUser } = await import("./lib/permissions.server.ts");
       const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
         touchUserLastActive(auth.userId),
@@ -1844,10 +1856,6 @@ async function handlePortalStateApi(request: Request): Promise<Response | null> 
   }
 
   try {
-    const { runAutoLogoutSweep } = await import("./lib/auto-logout.server.ts");
-    await runAutoLogoutSweep().catch((sweepErr) => {
-      console.error("[Portal State Sweep Error]", sweepErr);
-    });
     const { loadScopedPortalStateForAuth } = await import("./lib/portal-state.server.ts");
     const result = await loadScopedPortalStateForAuth({ userId: auth.userId, role: auth.role });
     return json(result, 200);

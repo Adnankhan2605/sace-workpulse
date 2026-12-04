@@ -63,16 +63,51 @@ export function periodRangeLabel(period: EodPeriod, ref = new Date()): string {
   return period === "daily" ? fmt(ref) : `${fmt(from)} – ${fmt(ref)}`;
 }
 
+export function filterEodByDateRange(
+  reports: EodReport[],
+  fromDate?: string,
+  toDate?: string,
+): EodReport[] {
+  const cleanFrom = (fromDate ?? "").trim();
+  const cleanTo = (toDate ?? "").trim();
+  if (!cleanFrom && !cleanTo) {
+    return [...reports].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  }
+  return reports
+    .filter((r) => {
+      const recordDate = (r.date ?? "").slice(0, 10);
+      if (cleanFrom && recordDate < cleanFrom) return false;
+      if (cleanTo && recordDate > cleanTo) return false;
+      return true;
+    })
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+}
+
+export function formatCustomDateRangeLabel(fromDate?: string, toDate?: string): string | null {
+  const cleanFrom = (fromDate ?? "").trim();
+  const cleanTo = (toDate ?? "").trim();
+  if (!cleanFrom && !cleanTo) return null;
+  if (cleanFrom && cleanTo) {
+    return cleanFrom === cleanTo ? `Date: ${cleanFrom}` : `From ${cleanFrom} to ${cleanTo}`;
+  }
+  if (cleanFrom) return `From ${cleanFrom} onwards`;
+  return `Up to ${cleanTo}`;
+}
+
 export function downloadEodPdf({
   title,
   subtitle,
   reports,
   users,
+  fromDate,
+  toDate,
 }: {
   title: string;
   subtitle: string;
   reports: EodReport[];
   users: User[];
+  fromDate?: string;
+  toDate?: string;
 }) {
   const doc = new jsPDF({ unit: "pt", format: "a4" });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -94,9 +129,25 @@ export function downloadEodPdf({
     }
   };
 
+  const cleanFrom = (fromDate ?? "").trim();
+  const cleanTo = (toDate ?? "").trim();
+  const customRangeLabel = formatCustomDateRangeLabel(cleanFrom, cleanTo);
+  const totalHours =
+    Math.round(reports.reduce((sum, r) => sum + (Number(r.hours) || 0), 0) * 10) / 10;
+
   line("SACE Portal — EOD Reports", 16, "bold", 22);
   line(title, 12, "bold", 18);
-  line(subtitle, 9, "normal", 22);
+  line(subtitle, 9, "normal", 16);
+  if (customRangeLabel) {
+    line(
+      `Selected Date Range: ${customRangeLabel} · Total Records: ${reports.length} · Total Hours: ${totalHours}h`,
+      9.5,
+      "bold",
+      20,
+    );
+  } else {
+    line(`Total Records: ${reports.length} · Total Hours: ${totalHours}h`, 9, "normal", 20);
+  }
 
   if (reports.length === 0) {
     line("No EOD reports found for this period.", 10);
@@ -116,5 +167,13 @@ export function downloadEodPdf({
     }
   }
 
-  doc.save(`${title.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.pdf`);
+  const baseSlug = title
+    .replace(/[^a-z0-9]+/gi, "-")
+    .replace(/^-|-$/g, "")
+    .toLowerCase();
+  const rangeSlug =
+    cleanFrom || cleanTo
+      ? `-${cleanFrom ? `from-${cleanFrom}` : ""}${cleanFrom && cleanTo ? "-" : ""}${cleanTo ? `to-${cleanTo}` : ""}`
+      : "";
+  doc.save(`${baseSlug}${rangeSlug}.pdf`);
 }

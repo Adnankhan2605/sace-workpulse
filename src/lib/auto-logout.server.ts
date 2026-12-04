@@ -152,22 +152,37 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
       if (!att || !att.punchIn || att.punchOut || att.status === "week_off") {
         continue;
       }
+      if (typeof att.punchIn !== "string" || !att.punchIn.includes("T")) {
+        continue;
+      }
       const emp = userById.get(att.userId);
       if (!emp || !emp.active) continue;
+
+      const punchInMs = new Date(att.punchIn).getTime();
+      if (!Number.isFinite(punchInMs)) continue;
 
       const schedule = computeAutoLogoutSchedule(att.punchIn, config, emp, att.requiredLogoutAt);
       if (!schedule) continue;
 
       const deadlineMs = new Date(schedule.autoLogoutAt).getTime();
-      // Strictly never auto-logout before full shift hours + configured grace time
-      if (!Number.isFinite(deadlineMs) || nowMs < deadlineMs) {
+      const minRequiredElapsedMs =
+        (Math.max(540, schedule.shiftDurationMinutes) + schedule.graceMinutes) * 60_000;
+      const elapsedMs = nowMs - punchInMs;
+
+      // Strictly never auto-logout before full 9h+ shift hours + configured grace time
+      if (
+        !Number.isFinite(deadlineMs) ||
+        nowMs < deadlineMs ||
+        elapsedMs < minRequiredElapsedMs ||
+        elapsedMs > 36 * 3_600_000
+      ) {
         continue;
       }
 
-      const punchInMs = new Date(att.punchIn).getTime();
-      const totalHours = Number.isFinite(punchInMs)
-        ? Math.max(0, Math.round(((deadlineMs - punchInMs) / 3_600_000) * 100) / 100)
-        : 0;
+      const totalHours = Math.max(
+        0,
+        Math.round(((deadlineMs - punchInMs) / 3_600_000) * 100) / 100,
+      );
 
       const closedRecord: AttendanceRecord = {
         ...att,

@@ -1540,9 +1540,10 @@ function NewTaskDialog({
   teamMembers: User[];
   canAssignOthers: boolean;
 }) {
-  const { me, update, log, notify } = useApp();
+  const { me, createTask, log, notify } = useApp();
   const isMonitorOnlyTarget = (u: User) => isMonitorOnlyForViewer(u, me);
   const [open, setOpen] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
   const [form, setForm] = React.useState({
     title: "",
     description: "",
@@ -1735,8 +1736,8 @@ function NewTaskDialog({
           </div>
           <Button
             className="w-full mt-2"
-            disabled={!form.title.trim()}
-            onClick={() => {
+            disabled={!form.title.trim() || saving}
+            onClick={async () => {
               const resolvedAssigneeId =
                 canAssignOthers && form.assigneeId ? form.assigneeId : me!.id;
               const targetUser = teamMembers.find((u) => u.id === resolvedAssigneeId);
@@ -1746,39 +1747,48 @@ function NewTaskDialog({
                 );
                 return;
               }
-              update((d) => {
-                d.tasks.unshift({
-                  id: newId(),
-                  title: form.title.trim(),
-                  description: form.description,
-                  assigneeId: resolvedAssigneeId,
-                  assignedById: me!.id,
-                  priority: form.priority,
-                  status: "assigned",
-                  cadence: form.cadence,
-                  startDate: dateKey(new Date()),
-                  dueDate: form.dueDate,
-                  plannedDate: form.dueDate,
-                  requiredProof: form.requiredProof,
-                  proofs: [],
-                  comments: [],
-                });
-              });
-              if (resolvedAssigneeId !== me!.id) {
-                notify(
-                  resolvedAssigneeId,
-                  "New Task Assigned",
-                  `${me?.fullName} assigned you: "${form.title.trim()}"`,
-                  "/tasks",
-                );
+              const newTask: Task = {
+                id: newId(),
+                title: form.title.trim(),
+                description: form.description,
+                assigneeId: resolvedAssigneeId,
+                assignedById: me!.id,
+                priority: form.priority,
+                status: "assigned",
+                cadence: form.cadence,
+                startDate: dateKey(new Date()),
+                dueDate: form.dueDate,
+                plannedDate: form.dueDate,
+                requiredProof: form.requiredProof,
+                proofs: [],
+                comments: [],
+              };
+
+              setSaving(true);
+              try {
+                const res = await createTask(newTask);
+                if (!res.ok) {
+                  toast.error(res.error || "Unable to save task to database. Please try again.");
+                  return;
+                }
+                if (resolvedAssigneeId !== me!.id) {
+                  notify(
+                    resolvedAssigneeId,
+                    "New Task Assigned",
+                    `${me?.fullName} assigned you: "${form.title.trim()}"`,
+                    "/tasks",
+                  );
+                }
+                log("Task created", form.title.trim());
+                toast.success("Task added to plan");
+                setOpen(false);
+                setForm({ ...form, title: "", description: "" });
+              } finally {
+                setSaving(false);
               }
-              log("Task created", form.title.trim());
-              toast.success("Task added to plan");
-              setOpen(false);
-              setForm({ ...form, title: "", description: "" });
             }}
           >
-            Save task
+            {saving ? "Saving task…" : "Save task"}
           </Button>
         </div>
       </DialogContent>

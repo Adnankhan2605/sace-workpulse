@@ -11,7 +11,7 @@ import {
 } from "./permissions.ts";
 import { checkRateLimit, getClientIpFromRequest } from "./rate-limit.server.ts";
 import { PASSWORD_POLICY_ERROR, isStrongPassword } from "./security.ts";
-import { DEFAULT_ADMIN_PERMS, createEmptyPortalState } from "./seed.ts";
+import { DEFAULT_ADMIN_PERMS, createEmptyPortalState, dateKey } from "./seed.ts";
 import { formatDateKeyInZone, resolvePortalTimeZone } from "./geofence.ts";
 import type {
   ActivePunchIn,
@@ -682,6 +682,8 @@ export async function initializeDatabaseOnStartup(): Promise<void> {
   await ensureSessionSecretLoaded();
 }
 
+export const ensureSeededAndMigrated = initializeDatabaseOnStartup;
+
 export async function getAdminPermsFromState(): Promise<Perm[]> {
   const rows = await db
     .select({ data: schema.portalState.data })
@@ -785,16 +787,20 @@ export async function getAttendanceStatusForUser(
     const todayLocal = dateKey(new Date());
 
     const userRecords = attendance.filter((rec) => rec && rec.userId === userId);
-    const todayRecord =
-      userRecords.find((rec) => rec.date === todayLocal || rec.date === todayInPortalTz) ?? null;
+    const todayOpenRecord =
+      userRecords.find(
+        (rec) =>
+          (rec.date === todayLocal || rec.date === todayInPortalTz) &&
+          Boolean(rec.punchIn) &&
+          !rec.punchOut &&
+          rec.status !== "week_off",
+      ) ?? null;
+    const todayAnyRecord =
+      todayOpenRecord ??
+      userRecords.find((rec) => rec.date === todayLocal || rec.date === todayInPortalTz) ??
+      null;
 
-    let openRec: AttendanceRecord | null =
-      todayRecord &&
-      todayRecord.punchIn &&
-      !todayRecord.punchOut &&
-      todayRecord.status !== "week_off"
-        ? todayRecord
-        : null;
+    let openRec: AttendanceRecord | null = todayOpenRecord;
 
     if (!openRec) {
       const openCandidates = userRecords
@@ -804,7 +810,7 @@ export async function getAttendanceStatusForUser(
     }
 
     if (!openRec || !openRec.punchIn) {
-      return { activePunchIn: null, todayRecord };
+      return { activePunchIn: null, todayRecord: todayAnyRecord };
     }
 
     const punchInMs = new Date(openRec.punchIn).getTime();
@@ -834,7 +840,7 @@ export async function getAttendanceStatusForUser(
       record: openRec,
     };
 
-    return { activePunchIn, todayRecord: todayRecord ?? openRec };
+    return { activePunchIn, todayRecord: todayAnyRecord ?? openRec };
   } catch (err) {
     console.warn("[SACE Auth] getAttendanceStatusForUser failed:", err);
     return { activePunchIn: null, todayRecord: null };

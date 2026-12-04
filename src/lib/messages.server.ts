@@ -279,6 +279,8 @@ export async function listConversationsAndMessagesForUser(
   return { conversations: scopedConvs, messages: scopedMsgs };
 }
 
+export const loadChatForUser = listConversationsAndMessagesForUser;
+
 export async function sendMessageRecord(
   caller: CallerContext,
   rawInput: unknown,

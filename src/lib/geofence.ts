@@ -387,15 +387,17 @@ export function computeAutoLogoutSchedule(
   userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null },
   requiredLogoutAt?: string | null,
 ): AutoLogoutSchedule | null {
-  if (!punchInIso) return null;
+  if (!punchInIso || typeof punchInIso !== "string" || !punchInIso.includes("T")) return null;
   const punchInMs = new Date(punchInIso).getTime();
   if (Number.isNaN(punchInMs)) return null;
 
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
-  const shiftDurationMinutes = getShiftDurationMinutes(
+  const configuredMinutes = getShiftDurationMinutes(
     userShift?.shiftStartTime || cfg.shiftStartTime,
     userShift?.shiftEndTime || cfg.shiftEndTime,
   );
+  // Enforce a minimum 9-hour (540-minute) full shift before auto-logout can ever trigger
+  const shiftDurationMinutes = Math.max(540, configuredMinutes);
   const shiftEndFromPunchMs = punchInMs + shiftDurationMinutes * 60_000;
   const reqMs = requiredLogoutAt ? new Date(requiredLogoutAt).getTime() : 0;
   const shiftCompleteMs = Math.max(shiftEndFromPunchMs, Number.isFinite(reqMs) ? reqMs : 0);
