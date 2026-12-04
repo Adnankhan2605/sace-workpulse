@@ -273,8 +273,9 @@ export async function getOwnerAnalyticsRecord(
   const todayStr = dateKey(now);
 
   // Guard all portal arrays against null/undefined
+  const { loadAuthoritativeTasksFromPostgres } = await import("./portal-state.server.ts");
   const rawAttendance = Array.isArray(portalState.attendance) ? portalState.attendance : [];
-  const rawTasks = Array.isArray(portalState.tasks) ? portalState.tasks : [];
+  const rawTasks = await loadAuthoritativeTasksFromPostgres(portalState.tasks);
   const rawEods = Array.isArray(portalState.eodReports) ? portalState.eodReports : [];
   const rawLeaves = Array.isArray(portalState.leaves) ? portalState.leaves : [];
   const rawBattalions = Array.isArray(portalState.battalions) ? portalState.battalions : [];

@@ -74,8 +74,9 @@ export const TaskItemSchema = z
     id: z.string().min(1).max(128),
     title: z.string().min(1).max(500),
     description: z.string().max(10_000).optional().default(""),
-    assigneeId: z.string().min(1).max(128),
-    assignedById: z.string().min(1).max(128),
+    assigneeId: z.string().max(128).optional().default(""),
+    assignedById: z.string().max(128).optional().default(""),
+    creatorId: z.string().max(128).optional(),
     priority: z.enum(["low", "medium", "high", "urgent"]).catch("medium"),
     status: z
       .enum([
@@ -113,6 +114,208 @@ export const TaskItemSchema = z
     plannedDate: z.string().max(64).nullable().optional(),
   })
   .passthrough();
+
+export function pgRowToTask(row: {
+  id: string;
+  title: string;
+  description: string;
+  assigneeId: string;
+  assignedById: string;
+  priority: string;
+  status: string;
+  cadence: string;
+  startDate: string;
+  dueDate: string;
+  requiredProof: string;
+  proofs: unknown;
+  comments: unknown;
+  completedAt: string | null;
+  weeklyAction: string | null;
+  plannedDate: string | null;
+}): Task {
+  const validPriority =
+    row.priority === "low" ||
+    row.priority === "medium" ||
+    row.priority === "high" ||
+    row.priority === "urgent"
+      ? row.priority
+      : "medium";
+  const validStatus =
+    row.status === "assigned" ||
+    row.status === "in_progress" ||
+    row.status === "submitted" ||
+    row.status === "revision_requested" ||
+    row.status === "rejected" ||
+    row.status === "approved" ||
+    row.status === "completed"
+      ? row.status
+      : "assigned";
+  const validCadence =
+    row.cadence === "today" ||
+    row.cadence === "weekly" ||
+    row.cadence === "monthly" ||
+    row.cadence === "quarterly"
+      ? row.cadence
+      : "today";
+  const validProof =
+    row.requiredProof === "image" ||
+    row.requiredProof === "file" ||
+    row.requiredProof === "link" ||
+    row.requiredProof === "any"
+      ? row.requiredProof
+      : "any";
+  const validWeeklyAction =
+    row.weeklyAction === "done" || row.weeklyAction === "resumed" || row.weeklyAction === "rework"
+      ? row.weeklyAction
+      : null;
+
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description ?? "",
+    assigneeId: row.assigneeId,
+    assignedById: row.assignedById,
+    priority: validPriority,
+    status: validStatus,
+    cadence: validCadence,
+    startDate: row.startDate || row.dueDate || "",
+    dueDate: row.dueDate,
+    requiredProof: validProof,
+    proofs: Array.isArray(row.proofs) ? (row.proofs as Task["proofs"]) : [],
+    comments: Array.isArray(row.comments) ? (row.comments as Task["comments"]) : [],
+    ...(row.completedAt ? { completedAt: row.completedAt } : {}),
+    ...(validWeeklyAction ? { weeklyAction: validWeeklyAction } : {}),
+    plannedDate: row.plannedDate ?? row.dueDate,
+  };
+}
+
+export function taskToPgValues(task: Task) {
+  const due = (task.dueDate || task.startDate || new Date().toISOString().slice(0, 10)).trim();
+  const start = (task.startDate || due).trim();
+  return {
+    id: String(task.id).trim(),
+    title: String(task.title).trim(),
+    description: typeof task.description === "string" ? task.description : "",
+    assigneeId: String(task.assigneeId).trim(),
+    assignedById: String(task.assignedById).trim(),
+    priority: task.priority || "medium",
+    status: task.status || "assigned",
+    cadence: task.cadence || "today",
+    startDate: start,
+    dueDate: due,
+    requiredProof: task.requiredProof || "any",
+    proofs: Array.isArray(task.proofs) ? task.proofs : [],
+    comments: Array.isArray(task.comments) ? task.comments : [],
+    completedAt: task.completedAt ?? null,
+    weeklyAction: task.weeklyAction ?? null,
+    plannedDate: task.plannedDate ?? due,
+  };
+}
+
+export async function upsertTasksToPostgresTable(tasksToSave: Task[]): Promise<void> {
+  if (!Array.isArray(tasksToSave) || tasksToSave.length === 0) return;
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  for (const t of tasksToSave) {
+    if (!t || typeof t.id !== "string" || !t.id.trim() || !t.title?.trim()) continue;
+    const vals = taskToPgValues(t);
+    await db
+      .insert(schema.tasks)
+      .values(vals)
+      .onConflictDoUpdate({
+        target: schema.tasks.id,
+        set: {
+          title: vals.title,
+          description: vals.description,
+          assigneeId: vals.assigneeId,
+          assignedById: vals.assignedById,
+          priority: vals.priority,
+          status: vals.status,
+          cadence: vals.cadence,
+          startDate: vals.startDate,
+          dueDate: vals.dueDate,
+          requiredProof: vals.requiredProof,
+          proofs: vals.proofs,
+          comments: vals.comments,
+          completedAt: vals.completedAt,
+          weeklyAction: vals.weeklyAction,
+          plannedDate: vals.plannedDate,
+        },
+      });
+  }
+}
+
+export async function loadAuthoritativeTasksFromPostgres(
+  legacyPortalStateTasks?: Task[] | null,
+): Promise<Task[]> {
+  const { desc } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+
+  const pgRows = await db.select().from(schema.tasks).orderBy(desc(schema.tasks.createdAt));
+  const pgTasks = pgRows.map(pgRowToTask);
+  const pgIdSet = new Set(pgTasks.map((t) => t.id));
+
+  const missingLegacy: Task[] = [];
+  if (Array.isArray(legacyPortalStateTasks)) {
+    for (const legacyTask of legacyPortalStateTasks) {
+      if (
+        legacyTask &&
+        typeof legacyTask.id === "string" &&
+        legacyTask.id.trim() &&
+        typeof legacyTask.title === "string" &&
+        legacyTask.title.trim() &&
+        !pgIdSet.has(legacyTask.id)
+      ) {
+        pgIdSet.add(legacyTask.id);
+        missingLegacy.push(legacyTask);
+      }
+    }
+  }
+
+  if (missingLegacy.length > 0) {
+    try {
+      for (const legacyTask of missingLegacy) {
+        const vals = taskToPgValues(legacyTask);
+        await db.insert(schema.tasks).values(vals).onConflictDoNothing({ target: schema.tasks.id });
+      }
+    } catch (backfillErr) {
+      console.error(
+        "[Workpulse Tasks] Legacy backfill into PostgreSQL tasks table error:",
+        backfillErr,
+      );
+    }
+    return [...pgTasks, ...missingLegacy];
+  }
+
+  return pgTasks;
+}
+
+export async function migratePortalTasksToTable(): Promise<void> {
+  try {
+    const { eq } = await import("drizzle-orm");
+    const { db } = await import("../db/index.ts");
+    const schema = await import("../db/schema.ts");
+
+    const stateRows = await db
+      .select({ data: schema.portalState.data })
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1);
+
+    const current = stateRows[0]?.data as Partial<AppState> | undefined;
+    const legacyTasks = Array.isArray(current?.tasks) ? current.tasks : [];
+    if (legacyTasks.length === 0) return;
+
+    for (const t of legacyTasks) {
+      if (!t || typeof t.id !== "string" || !t.id.trim() || !t.title?.trim()) continue;
+      const vals = taskToPgValues(t);
+      await db.insert(schema.tasks).values(vals).onConflictDoNothing({ target: schema.tasks.id });
+    }
+  } catch (err) {
+    console.error("[Workpulse Tasks] Startup migration to PostgreSQL tasks table failed:", err);
+  }
+}
 
 export const SaveStateSchema = z.object({
   state: z.object({
@@ -386,14 +589,18 @@ export async function loadScopedPortalStateForAuth(context: {
   const rawState: AppState =
     (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
   const publicUsers = userRows.map(toPublicUser);
+  const authoritativeTasks = await loadAuthoritativeTasksFromPostgres(rawState.tasks);
 
-  const mergedRawState: AppState = pgChat
-    ? {
-        ...rawState,
-        conversations: pgChat.conversations,
-        messages: pgChat.messages,
-      }
-    : rawState;
+  const mergedRawState: AppState = {
+    ...rawState,
+    tasks: authoritativeTasks,
+    ...(pgChat
+      ? {
+          conversations: pgChat.conversations,
+          messages: pgChat.messages,
+        }
+      : {}),
+  };
 
   return {
     ok: true as const,
@@ -414,9 +621,12 @@ export async function saveScopedPortalStateForAuth(
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
-  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { initializeDatabaseOnStartup, stripCredentialsFromUsers, toPublicUser } =
+    await import("./auth.server.ts");
   const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
   const { createEmptyPortalState } = await import("./seed.ts");
+
+  await initializeDatabaseOnStartup();
 
   const [stateRows, userRows, perms] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
@@ -424,7 +634,12 @@ export async function saveScopedPortalStateForAuth(
     getEffectivePermissionsForUser(context.userId, context.role),
   ]);
 
-  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const rawExisting = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const authoritativeExistingTasks = await loadAuthoritativeTasksFromPostgres(rawExisting.tasks);
+  const existing: AppState = {
+    ...rawExisting,
+    tasks: authoritativeExistingTasks,
+  };
   const publicUsers = userRows.map(toPublicUser);
   const isSuperAdmin = context.role === "super_admin";
   const isAdmin = context.role === "admin";
@@ -533,27 +748,47 @@ export async function saveScopedPortalStateForAuth(
     }
   }
 
-  // 2. Tasks: preserve existing tasks when missing from stale or team-scoped snapshots
+  // 2. Tasks: authoritative in PostgreSQL schema.tasks table; preserve all existing tasks
+  // and upsert any modified or new tasks directly into schema.tasks via Drizzle ORM.
   const incomingTaskMap = new Map(incoming.tasks.map((t) => [t.id, t]));
   const mergedTasks: Task[] = [];
+  const tasksToUpsertInPg: Task[] = [];
   const handledTaskIds = new Set<string>();
 
   for (const prevT of existing.tasks ?? []) {
     const nextT = incomingTaskMap.get(prevT.id);
     handledTaskIds.add(prevT.id);
     if (isPrivileged) {
-      mergedTasks.push(nextT ? (nextT as Task) : prevT);
+      if (nextT) {
+        const normalizedNext: Task = {
+          ...prevT,
+          ...(nextT as Task),
+          assigneeId: nextT.assigneeId || prevT.assigneeId,
+          assignedById: nextT.assignedById || prevT.assignedById,
+        };
+        mergedTasks.push(normalizedNext);
+        if (JSON.stringify(prevT) !== JSON.stringify(normalizedNext)) {
+          tasksToUpsertInPg.push(normalizedNext);
+        }
+      } else {
+        mergedTasks.push(prevT);
+      }
     } else if (prevT.assigneeId === callerId || prevT.assignedById === callerId) {
       if (nextT) {
         const forbiddenSelfReview =
           (nextT.status === "approved" || nextT.status === "rejected") &&
           prevT.status !== nextT.status;
-        mergedTasks.push({
+        const normalizedNext: Task = {
+          ...prevT,
           ...(nextT as Task),
           assigneeId: prevT.assigneeId,
           assignedById: prevT.assignedById,
           status: forbiddenSelfReview ? prevT.status : nextT.status,
-        });
+        };
+        mergedTasks.push(normalizedNext);
+        if (JSON.stringify(prevT) !== JSON.stringify(normalizedNext)) {
+          tasksToUpsertInPg.push(normalizedNext);
+        }
       } else {
         mergedTasks.push(prevT);
       }
@@ -563,18 +798,27 @@ export async function saveScopedPortalStateForAuth(
   }
   for (const nextT of incoming.tasks) {
     if (!handledTaskIds.has(nextT.id)) {
-      if (isPrivileged || nextT.assigneeId === callerId || nextT.assignedById === callerId) {
-        mergedTasks.push({
+      const nextAssignedBy =
+        nextT.assignedById || (nextT as { creatorId?: string }).creatorId || callerId;
+      const nextAssignee = nextT.assigneeId || callerId;
+      if (isPrivileged || nextAssignee === callerId || nextAssignedBy === callerId) {
+        const createdTask: Task = {
           ...(nextT as Task),
-          assigneeId: isPrivileged ? nextT.assigneeId : callerId,
-          assignedById: isPrivileged ? nextT.assignedById : callerId,
+          assigneeId: isPrivileged ? nextAssignee : callerId,
+          assignedById: isPrivileged ? nextAssignedBy : callerId,
           status:
             !isPrivileged && (nextT.status === "approved" || nextT.status === "rejected")
               ? "assigned"
               : nextT.status,
-        });
+        };
+        mergedTasks.push(createdTask);
+        tasksToUpsertInPg.push(createdTask);
       }
     }
+  }
+
+  if (tasksToUpsertInPg.length > 0) {
+    await upsertTasksToPostgresTable(tasksToUpsertInPg);
   }
 
   // 3. Leaves
@@ -1075,11 +1319,63 @@ export async function saveScopedPortalStateForAuth(
 }
 
 export async function listTasksForAuth(context: { userId: string; role: User["role"] }) {
-  const scoped = await loadScopedPortalStateForAuth(context);
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup, toPublicUser } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const [stateRows, userRows, perms] = await Promise.all([
+    db
+      .select({ data: schema.portalState.data })
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1),
+    db.select().from(schema.users),
+    getEffectivePermissionsForUser(context.userId, context.role),
+  ]);
+
+  if (context.role !== "super_admin" && !perms.tasks.view) {
+    return {
+      ok: true as const,
+      success: true as const,
+      tasks: [] as Task[],
+    };
+  }
+
+  const legacyTasks = (stateRows[0]?.data as Partial<AppState> | undefined)?.tasks;
+  const allTasks = await loadAuthoritativeTasksFromPostgres(legacyTasks);
+  const allUsers = userRows.map(toPublicUser);
+
+  const isSuperAdmin = context.role === "super_admin";
+  const isAdmin = context.role === "admin";
+  const isPrivileged = isSuperAdmin || isAdmin;
+
+  const teamIds = new Set<string>([context.userId]);
+  if (isSuperAdmin) {
+    for (const u of allUsers) teamIds.add(u.id);
+  } else if (isAdmin) {
+    for (const u of allUsers) {
+      if (
+        isUserReportingToAdmin(u, context.userId) ||
+        u.role === "admin" ||
+        u.role === "super_admin"
+      ) {
+        teamIds.add(u.id);
+      }
+    }
+  }
+
+  const scopedTasks = isPrivileged
+    ? allTasks
+    : allTasks.filter((t) => teamIds.has(t.assigneeId) || t.assignedById === context.userId);
+
   return {
     ok: true as const,
     success: true as const,
-    tasks: scoped.data.tasks,
+    tasks: scopedTasks,
   };
 }
 
@@ -1090,7 +1386,7 @@ export async function upsertTaskForAuth(
   rawInput: unknown,
 ) {
   const parsed = UpsertTaskPayloadSchema.parse(rawInput);
-  const incomingTask = ("task" in parsed ? parsed.task : parsed) as Task;
+  const rawIncoming = ("task" in parsed ? parsed.task : parsed) as Task & { creatorId?: string };
 
   const { assertRateLimit } = await import("./rate-limit.server.ts");
   assertRateLimit(`upsert-task:${context.userId}`, { limit: 120, windowMs: 60_000 });
@@ -1098,14 +1394,28 @@ export async function upsertTaskForAuth(
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
-  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { initializeDatabaseOnStartup, stripCredentialsFromUsers, toPublicUser } =
+    await import("./auth.server.ts");
   const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
   const { createEmptyPortalState } = await import("./seed.ts");
 
-  const [stateRows, userRows, perms] = await Promise.all([
+  await initializeDatabaseOnStartup();
+
+  const callerId = context.userId;
+  const incomingTask: Task = {
+    ...rawIncoming,
+    assigneeId: (rawIncoming.assigneeId || callerId).trim(),
+    assignedById: (rawIncoming.assignedById || rawIncoming.creatorId || callerId).trim(),
+    startDate: (rawIncoming.startDate || rawIncoming.dueDate || "").trim(),
+    dueDate: (rawIncoming.dueDate || rawIncoming.startDate || "").trim(),
+    plannedDate: rawIncoming.plannedDate ?? rawIncoming.dueDate,
+  };
+
+  const [stateRows, userRows, perms, existingTaskRows] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
     db.select().from(schema.users),
     getEffectivePermissionsForUser(context.userId, context.role),
+    db.select().from(schema.tasks).where(eq(schema.tasks.id, incomingTask.id)).limit(1),
   ]);
 
   const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
@@ -1113,15 +1423,19 @@ export async function upsertTaskForAuth(
   const isSuperAdmin = context.role === "super_admin";
   const isAdmin = context.role === "admin";
   const isPrivileged = isSuperAdmin || isAdmin;
-  const callerId = context.userId;
 
   if (!isSuperAdmin && !perms.tasks.edit) {
     throw new Error("Forbidden: View-Only access for Tasks & Planner.");
   }
 
-  const existingTasks = [...(existing.tasks ?? [])];
+  const authoritativeTasks = await loadAuthoritativeTasksFromPostgres(existing.tasks);
+  const existingTasks = [...authoritativeTasks];
   const existingIdx = existingTasks.findIndex((t) => t.id === incomingTask.id);
-  const prevTask = existingIdx >= 0 ? existingTasks[existingIdx] : undefined;
+  const prevTask = existingTaskRows[0]
+    ? pgRowToTask(existingTaskRows[0])
+    : existingIdx >= 0
+      ? existingTasks[existingIdx]
+      : undefined;
 
   if (isAdmin && !isSuperAdmin) {
     const isCreatingOrReassigning = !prevTask || prevTask.assigneeId !== incomingTask.assigneeId;
@@ -1148,11 +1462,14 @@ export async function upsertTaskForAuth(
     savedTask = {
       ...prevTask,
       ...incomingTask,
-      assigneeId: isPrivileged ? incomingTask.assigneeId : prevTask.assigneeId,
-      assignedById: isPrivileged ? incomingTask.assignedById : prevTask.assignedById,
+      assigneeId: isPrivileged
+        ? incomingTask.assigneeId || prevTask.assigneeId
+        : prevTask.assigneeId,
+      assignedById: isPrivileged
+        ? incomingTask.assignedById || prevTask.assignedById
+        : prevTask.assignedById,
       status: forbiddenSelfReview ? prevTask.status : incomingTask.status,
     };
-    existingTasks[existingIdx] = savedTask;
   } else {
     savedTask = {
       ...incomingTask,
@@ -1163,6 +1480,42 @@ export async function upsertTaskForAuth(
           ? "assigned"
           : incomingTask.status,
     };
+  }
+
+  // Commit directly to the dedicated PostgreSQL tasks table via Drizzle ORM before returning
+  const pgValues = taskToPgValues(savedTask);
+  const [persistedRow] = await db
+    .insert(schema.tasks)
+    .values(pgValues)
+    .onConflictDoUpdate({
+      target: schema.tasks.id,
+      set: {
+        title: pgValues.title,
+        description: pgValues.description,
+        assigneeId: pgValues.assigneeId,
+        assignedById: pgValues.assignedById,
+        priority: pgValues.priority,
+        status: pgValues.status,
+        cadence: pgValues.cadence,
+        startDate: pgValues.startDate,
+        dueDate: pgValues.dueDate,
+        requiredProof: pgValues.requiredProof,
+        proofs: pgValues.proofs,
+        comments: pgValues.comments,
+        completedAt: pgValues.completedAt,
+        weeklyAction: pgValues.weeklyAction,
+        plannedDate: pgValues.plannedDate,
+      },
+    })
+    .returning();
+
+  if (persistedRow) {
+    savedTask = pgRowToTask(persistedRow);
+  }
+
+  if (existingIdx >= 0) {
+    existingTasks[existingIdx] = savedTask;
+  } else {
     existingTasks.unshift(savedTask);
   }
 

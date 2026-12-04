@@ -129,8 +129,11 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
     const publicUsers = stripCredentialsFromUsers(userRows.map(toPublicUser));
     const userById = new Map<string, User>(publicUsers.map((u) => [u.id, u]));
 
+    const { loadAuthoritativeTasksFromPostgres, upsertTasksToPostgresTable } =
+      await import("./portal-state.server.ts");
     const nextAttendance: AttendanceRecord[] = [...(baseState.attendance ?? [])];
-    let nextTasks: Task[] = [...(baseState.tasks ?? [])];
+    let nextTasks: Task[] = await loadAuthoritativeTasksFromPostgres(baseState.tasks);
+    const shiftedTasksToPersist: Task[] = [];
     const nextEodReports: EodReport[] = [...(baseState.eodReports ?? [])];
     const nextAudit: AuditLog[] = [...(baseState.audit ?? [])];
     const holidays = baseState.holidays ?? [];
@@ -223,11 +226,13 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
         }
 
         shiftedCount += 1;
-        return {
+        const shiftedTask: Task = {
           ...task,
           dueDate: task.dueDate <= att.date ? nextWorkingDay : task.dueDate,
           plannedDate: nextWorkingDay,
         };
+        shiftedTasksToPersist.push(shiftedTask);
+        return shiftedTask;
       });
 
       const existingEod = nextEodReports.find((r) => r.userId === emp.id && r.date === att.date);
@@ -304,6 +309,10 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
 
     if (events.length === 0) {
       return { processed: 0 };
+    }
+
+    if (shiftedTasksToPersist.length > 0) {
+      await upsertTasksToPostgresTable(shiftedTasksToPersist);
     }
 
     const updatedState: AppState = {

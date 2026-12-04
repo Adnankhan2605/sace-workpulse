@@ -28,13 +28,17 @@ import {
 } from "@/components/ui/select";
 import {
   createNoteApi,
+  createPersonalTodoApi,
   deleteNoteApi,
+  deletePersonalTodoApi,
   fetchNotesApi,
+  fetchPersonalTodosApi,
   formatReminderLabel,
   notifyNotesChanged,
   subscribeNotesChanged,
   toDatetimeLocalValue,
   updateNoteApi,
+  updatePersonalTodoApi,
   type InkColorId,
   type PaperThemeId,
   type PortalNote,
@@ -329,41 +333,56 @@ export default function PersonalTodoCard() {
   const notepadPrefsKey = userId ? `sace_notepad_prefs_${userId}` : null;
   const notepadMigratedKey = userId ? `sace_notepad_migrated_${userId}` : null;
 
-  // Load Personal To-Do List
-  useEffect(() => {
-    if (!todoStorageKey) {
+  // Load Personal To-Do List from PostgreSQL (+ one-time migration from legacy localStorage)
+  const loadTodos = useCallback(async () => {
+    if (!userId) {
       setTodos([]);
       return;
     }
     try {
-      const saved = localStorage.getItem(todoStorageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        setTodos(Array.isArray(parsed) ? sortTodosByPriority(parsed) : []);
-      } else {
-        const initial: TodoItem[] = sortTodosByPriority([
-          {
-            id: "1",
-            text: "Review daily schedule & team sync",
-            completed: false,
-            priority: "medium",
-            createdAt: new Date().toISOString(),
-          },
-          {
-            id: "2",
-            text: "Submit end-of-day report & proofs",
-            completed: false,
-            priority: "high",
-            createdAt: new Date().toISOString(),
-          },
-        ]);
-        setTodos(initial);
-        localStorage.setItem(todoStorageKey, JSON.stringify(initial));
+      let fetched = await fetchPersonalTodosApi();
+
+      if (fetched.length === 0 && todoStorageKey) {
+        try {
+          const saved = localStorage.getItem(todoStorageKey);
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              const migrated: TodoItem[] = [];
+              for (const raw of parsed) {
+                const text = typeof raw?.text === "string" ? raw.text.trim() : "";
+                if (!text) continue;
+                const savedRow = await createPersonalTodoApi({
+                  id:
+                    typeof raw?.id === "string" && raw.id.length > 2
+                      ? raw.id
+                      : (globalThis.crypto?.randomUUID?.() ?? `todo-${Date.now()}`),
+                  text,
+                  completed: Boolean(raw?.completed),
+                  priority: normalizeTodoPriority(raw?.priority),
+                });
+                migrated.push(savedRow);
+              }
+              if (migrated.length > 0) {
+                fetched = migrated;
+              }
+            }
+            localStorage.removeItem(todoStorageKey);
+          }
+        } catch {
+          // Ignore legacy localStorage migration failure
+        }
       }
-    } catch {
-      setTodos([]);
+
+      setTodos(sortTodosByPriority(fetched));
+    } catch (err) {
+      console.error("[PersonalTodoCard] Failed to load personal todos:", err);
     }
-  }, [todoStorageKey]);
+  }, [userId, todoStorageKey]);
+
+  useEffect(() => {
+    void loadTodos();
+  }, [loadTodos]);
 
   // Load visual preferences (paper theme & ink) + global sound toggle
   useEffect(() => {
@@ -511,43 +530,66 @@ export default function PersonalTodoCard() {
     return unsubscribe;
   }, [loadNotes]);
 
-  const saveTodos = (updated: TodoItem[]) => {
-    const sorted = sortTodosByPriority(updated);
-    setTodos(sorted);
-    if (!todoStorageKey) return;
+  // Todo handlers backed by PostgreSQL
+  const handleAddTodo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = inputText.trim();
+    if (!me || !trimmed) return;
     try {
-      localStorage.setItem(todoStorageKey, JSON.stringify(sorted));
-    } catch (e) {
-      console.error(e);
+      const created = await createPersonalTodoApi({
+        id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}`,
+        text: trimmed,
+        completed: false,
+        priority: inputPriority,
+      });
+      setTodos((prev) =>
+        sortTodosByPriority([created, ...prev.filter((t) => t.id !== created.id)]),
+      );
+      setInputText("");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save personal task.");
     }
   };
 
-  // Todo handlers
-  const handleAddTodo = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!me || !inputText.trim()) return;
-    const newItem: TodoItem = {
-      id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}`,
-      text: inputText.trim(),
-      completed: false,
-      priority: inputPriority,
-      createdAt: new Date().toISOString(),
-    };
-    saveTodos([newItem, ...todos]);
-    setInputText("");
+  const toggleTodo = async (id: string) => {
+    const target = todos.find((t) => t.id === id);
+    if (!target) return;
+    const nextCompleted = !target.completed;
+    const prevTodos = todos;
+    setTodos(
+      sortTodosByPriority(todos.map((t) => (t.id === id ? { ...t, completed: nextCompleted } : t))),
+    );
+    try {
+      const updated = await updatePersonalTodoApi(id, { completed: nextCompleted });
+      setTodos((prev) => sortTodosByPriority(prev.map((t) => (t.id === id ? updated : t))));
+    } catch (err) {
+      setTodos(prevTodos);
+      toast.error(err instanceof Error ? err.message : "Could not update personal task.");
+    }
   };
 
-  const toggleTodo = (id: string) => {
-    saveTodos(todos.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t)));
-  };
-
-  const updateTodoPriority = (id: string, priority: TodoPriority) => {
+  const updateTodoPriority = async (id: string, priority: TodoPriority) => {
     if (!canEditDashboard) return;
-    saveTodos(todos.map((t) => (t.id === id ? { ...t, priority } : t)));
+    const prevTodos = todos;
+    setTodos(sortTodosByPriority(todos.map((t) => (t.id === id ? { ...t, priority } : t))));
+    try {
+      const updated = await updatePersonalTodoApi(id, { priority });
+      setTodos((prev) => sortTodosByPriority(prev.map((t) => (t.id === id ? updated : t))));
+    } catch (err) {
+      setTodos(prevTodos);
+      toast.error(err instanceof Error ? err.message : "Could not update task priority.");
+    }
   };
 
-  const deleteTodo = (id: string) => {
-    saveTodos(todos.filter((t) => t.id !== id));
+  const deleteTodo = async (id: string) => {
+    const prevTodos = todos;
+    setTodos(todos.filter((t) => t.id !== id));
+    try {
+      await deletePersonalTodoApi(id);
+    } catch (err) {
+      setTodos(prevTodos);
+      toast.error(err instanceof Error ? err.message : "Could not delete personal task.");
+    }
   };
 
   // Sound controls

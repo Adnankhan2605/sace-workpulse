@@ -65,6 +65,8 @@ export const tasks = pgTable("tasks", {
   comments: jsonb("comments").notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   completedAt: text("completed_at"),
+  weeklyAction: text("weekly_action"),
+  plannedDate: text("planned_date"),
 });
 
 export const attendance = pgTable("attendance", {
@@ -288,6 +290,16 @@ export const notes = pgTable("notes", {
   reminderAt: text("reminder_at"),
   reminderTriggered: boolean("reminder_triggered").notNull().default(false),
   reminderDismissed: boolean("reminder_dismissed").notNull().default(false),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const personalTodos = pgTable("personal_todos", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  text: text("text").notNull(),
+  completed: boolean("completed").notNull().default(false),
+  priority: text("priority").notNull().default("medium"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

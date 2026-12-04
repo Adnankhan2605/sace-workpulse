@@ -120,6 +120,7 @@ interface Ctx {
   logout: () => Promise<void>;
   update: (fn: (draft: AppState) => void) => void;
   createTask: (task: Task) => Promise<Result & { task?: Task }>;
+  refreshTasks: (explicitToken?: string) => Promise<Task[] | null>;
   punchInWithLocation: (
     source?: "dashboard" | "header" | "attendance",
   ) => Promise<PunchInLocationResult>;
@@ -361,6 +362,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         const httpRes = await fetch("/api/portal/state", {
           method: "GET",
+          cache: "no-store",
           credentials: "include",
           headers: {
             ...(token ? { "x-sace-session": token } : {}),
@@ -598,6 +600,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const [meRes, publicBrandRes] = await Promise.all([
           fetch("/api/auth/me", {
             method: "GET",
+            cache: "no-store",
             credentials: "include",
             headers: {
               ...(token ? { "x-sace-session": token } : {}),
@@ -1070,12 +1073,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await Promise.all([loadScopedState(), refreshPermissions()]);
   }, [sessionUserId, loadScopedState, refreshPermissions]);
 
+  const refreshTasks = React.useCallback(async (explicitToken?: string): Promise<Task[] | null> => {
+    const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+    try {
+      const response = await fetch("/api/tasks", {
+        method: "GET",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+      });
+      if (!response.ok) return null;
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        tasks?: Task[];
+      } | null;
+      if (res?.ok && Array.isArray(res.tasks)) {
+        const remoteTasks = res.tasks;
+        setDbConnected(true);
+        setState((prev) => ({
+          ...prev,
+          tasks: remoteTasks,
+        }));
+        return remoteTasks;
+      }
+      return null;
+    } catch (err) {
+      console.error("[Workpulse Tasks API] Failed to refresh tasks:", err);
+      return null;
+    }
+  }, []);
+
   const persistSingleTaskToServer = React.useCallback(
     async (task: Task): Promise<Result & { task?: Task }> => {
       const token = (getClientSessionToken() ?? "").trim();
       try {
         const response = await fetch("/api/tasks", {
           method: "POST",
+          cache: "no-store",
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
@@ -1384,6 +1420,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dbConnected,
     syncToCloud,
     update,
+    refreshTasks,
     createTask: async (task: Task) => {
       const savePromise = persistSingleTaskToServer(task);
       pendingSaveRef.current = pendingSaveRef.current
@@ -1391,7 +1428,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           /* ignore prior error */
         })
         .then(() => savePromise);
-      return savePromise;
+      const result = await savePromise;
+      if (result.ok) {
+        void refreshTasks();
+      }
+      return result;
     },
 
     login: async (identifier, password) => {

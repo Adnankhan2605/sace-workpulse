@@ -595,6 +595,77 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(sql`
     ALTER TABLE "notes" ADD COLUMN IF NOT EXISTS "reminder_dismissed" boolean DEFAULT false NOT NULL
   `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "tasks" (
+      "id" text PRIMARY KEY NOT NULL,
+      "title" text NOT NULL,
+      "description" text DEFAULT '' NOT NULL,
+      "assignee_id" text NOT NULL,
+      "assigned_by_id" text NOT NULL,
+      "priority" text DEFAULT 'medium' NOT NULL,
+      "status" text DEFAULT 'assigned' NOT NULL,
+      "cadence" text DEFAULT 'today' NOT NULL,
+      "start_date" text DEFAULT '' NOT NULL,
+      "due_date" text NOT NULL,
+      "required_proof" text DEFAULT 'any' NOT NULL,
+      "proofs" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "comments" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "created_at" timestamp with time zone DEFAULT now(),
+      "completed_at" text,
+      "weekly_action" text,
+      "planned_date" text
+    )
+  `);
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "description" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "assignee_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "assigned_by_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "priority" text DEFAULT 'medium' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'assigned' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "cadence" text DEFAULT 'today' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "start_date" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "due_date" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "required_proof" text DEFAULT 'any' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "proofs" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "comments" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now()`,
+  );
+  await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "completed_at" text`);
+  await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "weekly_action" text`);
+  await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "planned_date" text`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "personal_todos" (
+      "id" text PRIMARY KEY NOT NULL,
+      "user_id" text NOT NULL,
+      "text" text NOT NULL,
+      "completed" boolean DEFAULT false NOT NULL,
+      "priority" text DEFAULT 'medium' NOT NULL,
+      "created_at" text NOT NULL,
+      "updated_at" text NOT NULL
+    )
+  `);
 }
 
 async function runStartupMigration(): Promise<void> {
@@ -663,6 +734,9 @@ async function runStartupMigration(): Promise<void> {
 
   const { migratePortalMessagesToTables } = await import("./messages.server.ts");
   await migratePortalMessagesToTables();
+
+  const { migratePortalTasksToTable } = await import("./portal-state.server.ts");
+  await migratePortalTasksToTable();
 }
 
 export async function initializeDatabaseOnStartup(): Promise<void> {

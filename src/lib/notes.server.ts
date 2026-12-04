@@ -231,3 +231,155 @@ export async function deleteNoteForUser(
     throw new Error("Note not found.");
   }
 }
+
+export const PersonalTodoPrioritySchema = z.enum(["urgent", "high", "medium", "low"]);
+
+export const CreatePersonalTodoInputSchema = z.object({
+  id: z.string().trim().min(1).max(120).optional(),
+  text: z.string().trim().min(1, "Task title is required.").max(240),
+  completed: z.boolean().optional().default(false),
+  priority: PersonalTodoPrioritySchema.optional().default("medium"),
+});
+
+export const UpdatePersonalTodoInputSchema = z.object({
+  text: z.string().trim().min(1, "Task title cannot be empty.").max(240).optional(),
+  completed: z.boolean().optional(),
+  priority: PersonalTodoPrioritySchema.optional(),
+});
+
+export interface ServerPersonalTodoRecord {
+  id: string;
+  userId: string;
+  text: string;
+  completed: boolean;
+  priority: z.infer<typeof PersonalTodoPrioritySchema>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function toPersonalTodoRecord(
+  row: typeof schema.personalTodos.$inferSelect,
+): ServerPersonalTodoRecord {
+  const parsedPriority = PersonalTodoPrioritySchema.safeParse(row.priority);
+  return {
+    id: row.id,
+    userId: row.userId,
+    text: row.text,
+    completed: Boolean(row.completed),
+    priority: parsedPriority.success ? parsedPriority.data : "medium",
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export async function listPersonalTodosForUser(caller: {
+  userId: string;
+  role: Role;
+}): Promise<ServerPersonalTodoRecord[]> {
+  await assertPersistentStorageReady();
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  await initializeDatabaseOnStartup();
+  await assertModuleAccess(caller.userId, caller.role, "dashboard", "view");
+
+  const rows = await db
+    .select()
+    .from(schema.personalTodos)
+    .where(eq(schema.personalTodos.userId, caller.userId))
+    .orderBy(asc(schema.personalTodos.createdAt));
+
+  return rows.map(toPersonalTodoRecord);
+}
+
+export async function createPersonalTodoForUser(
+  caller: { userId: string; role: Role },
+  rawInput: unknown,
+): Promise<ServerPersonalTodoRecord> {
+  assertRateLimit(`personal-todos-write:${caller.userId}`, { limit: 120, windowMs: 60_000 });
+  await assertPersistentStorageReady();
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  await initializeDatabaseOnStartup();
+  await assertModuleAccess(caller.userId, caller.role, "dashboard", "edit");
+
+  const parsed = CreatePersonalTodoInputSchema.parse(rawInput);
+  const nowIso = new Date().toISOString();
+  const id = parsed.id || `todo-${crypto.randomUUID().slice(0, 12)}`;
+
+  const [inserted] = await db
+    .insert(schema.personalTodos)
+    .values({
+      id,
+      userId: caller.userId,
+      text: parsed.text,
+      completed: parsed.completed,
+      priority: parsed.priority,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })
+    .onConflictDoUpdate({
+      target: schema.personalTodos.id,
+      set: {
+        text: parsed.text,
+        completed: parsed.completed,
+        priority: parsed.priority,
+        updatedAt: nowIso,
+      },
+    })
+    .returning();
+
+  if (!inserted) {
+    throw new Error("Could not save personal task.");
+  }
+  return toPersonalTodoRecord(inserted);
+}
+
+export async function updatePersonalTodoForUser(
+  caller: { userId: string; role: Role },
+  todoId: string,
+  rawInput: unknown,
+): Promise<ServerPersonalTodoRecord> {
+  assertRateLimit(`personal-todos-write:${caller.userId}`, { limit: 120, windowMs: 60_000 });
+  await assertPersistentStorageReady();
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  await initializeDatabaseOnStartup();
+  await assertModuleAccess(caller.userId, caller.role, "dashboard", "edit");
+
+  const parsed = UpdatePersonalTodoInputSchema.parse(rawInput);
+  const nextPatch: Partial<typeof schema.personalTodos.$inferInsert> = {
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (parsed.text !== undefined) nextPatch.text = parsed.text;
+  if (parsed.completed !== undefined) nextPatch.completed = parsed.completed;
+  if (parsed.priority !== undefined) nextPatch.priority = parsed.priority;
+
+  const [updated] = await db
+    .update(schema.personalTodos)
+    .set(nextPatch)
+    .where(and(eq(schema.personalTodos.id, todoId), eq(schema.personalTodos.userId, caller.userId)))
+    .returning();
+
+  if (!updated) {
+    throw new Error("Personal task not found.");
+  }
+  return toPersonalTodoRecord(updated);
+}
+
+export async function deletePersonalTodoForUser(
+  caller: { userId: string; role: Role },
+  todoId: string,
+): Promise<void> {
+  assertRateLimit(`personal-todos-write:${caller.userId}`, { limit: 120, windowMs: 60_000 });
+  await assertPersistentStorageReady();
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  await initializeDatabaseOnStartup();
+  await assertModuleAccess(caller.userId, caller.role, "dashboard", "edit");
+
+  const deleted = await db
+    .delete(schema.personalTodos)
+    .where(and(eq(schema.personalTodos.id, todoId), eq(schema.personalTodos.userId, caller.userId)))
+    .returning({ id: schema.personalTodos.id });
+
+  if (deleted.length === 0) {
+    throw new Error("Personal task not found.");
+  }
+}

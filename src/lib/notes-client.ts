@@ -69,6 +69,7 @@ async function notesFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const res = await fetch(path, {
     ...init,
+    cache: "no-store",
     credentials: "include",
     headers,
   });
@@ -108,6 +109,62 @@ export async function updateNoteApi(noteId: string, input: UpdateNotePayload): P
 
 export async function deleteNoteApi(noteId: string): Promise<void> {
   await notesFetch<{ ok: true }>(`/api/notes/${encodeURIComponent(noteId)}`, {
+    method: "DELETE",
+  });
+}
+
+export type PersonalTodoPriority = "urgent" | "high" | "medium" | "low";
+
+export interface PortalPersonalTodo {
+  id: string;
+  userId?: string;
+  text: string;
+  completed: boolean;
+  priority: PersonalTodoPriority;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export async function fetchPersonalTodosApi(): Promise<PortalPersonalTodo[]> {
+  const data = await notesFetch<{ ok: true; todos: PortalPersonalTodo[] }>("/api/personal-todos", {
+    method: "GET",
+  });
+  return data.todos ?? [];
+}
+
+export async function createPersonalTodoApi(input: {
+  id?: string;
+  text: string;
+  completed?: boolean;
+  priority?: PersonalTodoPriority;
+}): Promise<PortalPersonalTodo> {
+  const data = await notesFetch<{ ok: true; todo: PortalPersonalTodo }>("/api/personal-todos", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return data.todo;
+}
+
+export async function updatePersonalTodoApi(
+  todoId: string,
+  input: {
+    text?: string;
+    completed?: boolean;
+    priority?: PersonalTodoPriority;
+  },
+): Promise<PortalPersonalTodo> {
+  const data = await notesFetch<{ ok: true; todo: PortalPersonalTodo }>(
+    `/api/personal-todos/${encodeURIComponent(todoId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    },
+  );
+  return data.todo;
+}
+
+export async function deletePersonalTodoApi(todoId: string): Promise<void> {
+  await notesFetch<{ ok: true }>(`/api/personal-todos/${encodeURIComponent(todoId)}`, {
     method: "DELETE",
   });
 }

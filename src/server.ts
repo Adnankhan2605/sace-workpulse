@@ -1420,7 +1420,10 @@ async function handlePermissionsApi(request: Request): Promise<Response | null> 
 
 async function handleNotesApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/notes" && !url.pathname.startsWith("/api/notes/")) {
+  const isNotesPath = url.pathname === "/api/notes" || url.pathname.startsWith("/api/notes/");
+  const isTodosPath =
+    url.pathname === "/api/personal-todos" || url.pathname.startsWith("/api/personal-todos/");
+  if (!isNotesPath && !isTodosPath) {
     return null;
   }
 
@@ -1466,9 +1469,50 @@ async function handleNotesApi(request: Request): Promise<Response | null> {
   }
 
   try {
-    const { listNotesForUser, createNoteForUser, updateNoteForUser, deleteNoteForUser } =
-      await import("./lib/notes.server.ts");
+    const {
+      listNotesForUser,
+      createNoteForUser,
+      updateNoteForUser,
+      deleteNoteForUser,
+      listPersonalTodosForUser,
+      createPersonalTodoForUser,
+      updatePersonalTodoForUser,
+      deletePersonalTodoForUser,
+    } = await import("./lib/notes.server.ts");
     const caller = { userId: auth.userId, role: auth.role };
+
+    if (isTodosPath) {
+      if (url.pathname === "/api/personal-todos") {
+        if (request.method === "GET") {
+          const todos = await listPersonalTodosForUser(caller);
+          return json({ ok: true, todos }, 200);
+        }
+        if (request.method === "POST") {
+          const payload = await request.json();
+          const todo = await createPersonalTodoForUser(caller, payload);
+          return json({ ok: true, todo }, 201);
+        }
+        return json({ ok: false, error: "Method not allowed." }, 405);
+      }
+
+      const todoId = decodeURIComponent(url.pathname.slice("/api/personal-todos/".length)).trim();
+      if (!todoId || todoId.includes("/")) {
+        return json({ ok: false, error: "Invalid personal task ID." }, 400);
+      }
+
+      if (request.method === "PUT" || request.method === "PATCH") {
+        const payload = await request.json();
+        const todo = await updatePersonalTodoForUser(caller, todoId, payload);
+        return json({ ok: true, todo }, 200);
+      }
+
+      if (request.method === "DELETE") {
+        await deletePersonalTodoForUser(caller, todoId);
+        return json({ ok: true }, 200);
+      }
+
+      return json({ ok: false, error: "Method not allowed." }, 405);
+    }
 
     if (url.pathname === "/api/notes") {
       if (request.method === "GET") {

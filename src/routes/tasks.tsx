@@ -101,12 +101,28 @@ export const Route = createFileRoute("/tasks")({
 });
 
 function TasksPage() {
-  const { state, me, visibleUsers, update, log, canEditModule } = useApp();
+  const { state, me, ready, visibleUsers, update, log, canEditModule, refreshTasks } = useApp();
   const canEditTasks = canEditModule("tasks");
-  const isAdmin = me?.role !== "member";
+  const isAdmin = Boolean(me && me.role !== "member");
   const [activeTab, setActiveTab] = React.useState<"team" | "my" | "weekly" | "proofs">(
     isAdmin ? "team" : "my",
   );
+  const syncedInitialRoleTabRef = React.useRef<string | null>(null);
+
+  React.useEffect(() => {
+    if (!me?.id) return;
+    if (syncedInitialRoleTabRef.current !== me.id) {
+      syncedInitialRoleTabRef.current = me.id;
+      setActiveTab(me.role !== "member" ? "team" : "my");
+    } else if (me.role === "member" && activeTab === "team") {
+      setActiveTab("my");
+    }
+  }, [me?.id, me?.role, activeTab]);
+
+  React.useEffect(() => {
+    if (!ready || !me?.id) return;
+    void refreshTasks();
+  }, [ready, me?.id, refreshTasks]);
 
   // Filters
   const [memberFilter, setMemberFilter] = React.useState<string>("all");
@@ -137,14 +153,21 @@ function TasksPage() {
 
   const todayKey = dateKey(new Date());
   const allUsers = state.users;
-  const teamMembers = me?.role === "super_admin" ? state.users : visibleUsers();
+  const teamMembers = me.role === "super_admin" ? state.users : visibleUsers();
   const teamMemberIds = teamMembers.map((u) => u.id);
 
   // Scope determination
   const rawTasks =
-    activeTab === "my"
-      ? state.tasks.filter((t) => t.assigneeId === me.id)
-      : state.tasks.filter((t) => teamMemberIds.includes(t.assigneeId));
+    activeTab === "my" || !isAdmin
+      ? state.tasks.filter((t) => t.assigneeId === me.id || (!isAdmin && t.assignedById === me.id))
+      : state.tasks.filter(
+          (t) =>
+            isAdmin ||
+            teamMemberIds.length === 0 ||
+            teamMemberIds.includes(t.assigneeId) ||
+            t.assigneeId === me.id ||
+            t.assignedById === me.id,
+        );
 
   const filteredTasks = rawTasks.filter((t) => {
     if (activeTab !== "my" && memberFilter !== "all" && t.assigneeId !== memberFilter) {
@@ -199,6 +222,23 @@ function TasksPage() {
                 defaultAssigneeId={me!.id}
                 teamMembers={teamMembers}
                 canAssignOthers={isAdmin}
+                onTaskCreated={(createdTask) => {
+                  if (isAdmin && createdTask.assigneeId !== me!.id && activeTab === "my") {
+                    setActiveTab("team");
+                  }
+                  if (memberFilter !== "all" && memberFilter !== createdTask.assigneeId) {
+                    setMemberFilter("all");
+                  }
+                  if (statusFilter !== "all" && statusFilter !== createdTask.status) {
+                    setStatusFilter("all");
+                  }
+                  if (cadenceFilter !== "all" && cadenceFilter !== createdTask.cadence) {
+                    setCadenceFilter("all");
+                  }
+                  if (dateFilter && dateFilter !== createdTask.dueDate) {
+                    setDateFilter("");
+                  }
+                }}
               />
             </div>
           ) : undefined
@@ -1535,10 +1575,12 @@ function NewTaskDialog({
   defaultAssigneeId,
   teamMembers,
   canAssignOthers,
+  onTaskCreated,
 }: {
   defaultAssigneeId: string;
   teamMembers: User[];
   canAssignOthers: boolean;
+  onTaskCreated?: (task: Task) => void;
 }) {
   const { me, createTask, log, notify } = useApp();
   const isMonitorOnlyTarget = (u: User) => isMonitorOnlyForViewer(u, me);
@@ -1553,6 +1595,12 @@ function NewTaskDialog({
     dueDate: cadenceDueDate("today"),
     requiredProof: "any" as ProofType,
   });
+
+  React.useEffect(() => {
+    if (defaultAssigneeId && !form.assigneeId) {
+      setForm((prev) => ({ ...prev, assigneeId: defaultAssigneeId }));
+    }
+  }, [defaultAssigneeId, form.assigneeId]);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -1771,6 +1819,8 @@ function NewTaskDialog({
                   toast.error(res.error || "Unable to save task to database. Please try again.");
                   return;
                 }
+                const savedTask = res.task ?? newTask;
+                onTaskCreated?.(savedTask);
                 if (resolvedAssigneeId !== me!.id) {
                   notify(
                     resolvedAssigneeId,

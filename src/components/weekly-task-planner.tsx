@@ -67,7 +67,7 @@ function formatWeeklyActionLabel(action: TaskWeeklyAction | null | undefined): s
 }
 
 export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTaskPlannerProps) {
-  const { state, me, update, log, notify, canEditModule } = useApp();
+  const { state, me, update, createTask, log, notify, canEditModule } = useApp();
   const canEditTasks = canEditModule("tasks");
 
   const today = React.useMemo(() => new Date(), []);
@@ -366,7 +366,7 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
     toast.success(`Scheduled "${task.title}" for ${targetDate}`);
   };
 
-  const handleCreateQuickPlannedTask = (targetDate: string) => {
+  const handleCreateQuickPlannedTask = async (targetDate: string) => {
     if (!quickPlanTitle.trim()) {
       toast.error("Enter a task title.");
       return;
@@ -379,35 +379,40 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
       return;
     }
 
-    update((d) => {
-      d.tasks.unshift({
-        id: newId(),
-        title: quickPlanTitle.trim(),
-        description: quickPlanDesc.trim(),
-        assigneeId: targetAssignee,
-        assignedById: me.id,
-        priority: quickPlanPriority,
-        status: "assigned",
-        cadence: "weekly",
-        startDate: todayKey,
-        dueDate: targetDate,
-        plannedDate: targetDate,
-        requiredProof: "any",
-        proofs: [],
-        comments: [],
-      });
-    });
+    const plannedTitle = quickPlanTitle.trim();
+    const newTask: Task = {
+      id: newId(),
+      title: plannedTitle,
+      description: quickPlanDesc.trim(),
+      assigneeId: targetAssignee,
+      assignedById: me.id,
+      priority: quickPlanPriority,
+      status: "assigned",
+      cadence: "weekly",
+      startDate: todayKey,
+      dueDate: targetDate,
+      plannedDate: targetDate,
+      requiredProof: "any",
+      proofs: [],
+      comments: [],
+    };
+
+    const res = await createTask(newTask);
+    if (!res.ok) {
+      toast.error(res.error || "Unable to save planned task to database. Please try again.");
+      return;
+    }
 
     if (targetAssignee !== me.id) {
       notify(
         targetAssignee,
         "Weekly Task Planned",
-        `${me.fullName} scheduled "${quickPlanTitle.trim()}" for ${targetDate}.`,
+        `${me.fullName} scheduled "${plannedTitle}" for ${targetDate}.`,
         "/tasks",
       );
     }
-    log("Weekly task planned", `${quickPlanTitle.trim()} → ${targetDate}`);
-    toast.success(`Planned "${quickPlanTitle.trim()}" for ${targetDate}`);
+    log("Weekly task planned", `${plannedTitle} → ${targetDate}`);
+    toast.success(`Planned "${plannedTitle}" for ${targetDate}`);
     setQuickPlanDay(null);
     setQuickPlanTitle("");
     setQuickPlanDesc("");
