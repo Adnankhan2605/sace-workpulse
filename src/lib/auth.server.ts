@@ -783,6 +783,18 @@ async function runStartupMigration(): Promise<void> {
   await loadAuthoritativeUsersFromPostgres();
 }
 
+function isHiddenSystemAccount(user: {
+  id?: string | null;
+  email?: string | null;
+  username?: string | null;
+}): boolean {
+  const email = (user.email ?? "").trim().toLowerCase();
+  const username = (user.username ?? "").trim().toLowerCase();
+  return (
+    user.id === "u-superadmin" || email === SUPER_ADMIN_EMAIL || username === SUPER_ADMIN_USERNAME
+  );
+}
+
 export async function loadAuthoritativeUsersFromPostgres(
   fallbackPortalUsers?: User[],
 ): Promise<User[]> {
@@ -899,7 +911,7 @@ export async function loadAuthoritativeUsersFromPostgres(
     userRows = await db.select().from(schema.users);
   }
 
-  return userRows.map(toPublicUser).filter((u) => !isHiddenSystemAccount(u));
+  return userRows.map(toPublicUser);
 }
 
 export async function initializeDatabaseOnStartup(): Promise<void> {
