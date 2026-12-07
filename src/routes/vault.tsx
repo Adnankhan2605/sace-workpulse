@@ -98,7 +98,8 @@ function categoryIcon(category: VaultCategory) {
 }
 
 function VaultPage() {
-  const { state, me, canEditModule, update, notify, log } = useApp();
+  const { state, me, canEditModule, update, saveVaultItem, deleteVaultItem, notify, log } =
+    useApp();
   const canEditVault = canEditModule("vault");
   const navigate = useNavigate();
   const { check: checkParam } = Route.useSearch();
@@ -340,10 +341,11 @@ function VaultPage() {
         unlockedAt: null,
       };
 
-      update((d) => {
-        if (!d.vaultItems) d.vaultItems = [];
-        d.vaultItems.unshift(item);
-      });
+      const savedRes = await saveVaultItem(item);
+      if (!savedRes.ok) {
+        toast.error(savedRes.error || "Failed to save vault item to database.");
+        return;
+      }
 
       if (isSending) {
         const recipient = state.users.find((u) => u.id === recipientId);
@@ -485,12 +487,13 @@ function VaultPage() {
       unlockTarget.recipientId === me.id &&
       !unlockTarget.checkedByRecipient
     ) {
+      const updatedVault: VaultItem = {
+        ...unlockTarget,
+        checkedByRecipient: true,
+        unlockedAt: isoNow(),
+      };
+      await saveVaultItem(updatedVault);
       update((d) => {
-        const found = (d.vaultItems ?? []).find((v) => v.id === unlockTarget.id);
-        if (found) {
-          found.checkedByRecipient = true;
-          found.unlockedAt = isoNow();
-        }
         d.notifications.forEach((n) => {
           if (n.userId === me.id && n.href === `/vault?check=${unlockTarget.id}`) {
             n.read = true;
@@ -553,10 +556,11 @@ function VaultPage() {
       };
 
       const recipient = state.users.find((u) => u.id === existingShareRecipient);
-      update((d) => {
-        if (!d.vaultItems) d.vaultItems = [];
-        d.vaultItems.unshift(newShared);
-      });
+      const savedRes = await saveVaultItem(newShared);
+      if (!savedRes.ok) {
+        toast.error(savedRes.error || "Failed to save shared vault item to database.");
+        return;
+      }
       notify(
         existingShareRecipient,
         "Encrypted Vault Received",
@@ -581,11 +585,13 @@ function VaultPage() {
     }
   };
 
-  const handleDeleteVault = (item: VaultItem) => {
+  const handleDeleteVault = async (item: VaultItem) => {
     if (!canEditVault) return;
-    update((d) => {
-      d.vaultItems = (d.vaultItems ?? []).filter((v) => v.id !== item.id);
-    });
+    const delRes = await deleteVaultItem(item.id);
+    if (!delRes.ok) {
+      toast.error(delRes.error || "Failed to delete vault item.");
+      return;
+    }
     setDecryptedMap((prev) => {
       const next = { ...prev };
       delete next[item.id];

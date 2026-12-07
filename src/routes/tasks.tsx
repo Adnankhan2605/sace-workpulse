@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Trash2,
   UserCheck,
   Users,
   ZoomIn,
@@ -72,6 +73,7 @@ import type {
   Task,
   TaskCadence,
   TaskProof,
+  TaskProofStatus,
   TaskStatus,
   User,
 } from "@/lib/types";
@@ -620,7 +622,7 @@ function TasksPage() {
                         </div>
                       </div>
 
-                      {/* Submitted Proofs Display with Visual Thumbnail */}
+                      {/* Submitted Proofs Display with Visual Thumbnail & Individual Proof Status */}
                       {task.proofs.length > 0 && (
                         <div className="mt-4 space-y-2.5 rounded-xl border border-border/80 bg-muted/30 p-3.5">
                           <div className="flex items-center justify-between">
@@ -635,11 +637,21 @@ function TasksPage() {
 
                           <div className="grid gap-2 sm:grid-cols-2">
                             {task.proofs.map((p) => {
+                              const proofSrc = p.url || p.value;
                               const isImage =
                                 p.type === "image" ||
-                                p.value.startsWith("data:image") ||
-                                p.value.includes("images.unsplash.com") ||
-                                /\.(jpg|jpeg|png|webp|gif)/i.test(p.value);
+                                proofSrc.startsWith("data:image") ||
+                                proofSrc.includes("images.unsplash.com") ||
+                                /\.(jpg|jpeg|png|webp|gif)/i.test(proofSrc);
+                              const effectiveProofStatus: TaskProofStatus =
+                                p.status ??
+                                (task.status === "approved"
+                                  ? "approved"
+                                  : task.status === "rejected"
+                                    ? "rejected"
+                                    : task.status === "revision_requested"
+                                      ? "revision_requested"
+                                      : "pending");
 
                               return (
                                 <div
@@ -659,8 +671,8 @@ function TasksPage() {
                                         }
                                       >
                                         <img
-                                          src={p.value}
-                                          alt="Proof"
+                                          src={proofSrc}
+                                          alt={p.fileName || "Proof"}
                                           className="h-full w-full object-cover group-hover:opacity-80"
                                         />
                                         <div className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 group-hover:opacity-100">
@@ -678,27 +690,50 @@ function TasksPage() {
                                     )}
 
                                     <div className="min-w-0 flex-1">
-                                      <div className="flex items-center justify-between">
-                                        <Badge
-                                          variant="outline"
-                                          className="text-[10px] uppercase font-mono"
-                                        >
-                                          {p.type} proof
-                                        </Badge>
+                                      <div className="flex flex-wrap items-center justify-between gap-1">
+                                        <div className="flex items-center gap-1.5">
+                                          <Badge
+                                            variant="outline"
+                                            className="text-[10px] uppercase font-mono"
+                                          >
+                                            {p.type} proof
+                                          </Badge>
+                                          <span
+                                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                              effectiveProofStatus === "approved"
+                                                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                                : effectiveProofStatus === "rejected"
+                                                  ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                                                  : effectiveProofStatus === "revision_requested"
+                                                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                                                    : "bg-purple-500/15 text-purple-600 dark:text-purple-300"
+                                            }`}
+                                          >
+                                            {effectiveProofStatus === "revision_requested"
+                                              ? "Re-upload"
+                                              : titleCase(effectiveProofStatus)}
+                                          </span>
+                                        </div>
                                         <span className="text-[10px] text-muted-foreground">
                                           {fmtDateTime(p.submittedAt)}
                                         </span>
                                       </div>
 
+                                      {p.fileName && (
+                                        <p className="mt-1 truncate text-[11px] font-semibold text-foreground">
+                                          {p.fileName}
+                                        </p>
+                                      )}
+
                                       {p.type === "link" ? (
-                                        sanitizeExternalUrl(p.value) ? (
+                                        sanitizeExternalUrl(proofSrc) ? (
                                           <a
-                                            href={sanitizeExternalUrl(p.value)!}
+                                            href={sanitizeExternalUrl(proofSrc)!}
                                             className="mt-1 block truncate text-primary underline"
                                             target="_blank"
                                             rel="noopener noreferrer"
                                           >
-                                            {p.value}
+                                            {proofSrc}
                                           </a>
                                         ) : (
                                           <span className="mt-1 block truncate text-destructive font-mono">
@@ -719,6 +754,15 @@ function TasksPage() {
                                         >
                                           Click to view screenshot
                                         </button>
+                                      ) : proofSrc.startsWith("data:") ? (
+                                        <a
+                                          href={proofSrc}
+                                          download={p.fileName || "proof-document"}
+                                          className="mt-1 inline-flex items-center gap-1 font-medium text-primary underline text-xs"
+                                        >
+                                          <Download className="h-3 w-3" /> Download{" "}
+                                          {p.fileName || "document"}
+                                        </a>
                                       ) : (
                                         <p className="mt-1 font-mono text-muted-foreground truncate">
                                           {p.value}
@@ -729,6 +773,48 @@ function TasksPage() {
                                         <p className="mt-1 text-[11px] text-muted-foreground">
                                           Note: {p.note}
                                         </p>
+                                      )}
+
+                                      {isAdmin && canEditTasks && (
+                                        <div className="mt-2 flex items-center gap-1.5 border-t border-border/60 pt-1.5">
+                                          <span className="text-[10px] text-muted-foreground">
+                                            Item review:
+                                          </span>
+                                          {(
+                                            [
+                                              { label: "Accept", status: "approved" },
+                                              { label: "Re-upload", status: "revision_requested" },
+                                              { label: "Reject", status: "rejected" },
+                                            ] as const
+                                          ).map((opt) => (
+                                            <button
+                                              key={opt.status}
+                                              type="button"
+                                              onClick={() => {
+                                                update((d) => {
+                                                  const targetTask = d.tasks.find(
+                                                    (x) => x.id === task.id,
+                                                  );
+                                                  if (!targetTask) return;
+                                                  const targetProof = targetTask.proofs.find(
+                                                    (pr) => pr.id === p.id,
+                                                  );
+                                                  if (targetProof) {
+                                                    targetProof.status = opt.status;
+                                                  }
+                                                });
+                                                toast.success(`Proof item marked as ${opt.label}`);
+                                              }}
+                                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                                                effectiveProofStatus === opt.status
+                                                  ? "bg-primary text-primary-foreground"
+                                                  : "bg-muted text-muted-foreground hover:text-foreground"
+                                              }`}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          ))}
+                                        </div>
                                       )}
                                     </div>
                                   </div>
@@ -1179,34 +1265,188 @@ function TaskActions({
 }
 
 function SubmitProofDialog({ task }: { task: Task }) {
-  const { update, log, me, state, notify } = useApp();
+  const { createTask, log, me, state, notify } = useApp();
   const [open, setOpen] = React.useState(false);
   const [type, setType] = React.useState<"image" | "file" | "link" | "text">(
     task.requiredProof === "any"
-      ? "text"
+      ? "image"
       : (task.requiredProof as "image" | "file" | "link" | "text"),
   );
   const [value, setValue] = React.useState("");
+  const [fileName, setFileName] = React.useState("");
   const [note, setNote] = React.useState("");
+  const [stagedProofs, setStagedProofs] = React.useState<TaskProof[]>([]);
+  const [submitting, setSubmitting] = React.useState(false);
+
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(new Error("Could not read file."));
+      reader.readAsDataURL(file);
+    });
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0) return;
+
     try {
-      if (type === "image") {
-        const normalized = await validateAndNormalizeImage(file, {
-          maxDim: 960,
-          quality: 0.78,
-        });
-        setValue(normalized);
-      } else {
-        const { safeName } = validateProofDocumentFile(file);
-        setValue(safeName);
+      if (files.length === 1) {
+        const file = files[0]!;
+        if (type === "image") {
+          const normalized = await validateAndNormalizeImage(file, {
+            maxDim: 960,
+            quality: 0.78,
+          });
+          setValue(normalized);
+          setFileName(file.name);
+        } else {
+          const { safeName } = validateProofDocumentFile(file);
+          const dataUri = file.size <= 3 * 1024 * 1024 ? await readFileAsDataUrl(file) : safeName;
+          setValue(dataUri);
+          setFileName(safeName);
+        }
+        return;
       }
+
+      // When multiple files are selected at once, add all of them directly into the staged queue
+      const newlyStaged: TaskProof[] = [];
+      for (const file of files) {
+        if (type === "image") {
+          const normalized = await validateAndNormalizeImage(file, {
+            maxDim: 960,
+            quality: 0.78,
+          });
+          newlyStaged.push({
+            id: newId(),
+            type: "image",
+            value: normalized,
+            url: normalized,
+            fileName: file.name,
+            note: note.trim(),
+            submittedAt: isoNow(),
+            status: "pending",
+          });
+        } else {
+          const { safeName } = validateProofDocumentFile(file);
+          const dataUri = file.size <= 3 * 1024 * 1024 ? await readFileAsDataUrl(file) : safeName;
+          newlyStaged.push({
+            id: newId(),
+            type: "file",
+            value: dataUri,
+            url: dataUri,
+            fileName: safeName,
+            note: note.trim(),
+            submittedAt: isoNow(),
+            status: "pending",
+          });
+        }
+      }
+      setStagedProofs((prev) => [...prev, ...newlyStaged]);
+      setValue("");
+      setFileName("");
+      e.target.value = "";
+      toast.success(`Added ${newlyStaged.length} files to proof queue.`);
     } catch (err) {
       e.target.value = "";
       setValue("");
+      setFileName("");
       toast.error(err instanceof Error ? err.message : "Invalid file upload.");
+    }
+  };
+
+  const buildCurrentProofItem = (): TaskProof | null => {
+    const raw = value.trim();
+    if (!raw) return null;
+    if (type === "link") {
+      const safeUrl = sanitizeExternalUrl(raw);
+      if (!safeUrl) {
+        toast.error("Please enter a valid http:// or https:// URL.");
+        return null;
+      }
+      return {
+        id: newId(),
+        type: "link",
+        value: safeUrl,
+        url: safeUrl,
+        note: note.trim(),
+        submittedAt: isoNow(),
+        status: "pending",
+      };
+    }
+    return {
+      id: newId(),
+      type,
+      value: raw,
+      url: raw,
+      ...(fileName ? { fileName } : {}),
+      note: note.trim(),
+      submittedAt: isoNow(),
+      status: "pending",
+    };
+  };
+
+  const handleStageCurrent = () => {
+    const item = buildCurrentProofItem();
+    if (!item) return;
+    setStagedProofs((prev) => [...prev, item]);
+    setValue("");
+    setFileName("");
+    setNote("");
+  };
+
+  const removeStagedProof = (id: string) => {
+    setStagedProofs((prev) => prev.filter((p) => p.id !== id));
+  };
+
+  const handleSubmitAllProofs = async () => {
+    if (submitting) return;
+    const queue = [...stagedProofs];
+    if (value.trim()) {
+      const currentItem = buildCurrentProofItem();
+      if (!currentItem) return;
+      queue.push(currentItem);
+    }
+    if (queue.length === 0) {
+      toast.error("Please attach at least one proof file, screenshot, link, or note.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const updatedTask: Task = {
+        ...task,
+        proofs: [...(task.proofs ?? []), ...queue],
+        status: "submitted",
+      };
+      const res = await createTask(updatedTask);
+      if (!res.ok) {
+        toast.error(res.error || "Failed to save proofs to database.");
+        return;
+      }
+
+      const adminUser = state.users.find((u) => u.role === "admin" || u.role === "super_admin");
+      if (adminUser) {
+        notify(
+          adminUser.id,
+          "Proof Submitted",
+          `${me?.fullName} submitted ${queue.length} proof item(s) for "${task.title}".`,
+          "/tasks",
+        );
+      }
+      log("Task proof submitted", `${task.title} (${queue.length} proof item(s))`);
+      toast.success(
+        queue.length === 1
+          ? "Proof submitted successfully."
+          : `${queue.length} proof items submitted successfully.`,
+      );
+      setOpen(false);
+      setValue("");
+      setFileName("");
+      setNote("");
+      setStagedProofs([]);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1214,28 +1454,54 @@ function SubmitProofDialog({ task }: { task: Task }) {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button size="sm" className="gap-1.5 shadow-sm">
-          <FileCheck2 className="h-4 w-4" /> Submit proof
+          <FileCheck2 className="h-4 w-4" />
+          {task.proofs.length > 0 ? `Add proof (${task.proofs.length})` : "Submit proof"}
         </Button>
       </DialogTrigger>
-      <DialogContent className="rounded-2xl max-w-lg">
+      <DialogContent className="rounded-2xl max-w-lg max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Submit Completion Proof</DialogTitle>
+          <DialogTitle>Submit Completion Proof(s)</DialogTitle>
           <DialogDescription>
-            Provide verifiable proof (link, document, screenshot or detail) that you finished &quot;
+            Attach one or multiple proof items (screenshots, documents, links, or notes) for &quot;
             {task.title}&quot;.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4 pt-1">
+          {task.proofs.length > 0 && (
+            <div className="rounded-xl border border-border bg-muted/30 p-3 text-xs">
+              <p className="font-semibold text-foreground">
+                Previously submitted ({task.proofs.length}):
+              </p>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {task.proofs.map((p, idx) => (
+                  <span
+                    key={p.id}
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px]"
+                  >
+                    #{idx + 1} {p.fileName || p.type.toUpperCase()}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="space-y-2">
             <Label className="text-xs">Proof Type</Label>
-            <Select value={type} onValueChange={(v) => setType(v as typeof type)}>
+            <Select
+              value={type}
+              onValueChange={(v) => {
+                setType(v as typeof type);
+                setValue("");
+                setFileName("");
+              }}
+            >
               <SelectTrigger className="text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="image">Screenshot / Image</SelectItem>
+                <SelectItem value="image">Screenshot / Image (Single or Multiple)</SelectItem>
                 <SelectItem value="link">URL / Web Link</SelectItem>
-                <SelectItem value="file">File / Document</SelectItem>
+                <SelectItem value="file">File / Document (Single or Multiple)</SelectItem>
                 <SelectItem value="text">Written Sign-off / Note</SelectItem>
               </SelectContent>
             </Select>
@@ -1244,32 +1510,44 @@ function SubmitProofDialog({ task }: { task: Task }) {
           {type === "image" ? (
             <div className="space-y-2">
               <Label htmlFor="proof-file" className="text-xs">
-                Upload Screenshot / Image (JPEG, PNG, WebP · max 2 MB)
+                Upload Screenshot(s) / Image(s) (JPEG, PNG, WebP · select one or multiple files)
               </Label>
               <Input
                 id="proof-file"
                 type="file"
+                multiple
                 accept="image/jpeg,image/png,image/webp"
                 onChange={(e) => void handleFileUpload(e)}
                 className="text-xs"
               />
               {value && isSafeImageSrc(value) && (
-                <div className="mt-2 rounded-lg border p-1 bg-muted/40 max-h-36 overflow-hidden flex justify-center">
-                  <img src={value} alt="Preview" className="max-h-32 rounded object-contain" />
+                <div className="mt-2 rounded-lg border p-1.5 bg-muted/40 max-h-36 overflow-hidden flex flex-col items-center gap-1">
+                  <img src={value} alt="Preview" className="max-h-28 rounded object-contain" />
+                  {fileName && (
+                    <span className="text-[11px] text-muted-foreground truncate max-w-full">
+                      {fileName}
+                    </span>
+                  )}
                 </div>
               )}
             </div>
           ) : type === "file" ? (
             <div className="space-y-2">
               <Label htmlFor="proof-file-doc" className="text-xs">
-                Upload Document / File
+                Upload Document(s) / File(s) (select one or multiple files)
               </Label>
               <Input
                 id="proof-file-doc"
                 type="file"
-                onChange={handleFileUpload}
+                multiple
+                onChange={(e) => void handleFileUpload(e)}
                 className="text-xs"
               />
+              {fileName && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
+                  Attached: {fileName}
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -1290,7 +1568,7 @@ function SubmitProofDialog({ task }: { task: Task }) {
 
           <div className="space-y-2">
             <Label htmlFor="proof-note" className="text-xs">
-              Optional Comments / Context
+              Optional Comments / Context for this proof
             </Label>
             <Textarea
               id="proof-note"
@@ -1302,50 +1580,77 @@ function SubmitProofDialog({ task }: { task: Task }) {
             />
           </div>
 
+          <div className="flex items-center justify-between gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!value.trim()}
+              onClick={handleStageCurrent}
+              className="gap-1.5 text-xs"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add to queue &amp; attach another
+            </Button>
+            {stagedProofs.length > 0 && (
+              <span className="text-xs font-semibold text-primary">
+                {stagedProofs.length} item(s) staged
+              </span>
+            )}
+          </div>
+
+          {stagedProofs.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-primary/30 bg-primary/5 p-3">
+              <p className="text-xs font-semibold text-foreground">
+                Staged Proofs Ready to Submit ({stagedProofs.length})
+              </p>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                {stagedProofs.map((sp, idx) => (
+                  <div
+                    key={sp.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant="outline" className="text-[10px] uppercase font-mono">
+                          #{idx + 1} {sp.type}
+                        </Badge>
+                        <span className="truncate font-medium text-foreground">
+                          {sp.fileName ||
+                            (sp.type === "image" ? "Screenshot image" : sp.value.slice(0, 48))}
+                        </span>
+                      </div>
+                      {sp.note && (
+                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                          Note: {sp.note}
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-6 w-6 text-muted-foreground hover:text-destructive"
+                      onClick={() => removeStagedProof(sp.id)}
+                      aria-label="Remove staged proof"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <Button
             className="w-full"
-            disabled={!value.trim()}
-            onClick={() => {
-              let submittedValue = value.trim();
-              if (type === "link") {
-                const safeUrl = sanitizeExternalUrl(submittedValue);
-                if (!safeUrl) {
-                  toast.error("Please enter a valid http:// or https:// URL.");
-                  return;
-                }
-                submittedValue = safeUrl;
-              }
-              update((d) => {
-                const t = d.tasks.find((x) => x.id === task.id);
-                if (!t) return;
-                t.proofs.push({
-                  id: newId(),
-                  type,
-                  value: submittedValue,
-                  note: note.trim(),
-                  submittedAt: isoNow(),
-                });
-                t.status = "submitted";
-              });
-              const adminUser = state.users.find(
-                (u) => u.role === "admin" || u.role === "super_admin",
-              );
-              if (adminUser) {
-                notify(
-                  adminUser.id,
-                  "Proof Submitted",
-                  `${me?.fullName} submitted proof for "${task.title}".`,
-                  "/tasks",
-                );
-              }
-              log("Task proof submitted", task.title);
-              toast.success("Proof submitted successfully.");
-              setOpen(false);
-              setValue("");
-              setNote("");
-            }}
+            disabled={submitting || (!value.trim() && stagedProofs.length === 0)}
+            onClick={() => void handleSubmitAllProofs()}
           >
-            Submit Proof for Review
+            {submitting
+              ? "Submitting Proof(s)…"
+              : stagedProofs.length + (value.trim() ? 1 : 0) > 1
+                ? `Submit ${stagedProofs.length + (value.trim() ? 1 : 0)} Proofs for Review`
+                : "Submit Proof for Review"}
           </Button>
         </div>
       </DialogContent>

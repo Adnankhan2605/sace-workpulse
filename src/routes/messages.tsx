@@ -260,6 +260,7 @@ function MessagesPage() {
     state,
     me,
     canEditModule,
+    refreshAccounts,
     sendChatMessage,
     startDirectChat,
     createGroupChannel,
@@ -271,9 +272,15 @@ function MessagesPage() {
   const isAdmin = me?.role === "super_admin" || me?.role === "admin";
   const canEditMessages = canEditModule("messages_tickets");
 
+  React.useEffect(() => {
+    void refreshAccounts();
+  }, [refreshAccounts]);
+
   const [activeTab, setActiveTab] = React.useState<InboxFilterTab>("all");
   const [unreadOnly, setUnreadOnly] = React.useState(false);
   const [convoSearch, setConvoSearch] = React.useState("");
+  const [directChatSearch, setDirectChatSearch] = React.useState("");
+  const [channelMemberSearch, setChannelMemberSearch] = React.useState("");
   const [activeId, setActiveId] = React.useState<string | null>(null);
   const [draft, setDraft] = React.useState("");
   const [attachMenuOpen, setAttachMenuOpen] = React.useState(false);
@@ -297,6 +304,20 @@ function MessagesPage() {
   const [announcementTitle, setAnnouncementTitle] = React.useState("");
   const [announcementBody, setAnnouncementBody] = React.useState("");
   const [memberToAdd, setMemberToAdd] = React.useState("");
+
+  const companyDirectoryUsers = React.useMemo(
+    () =>
+      state.users
+        .filter(
+          (u) =>
+            u.id !== me?.id &&
+            u.active &&
+            u.id !== "u-superadmin" &&
+            u.email.toLowerCase() !== "superadmin@sace.com",
+        )
+        .sort((a, b) => a.fullName.localeCompare(b.fullName)),
+    [state.users, me?.id],
+  );
 
   const messagesEndRef = React.useRef<HTMLDivElement>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -1458,18 +1479,37 @@ function MessagesPage() {
               <MessageSquarePlus className="h-5 w-5 text-primary" /> Start 1:1 Direct Chat
             </DialogTitle>
             <DialogDescription>
-              Select any team member to start a private direct conversation.
+              Select any team member across any department to start a private direct conversation.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 pt-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={directChatSearch}
+                onChange={(e) => setDirectChatSearch(e.target.value)}
+                placeholder="Search by name, department, or designation…"
+                className="h-9 pl-8 text-xs"
+              />
+            </div>
+
             <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
               <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Team Directory ({state.users.filter((u) => u.id !== me.id && u.active).length})
+                Company Directory ({companyDirectoryUsers.length})
               </p>
               <div className="space-y-1">
-                {state.users
-                  .filter((u) => u.id !== me.id && u.active)
+                {companyDirectoryUsers
+                  .filter((u) => {
+                    const q = directChatSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      u.fullName.toLowerCase().includes(q) ||
+                      u.department.toLowerCase().includes(q) ||
+                      u.designation.toLowerCase().includes(q) ||
+                      u.username.toLowerCase().includes(q)
+                    );
+                  })
                   .map((u) => {
                     const isPunched = state.attendance.some(
                       (a) => a.userId === u.id && a.date === todayKey && a.punchIn && !a.punchOut,
@@ -1489,7 +1529,14 @@ function MessagesPage() {
                             size={36}
                           />
                           <div>
-                            <p className="text-xs font-semibold text-foreground">{u.fullName}</p>
+                            <div className="flex items-center gap-1.5">
+                              <p className="text-xs font-semibold text-foreground">{u.fullName}</p>
+                              {u.isDepartmentHead ? (
+                                <span className="rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-purple-600 dark:text-purple-300">
+                                  Dept Head
+                                </span>
+                              ) : null}
+                            </div>
                             <p className="text-[11px] text-muted-foreground">
                               {u.designation} · {u.department}
                             </p>
@@ -1504,7 +1551,7 @@ function MessagesPage() {
                                 : "bg-muted text-muted-foreground",
                             )}
                           >
-                            {isPunched ? "Punched in" : "Off duty"}
+                            {isPunched ? "Punched in" : "Active"}
                           </span>
                         </div>
                       </button>
@@ -1554,29 +1601,43 @@ function MessagesPage() {
 
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label className="text-xs font-semibold">Invite Members</Label>
+                <Label className="text-xs font-semibold">
+                  Invite Members ({companyDirectoryUsers.length} accounts)
+                </Label>
                 <button
                   type="button"
                   onClick={() => {
-                    const allOtherIds = state.users
-                      .filter((u) => u.id !== me.id && u.active)
-                      .map((u) => u.id);
+                    const allOtherIds = companyDirectoryUsers.map((u) => u.id);
                     setSelectedGroupMemberIds((prev) =>
                       prev.length === allOtherIds.length ? [] : allOtherIds,
                     );
                   }}
                   className="text-[11px] text-primary hover:underline"
                 >
-                  {selectedGroupMemberIds.length ===
-                  state.users.filter((u) => u.id !== me.id && u.active).length
+                  {selectedGroupMemberIds.length === companyDirectoryUsers.length
                     ? "Deselect all"
                     : "Select all"}
                 </button>
               </div>
 
+              <Input
+                value={channelMemberSearch}
+                onChange={(e) => setChannelMemberSearch(e.target.value)}
+                placeholder="Filter members by name or department…"
+                className="h-8 text-xs"
+              />
+
               <div className="space-y-1 max-h-48 overflow-y-auto pr-1 border rounded-xl p-2 bg-muted/20">
-                {state.users
-                  .filter((u) => u.id !== me.id && u.active)
+                {companyDirectoryUsers
+                  .filter((u) => {
+                    const q = channelMemberSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      u.fullName.toLowerCase().includes(q) ||
+                      u.department.toLowerCase().includes(q) ||
+                      u.designation.toLowerCase().includes(q)
+                    );
+                  })
                   .map((u) => {
                     const isSelected = selectedGroupMemberIds.includes(u.id);
                     return (
@@ -1605,7 +1666,9 @@ function MessagesPage() {
                           <Initials name={u.fullName} color={u.avatarColor} size={26} />
                           <span>{u.fullName}</span>
                         </div>
-                        <span className="text-[10px] text-muted-foreground">{u.designation}</span>
+                        <span className="text-[10px] text-muted-foreground">
+                          {u.designation} · {u.department}
+                        </span>
                       </button>
                     );
                   })}

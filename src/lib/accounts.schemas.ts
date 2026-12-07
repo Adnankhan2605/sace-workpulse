@@ -103,6 +103,12 @@ export function normalizeAccountPayloadKeys(raw: unknown): Record<string, unknow
   ) {
     src["reportingAdminAuthorities"] = src["reporting_admin_authorities"];
   }
+  if (src["departmentHeadId"] === undefined && src["department_head_id"] !== undefined) {
+    src["departmentHeadId"] = src["department_head_id"];
+  }
+  if (src["isDepartmentHead"] === undefined && src["is_department_head"] !== undefined) {
+    src["isDepartmentHead"] = src["is_department_head"];
+  }
   return src;
 }
 
@@ -137,6 +143,8 @@ export const CreateAccountSchema = z.object({
   reportingAdminAuthorities: z
     .record(z.string().min(1).max(64), z.enum(REPORTING_ADMIN_AUTHORITY_VALUES))
     .optional(),
+  departmentHeadId: z.string().max(64).nullable().optional().default(null),
+  isDepartmentHead: OptionalBooleanSchema,
   avatarColor: z.string().trim().min(1).max(48).optional().default("var(--brand-gold)"),
   skipSchedule: z.boolean().optional().default(false),
   casualBalance: OptionalQuotaSchema(12),
@@ -169,6 +177,8 @@ export const SaveAccountSchema = z.object({
   reportingAdminAuthorities: z
     .record(z.string().min(1).max(64), z.enum(REPORTING_ADMIN_AUTHORITY_VALUES))
     .optional(),
+  departmentHeadId: z.string().max(64).nullable().optional(),
+  isDepartmentHead: OptionalBooleanSchema,
   casualBalance: OptionalQuotaSchema(12),
   sickBalance: OptionalQuotaSchema(12),
   shiftStartTime: NullableTimeSchema,

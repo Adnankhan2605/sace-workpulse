@@ -49,7 +49,7 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, me, can, canEditModule, update, log, notify } = useApp();
+  const { state, can, canEditModule, saveLead, log, notify } = useApp();
   const canUpload = can("upload_leads");
   const canEditLeads = canUpload && canEditModule("dashboard");
   const visible = canUpload ? state.leads : state.leads.filter((l) => l.visibility === "public");
@@ -115,12 +115,13 @@ function LeadsPage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => {
+                        onClick={async () => {
                           const next = l.visibility === "public" ? "private" : "public";
-                          update((d) => {
-                            const x = d.leads.find((y) => y.id === l.id);
-                            if (x) x.visibility = next;
-                          });
+                          const res = await saveLead({ ...l, visibility: next });
+                          if (!res.ok) {
+                            toast.error(res.error || "Failed to update dataset visibility.");
+                            return;
+                          }
                           log("Lead dataset visibility changed", `${l.name} → ${next}`);
                           if (next === "public")
                             state.users
@@ -136,11 +137,12 @@ function LeadsPage() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => {
-                          update((d) => {
-                            const x = d.leads.find((y) => y.id === l.id);
-                            if (x) x.locked = !x.locked;
-                          });
+                        onClick={async () => {
+                          const res = await saveLead({ ...l, locked: !l.locked });
+                          if (!res.ok) {
+                            toast.error(res.error || "Failed to update dataset lock status.");
+                            return;
+                          }
                           log(l.locked ? "Lead dataset unlocked" : "Lead dataset locked", l.name);
                           toast.success(l.locked ? "Dataset unlocked for edits" : "Dataset locked");
                         }}
@@ -169,8 +171,9 @@ function LeadsPage() {
 }
 
 function UploadDialog() {
-  const { me, update, log } = useApp();
+  const { me, saveLead, log } = useApp();
   const [open, setOpen] = React.useState(false);
+  const [submitting, setSubmitting] = React.useState(false);
   const [form, setForm] = React.useState({
     name: "",
     description: "",
@@ -276,15 +279,17 @@ function UploadDialog() {
           </div>
           <Button
             className="w-full"
-            disabled={!form.name.trim() || !form.source.trim()}
-            onClick={() => {
-              update((d) => {
-                d.leads.unshift({
+            disabled={submitting || !form.name.trim() || !form.source.trim()}
+            onClick={async () => {
+              if (!me || submitting) return;
+              setSubmitting(true);
+              try {
+                const res = await saveLead({
                   id: newId(),
-                  name: form.name,
-                  description: form.description,
-                  source: form.source,
-                  uploadedById: me!.id,
+                  name: form.name.trim(),
+                  description: form.description.trim(),
+                  source: form.source.trim(),
+                  uploadedById: me.id,
                   uploadedAt: isoNow(),
                   visibility: form.visibility as "public" | "private",
                   locked: form.locked === "locked",
@@ -294,13 +299,19 @@ function UploadDialog() {
                     .map((t) => t.trim())
                     .filter(Boolean),
                 });
-              });
-              log("Lead dataset uploaded", `${form.name} (${form.visibility})`);
-              toast.success("Dataset uploaded");
-              setOpen(false);
+                if (!res.ok) {
+                  toast.error(res.error || "Failed to save lead dataset to database.");
+                  return;
+                }
+                log("Lead dataset uploaded", `${form.name} (${form.visibility})`);
+                toast.success("Dataset uploaded");
+                setOpen(false);
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
-            Upload dataset
+            {submitting ? "Uploading…" : "Upload dataset"}
           </Button>
         </div>
       </DialogContent>

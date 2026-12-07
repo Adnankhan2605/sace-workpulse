@@ -44,6 +44,8 @@ export const users = pgTable("users", {
   weekOffs: jsonb("week_offs").$type<string[] | null>(),
   workMode: text("work_mode").notNull().default("WFO"),
   geoFenceMandatory: boolean("geo_fence_mandatory").notNull().default(true),
+  departmentHeadId: text("department_head_id"),
+  isDepartmentHead: boolean("is_department_head").notNull().default(false),
   lastLoginAt: text("last_login_at"),
   lastActiveAt: text("last_active_at"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
@@ -76,6 +78,33 @@ export const attendance = pgTable("attendance", {
   punchIn: text("punch_in"),
   punchOut: text("punch_out"),
   hours: numeric("hours", { precision: 5, scale: 2 }).notNull().default("0"),
+  status: text("status"),
+  punchInLatitude: numeric("punch_in_latitude", { precision: 10, scale: 6 }),
+  punchInLongitude: numeric("punch_in_longitude", { precision: 10, scale: 6 }),
+  punchInDistanceMeters: numeric("punch_in_distance_meters", { precision: 10, scale: 2 }),
+  geofenceStatus: text("geofence_status"),
+  matchedOfficeId: text("matched_office_id"),
+  matchedOfficeName: text("matched_office_name"),
+  lateMinutes: integer("late_minutes"),
+  requiredLogoutAt: text("required_logout_at"),
+  autoLoggedOut: boolean("auto_logged_out"),
+  autoLogoutAt: text("auto_logout_at"),
+});
+
+export const vaultItems = pgTable("vault_items", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  category: text("category").notNull().default("Passwords"),
+  creatorId: text("creator_id").notNull(),
+  recipientId: text("recipient_id"),
+  visibility: text("visibility").notNull().default("close"),
+  passwordProtected: boolean("password_protected").notNull().default(true),
+  encryptedPayload: text("encrypted_payload").notNull(),
+  iv: text("iv").notNull(),
+  salt: text("salt").notNull(),
+  checkedByRecipient: boolean("checked_by_recipient").notNull().default(false),
+  createdAt: text("created_at").notNull(),
+  unlockedAt: text("unlocked_at"),
 });
 
 export const eodReports = pgTable("eod_reports", {

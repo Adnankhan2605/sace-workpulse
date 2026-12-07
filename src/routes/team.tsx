@@ -253,6 +253,9 @@ function TeamPage() {
                   const managerNames = reportingIds
                     .map((id) => state.users.find((x) => x.id === id)?.fullName)
                     .filter((name): name is string => Boolean(name));
+                  const assignedDepartmentHead = u.departmentHeadId
+                    ? state.users.find((x) => x.id === u.departmentHeadId)
+                    : null;
                   const editable = canEditUsers && (canManageAdmins || u.role === "member");
                   const canEditPolicy =
                     canEditUsers &&
@@ -285,6 +288,11 @@ function TeamPage() {
                             <div>
                               <div className="flex flex-wrap items-center gap-2">
                                 <p className="font-semibold">{u.fullName}</p>
+                                {u.isDepartmentHead ? (
+                                  <span className="inline-flex items-center rounded-md border border-purple-500/30 bg-purple-500/15 px-2 py-0.5 text-[11px] font-semibold text-purple-700 dark:text-purple-300">
+                                    Department Head
+                                  </span>
+                                ) : null}
                                 {(u.role === "member" ||
                                   (u.role === "admin" && reportingIds.length > 0)) && (
                                   <ReportingAuthorityBadge
@@ -300,6 +308,9 @@ function TeamPage() {
                               </p>
                               <p className="text-xs text-muted-foreground">
                                 Reports to {managerNames.length > 0 ? managerNames.join(", ") : "—"}{" "}
+                                {assignedDepartmentHead
+                                  ? `· Dept Head: ${assignedDepartmentHead.fullName} `
+                                  : ""}
                                 · CL {u.casualBalance} · SL {u.sickBalance}
                               </p>
                               {u.dailyVision && (

@@ -122,6 +122,10 @@ interface Ctx {
   update: (fn: (draft: AppState) => void) => void;
   createTask: (task: Task) => Promise<Result & { task?: Task }>;
   refreshTasks: (explicitToken?: string) => Promise<Task[] | null>;
+  saveVaultItem: (item: VaultItem) => Promise<Result & { item?: VaultItem }>;
+  deleteVaultItem: (id: string) => Promise<Result>;
+  saveLead: (lead: LeadDataset) => Promise<Result & { lead?: LeadDataset }>;
+  saveTicket: (ticket: Ticket) => Promise<Result & { ticket?: Ticket }>;
   punchInWithLocation: (
     source?: "dashboard" | "header" | "attendance",
   ) => Promise<PunchInLocationResult>;
@@ -1197,6 +1201,193 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const persistSingleVaultItemToServer = React.useCallback(
+    async (item: VaultItem): Promise<Result & { item?: VaultItem }> => {
+      const token = (getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/vault", {
+          method: "POST",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ item }),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          success?: boolean;
+          item?: VaultItem;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok && res.item) {
+          const confirmedItem = res.item;
+          setDbConnected(true);
+          setState((prev) => {
+            const list = prev.vaultItems ?? [];
+            const exists = list.some((v) => v.id === confirmedItem.id);
+            const nextVaults = exists
+              ? list.map((v) => (v.id === confirmedItem.id ? confirmedItem : v))
+              : [confirmedItem, ...list];
+            return { ...prev, vaultItems: nextVaults };
+          });
+          return { ok: true, item: confirmedItem };
+        }
+        console.error("[Workpulse Vault API] Failed to persist vault item:", response.status, res);
+        return {
+          ok: false,
+          error: res?.error || "Failed to save vault item to database. Please try again.",
+        };
+      } catch (err) {
+        console.error("[Workpulse Vault API] Network error persisting vault item:", err);
+        return {
+          ok: false,
+          error: errMessage(err, "Network error saving vault item to database."),
+        };
+      }
+    },
+    [],
+  );
+
+  const deleteSingleVaultItemFromServer = React.useCallback(async (id: string): Promise<Result> => {
+    const token = (getClientSessionToken() ?? "").trim();
+    try {
+      const response = await fetch(`/api/vault/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+        body: JSON.stringify({ id }),
+      });
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (response.ok && res?.ok) {
+        setDbConnected(true);
+        setState((prev) => ({
+          ...prev,
+          vaultItems: (prev.vaultItems ?? []).filter((v) => v.id !== id),
+        }));
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: res?.error || "Failed to delete vault item from database.",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: errMessage(err, "Network error deleting vault item."),
+      };
+    }
+  }, []);
+
+  const persistSingleLeadToServer = React.useCallback(
+    async (lead: LeadDataset): Promise<Result & { lead?: LeadDataset }> => {
+      const token = (getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/leads", {
+          method: "POST",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ lead }),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          success?: boolean;
+          lead?: LeadDataset;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok && res.lead) {
+          const confirmedLead = res.lead;
+          setDbConnected(true);
+          setState((prev) => {
+            const list = prev.leads ?? [];
+            const exists = list.some((l) => l.id === confirmedLead.id);
+            const nextLeads = exists
+              ? list.map((l) => (l.id === confirmedLead.id ? confirmedLead : l))
+              : [confirmedLead, ...list];
+            return { ...prev, leads: nextLeads };
+          });
+          return { ok: true, lead: confirmedLead };
+        }
+        console.error("[Workpulse Leads API] Failed to persist lead:", response.status, res);
+        return {
+          ok: false,
+          error: res?.error || "Failed to save lead dataset to database. Please try again.",
+        };
+      } catch (err) {
+        console.error("[Workpulse Leads API] Network error persisting lead:", err);
+        return {
+          ok: false,
+          error: errMessage(err, "Network error saving lead dataset to database."),
+        };
+      }
+    },
+    [],
+  );
+
+  const persistSingleTicketToServer = React.useCallback(
+    async (ticket: Ticket): Promise<Result & { ticket?: Ticket }> => {
+      const token = (getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/support-tickets", {
+          method: "POST",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ ticket }),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          success?: boolean;
+          ticket?: Ticket;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok && res.ticket) {
+          const confirmedTicket = res.ticket;
+          setDbConnected(true);
+          setState((prev) => {
+            const list = prev.tickets ?? [];
+            const exists = list.some((t) => t.id === confirmedTicket.id);
+            const nextTickets = exists
+              ? list.map((t) => (t.id === confirmedTicket.id ? confirmedTicket : t))
+              : [confirmedTicket, ...list];
+            const numericPart = Number(confirmedTicket.code.replace(/[^0-9]/g, "")) || 0;
+            const nextTicketSeq = Math.max(prev.ticketSeq || 1000, numericPart);
+            return { ...prev, tickets: nextTickets, ticketSeq: nextTicketSeq };
+          });
+          return { ok: true, ticket: confirmedTicket };
+        }
+        console.error("[Workpulse Tickets API] Failed to persist ticket:", response.status, res);
+        return {
+          ok: false,
+          error: res?.error || "Failed to save support ticket to database. Please try again.",
+        };
+      } catch (err) {
+        console.error("[Workpulse Tickets API] Network error persisting ticket:", err);
+        return {
+          ok: false,
+          error: errMessage(err, "Network error saving support ticket to database."),
+        };
+      }
+    },
+    [],
+  );
+
   const update = React.useCallback(
     (fn: (draft: AppState) => void) => {
       if (loadedFromServerRef.current) {
@@ -1206,7 +1397,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const draft = JSON.parse(JSON.stringify(prev)) as AppState;
         fn(draft);
 
-        // Detect newly created or modified tasks and immediately persist them via POST /api/tasks
+        // Detect newly created or modified tasks, vault items, leads, and tickets and immediately persist them
         if (sessionUserIdRef.current && loadedFromServerRef.current) {
           const prevTaskMap = new Map((prev.tasks ?? []).map((t) => [t.id, JSON.stringify(t)]));
           for (const nextTask of draft.tasks ?? []) {
@@ -1220,12 +1411,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 .then(() => taskPromise);
             }
           }
+
+          const prevVaultMap = new Map(
+            (prev.vaultItems ?? []).map((v) => [v.id, JSON.stringify(v)]),
+          );
+          for (const nextVault of draft.vaultItems ?? []) {
+            const prevSerialized = prevVaultMap.get(nextVault.id);
+            if (!prevSerialized || prevSerialized !== JSON.stringify(nextVault)) {
+              const vaultPromise = persistSingleVaultItemToServer(nextVault);
+              pendingSaveRef.current = pendingSaveRef.current
+                .catch(() => {
+                  /* ignore prior error */
+                })
+                .then(() => vaultPromise);
+            }
+          }
+
+          const prevLeadMap = new Map((prev.leads ?? []).map((l) => [l.id, JSON.stringify(l)]));
+          for (const nextLead of draft.leads ?? []) {
+            const prevSerialized = prevLeadMap.get(nextLead.id);
+            if (!prevSerialized || prevSerialized !== JSON.stringify(nextLead)) {
+              const leadPromise = persistSingleLeadToServer(nextLead);
+              pendingSaveRef.current = pendingSaveRef.current
+                .catch(() => {
+                  /* ignore prior error */
+                })
+                .then(() => leadPromise);
+            }
+          }
+
+          const prevTicketMap = new Map((prev.tickets ?? []).map((t) => [t.id, JSON.stringify(t)]));
+          for (const nextTicket of draft.tickets ?? []) {
+            const prevSerialized = prevTicketMap.get(nextTicket.id);
+            if (!prevSerialized || prevSerialized !== JSON.stringify(nextTicket)) {
+              const ticketPromise = persistSingleTicketToServer(nextTicket);
+              pendingSaveRef.current = pendingSaveRef.current
+                .catch(() => {
+                  /* ignore prior error */
+                })
+                .then(() => ticketPromise);
+            }
+          }
         }
 
         return draft;
       });
     },
-    [persistSingleTaskToServer],
+    [
+      persistSingleTaskToServer,
+      persistSingleVaultItemToServer,
+      persistSingleLeadToServer,
+      persistSingleTicketToServer,
+    ],
   );
 
   const log = React.useCallback(
@@ -1521,6 +1758,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         void refreshTasks();
       }
       return result;
+    },
+    saveVaultItem: async (item: VaultItem) => {
+      const savePromise = persistSingleVaultItemToServer(item);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => savePromise);
+      return await savePromise;
+    },
+    deleteVaultItem: async (id: string) => {
+      const delPromise = deleteSingleVaultItemFromServer(id);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => delPromise);
+      return await delPromise;
+    },
+    saveLead: async (lead: LeadDataset) => {
+      const savePromise = persistSingleLeadToServer(lead);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => savePromise);
+      return await savePromise;
+    },
+    saveTicket: async (ticket: Ticket) => {
+      const savePromise = persistSingleTicketToServer(ticket);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => savePromise);
+      return await savePromise;
     },
 
     login: async (identifier, password) => {

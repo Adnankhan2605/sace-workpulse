@@ -2031,6 +2031,249 @@ async function handleTasksApi(request: Request): Promise<Response | null> {
   }
 }
 
+async function handleVaultApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/vault" && !url.pathname.startsWith("/api/vault/")) {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (
+    request.method !== "GET" &&
+    request.method !== "POST" &&
+    request.method !== "PUT" &&
+    request.method !== "DELETE"
+  ) {
+    return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        success: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json(
+      { ok: false, success: false, error: "Unauthorized: Please sign in to continue." },
+      401,
+    );
+  }
+
+  try {
+    const { listVaultItemsForAuth, upsertVaultItemForAuth, deleteVaultItemForAuth } =
+      await import("./lib/portal-state.server.ts");
+    const caller = { userId: auth.userId, role: auth.role };
+
+    if (request.method === "GET" && url.pathname === "/api/vault") {
+      const result = await listVaultItemsForAuth(caller);
+      return json(result, 200);
+    }
+
+    if (request.method === "DELETE") {
+      const pathId = url.pathname.startsWith("/api/vault/")
+        ? decodeURIComponent(url.pathname.slice("/api/vault/".length)).trim()
+        : "";
+      const bodyPayload = await request.json().catch(() => ({}));
+      const result = await deleteVaultItemForAuth(caller, pathId ? { id: pathId } : bodyPayload);
+      return json(result, 200);
+    }
+
+    const payload = await request.json();
+    const result = await upsertVaultItemForAuth(caller, payload);
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Vault API Error]", err);
+    const message = err instanceof Error ? err.message : "Failed to save vault item.";
+    const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+    return json({ ok: false, success: false, error: message }, status);
+  }
+}
+
+async function handleLeadsApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/leads") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+    return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        success: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json(
+      { ok: false, success: false, error: "Unauthorized: Please sign in to continue." },
+      401,
+    );
+  }
+
+  try {
+    const { listLeadsForAuth, upsertLeadForAuth } = await import("./lib/portal-state.server.ts");
+    const caller = { userId: auth.userId, role: auth.role };
+
+    if (request.method === "GET") {
+      const result = await listLeadsForAuth(caller);
+      return json(result, 200);
+    }
+
+    const payload = await request.json();
+    const result = await upsertLeadForAuth(caller, payload);
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Leads API Error]", err);
+    const message = err instanceof Error ? err.message : "Failed to save lead dataset.";
+    const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+    return json({ ok: false, success: false, error: message }, status);
+  }
+}
+
+async function handleSupportTicketsApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/support-tickets" && url.pathname !== "/api/tickets") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+    return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        success: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json(
+      { ok: false, success: false, error: "Unauthorized: Please sign in to continue." },
+      401,
+    );
+  }
+
+  try {
+    const { listTicketsForAuth, upsertTicketForAuth } =
+      await import("./lib/portal-state.server.ts");
+    const caller = { userId: auth.userId, role: auth.role };
+
+    if (request.method === "GET") {
+      const result = await listTicketsForAuth(caller);
+      return json(result, 200);
+    }
+
+    const payload = await request.json();
+    const result = await upsertTicketForAuth(caller, payload);
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Support Tickets API Error]", err);
+    const message = err instanceof Error ? err.message : "Failed to save support ticket.";
+    const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+    return json({ ok: false, success: false, error: message }, status);
+  }
+}
+
+async function handleLeaderboardApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/api/leaderboard") {
+    return null;
+  }
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+
+  if (request.method !== "GET") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
+  const { hasPostgresConfig } = await import("./db/index.ts");
+  if (!hasPostgresConfig()) {
+    return json(
+      {
+        ok: false,
+        error: "External PostgreSQL DATABASE_URL is not configured in Workspace Secrets.",
+      },
+      503,
+    );
+  }
+
+  const { resolveAuthenticatedUserFromRequest } = await import("./lib/auth.server.ts");
+  const auth = await resolveAuthenticatedUserFromRequest(request);
+  if (!auth) {
+    return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
+  }
+
+  try {
+    const { getLeaderboardForAuth } = await import("./lib/portal-state.server.ts");
+    const result = await getLeaderboardForAuth({ userId: auth.userId, role: auth.role });
+    return json(result, 200);
+  } catch (err) {
+    console.error("[Leaderboard API Error]", err);
+    const message = err instanceof Error ? err.message : "Unable to load leaderboard.";
+    return json({ ok: false, error: message }, 500);
+  }
+}
+
 async function handleSettingsConfigApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   if (url.pathname !== "/api/settings/geofence" && url.pathname !== "/api/settings/branding") {
@@ -2117,6 +2360,22 @@ export default {
       const tasksResponse = await handleTasksApi(request);
       if (tasksResponse) {
         return withSecurityHeaders(tasksResponse);
+      }
+      const vaultResponse = await handleVaultApi(request);
+      if (vaultResponse) {
+        return withSecurityHeaders(vaultResponse);
+      }
+      const leadsResponse = await handleLeadsApi(request);
+      if (leadsResponse) {
+        return withSecurityHeaders(leadsResponse);
+      }
+      const supportTicketsResponse = await handleSupportTicketsApi(request);
+      if (supportTicketsResponse) {
+        return withSecurityHeaders(supportTicketsResponse);
+      }
+      const leaderboardResponse = await handleLeaderboardApi(request);
+      if (leaderboardResponse) {
+        return withSecurityHeaders(leaderboardResponse);
       }
       const settingsConfigResponse = await handleSettingsConfigApi(request);
       if (settingsConfigResponse) {

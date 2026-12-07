@@ -59,7 +59,7 @@ const STATUSES: TicketStatus[] = [
 ];
 
 function TicketsPage() {
-  const { state, me, can, canEditModule, update, log, notify } = useApp();
+  const { state, me, can, canEditModule, update, saveTicket, log, notify } = useApp();
   const isAgent = can("view_all_tickets");
   const canEditTickets = canEditModule("messages_tickets");
   const [filter, setFilter] = React.useState<"all" | TicketStatus>("all");
@@ -86,11 +86,12 @@ function TicketsPage() {
                   variant="outline"
                   size="sm"
                   className="rounded-full text-xs"
-                  onClick={() => {
+                  onClick={async () => {
+                    const createdTickets = state.tickets.filter((t) => t.status === "created");
+                    for (const t of createdTickets) {
+                      await saveTicket({ ...t, status: "open" });
+                    }
                     update((d) => {
-                      d.tickets.forEach((t) => {
-                        if (t.status === "created") t.status = "open";
-                      });
                       d.notifications.forEach((n) => {
                         if (n.userId === me?.id && n.href?.startsWith("/tickets")) {
                           n.read = true;
@@ -180,13 +181,16 @@ function TicketsPage() {
                     <div className="mt-3 flex flex-wrap items-center gap-2">
                       <Select
                         value={t.status}
-                        onValueChange={(v) => {
-                          update((d) => {
-                            const target = d.tickets.find((x) => x.id === t.id);
-                            if (!target) return;
-                            target.status = v as TicketStatus;
-                            target.ownerId = target.ownerId ?? me!.id;
+                        onValueChange={async (v) => {
+                          const res = await saveTicket({
+                            ...t,
+                            status: v as TicketStatus,
+                            ownerId: t.ownerId ?? me!.id,
                           });
+                          if (!res.ok) {
+                            toast.error(res.error || "Failed to update ticket status.");
+                            return;
+                          }
                           log("ticket_status", `${t.code} → ${v}`);
                           notify(
                             t.createdById,
@@ -211,12 +215,12 @@ function TicketsPage() {
                         <Button
                           size="sm"
                           variant="outline"
-                          onClick={() =>
-                            update((d) => {
-                              const target = d.tickets.find((x) => x.id === t.id);
-                              if (target) target.ownerId = me!.id;
-                            })
-                          }
+                          onClick={async () => {
+                            const res = await saveTicket({ ...t, ownerId: me!.id });
+                            if (!res.ok) {
+                              toast.error(res.error || "Failed to assign ticket.");
+                            }
+                          }}
                         >
                           Assign to me
                         </Button>
@@ -234,27 +238,42 @@ function TicketsPage() {
 }
 
 function ReplyBox({ ticketId, isAgent }: { ticketId: string; isAgent: boolean }) {
-  const { me, update } = useApp();
+  const { state, me, saveTicket } = useApp();
   const [body, setBody] = React.useState("");
   const [internal, setInternal] = React.useState(false);
+  const [sending, setSending] = React.useState(false);
   return (
     <form
       className="mt-3 flex flex-wrap gap-2"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (!body.trim()) return;
-        update((d) => {
-          const t = d.tickets.find((x) => x.id === ticketId);
-          t?.comments.push({
-            id: newId(),
-            authorId: me!.id,
-            body: body.trim(),
-            at: isoNow(),
-            internal,
+        if (!body.trim() || !me || sending) return;
+        const ticket = state.tickets.find((x) => x.id === ticketId);
+        if (!ticket) return;
+        setSending(true);
+        try {
+          const res = await saveTicket({
+            ...ticket,
+            comments: [
+              ...ticket.comments,
+              {
+                id: newId(),
+                authorId: me.id,
+                body: body.trim(),
+                at: isoNow(),
+                internal,
+              },
+            ],
           });
-        });
-        setBody("");
-        toast.success("Reply added");
+          if (!res.ok) {
+            toast.error(res.error || "Failed to save reply.");
+            return;
+          }
+          setBody("");
+          toast.success("Reply added");
+        } finally {
+          setSending(false);
+        }
       }}
     >
       <Input
@@ -274,20 +293,21 @@ function ReplyBox({ ticketId, isAgent }: { ticketId: string; isAgent: boolean })
           Internal
         </Button>
       )}
-      <Button type="submit" size="sm">
-        Reply
+      <Button type="submit" size="sm" disabled={sending}>
+        {sending ? "Sending…" : "Reply"}
       </Button>
     </form>
   );
 }
 
 function NewTicket() {
-  const { me, update, log } = useApp();
+  const { state, me, saveTicket, log } = useApp();
   const [open, setOpen] = React.useState(false);
   const [subject, setSubject] = React.useState("");
   const [description, setDescription] = React.useState("");
   const [category, setCategory] = React.useState<TicketCategory>("platform");
   const [priority, setPriority] = React.useState<Priority>("medium");
+  const [submitting, setSubmitting] = React.useState(false);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -302,31 +322,43 @@ function NewTicket() {
         </DialogHeader>
         <form
           className="space-y-4"
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            if (!subject.trim()) return;
-            update((d) => {
-              const seq = d.ticketSeq + 1;
-              d.ticketSeq = seq;
-              d.tickets.unshift({
+            if (!subject.trim() || !me || submitting) return;
+            setSubmitting(true);
+            try {
+              const nextSeq =
+                Math.max(
+                  state.ticketSeq || 1000,
+                  ...state.tickets.map(
+                    (t) => Number(String(t.code).replace(/[^0-9]/g, "")) || 1000,
+                  ),
+                ) + 1;
+              const res = await saveTicket({
                 id: newId(),
-                code: `TKT-${String(seq).padStart(4, "0")}`,
+                code: `TKT-${String(nextSeq).padStart(4, "0")}`,
                 subject: subject.trim(),
                 category,
                 description: description.trim(),
                 priority,
                 status: "created",
-                createdById: me!.id,
+                createdById: me.id,
                 ownerId: null,
                 createdAt: isoNow(),
                 comments: [],
               });
-            });
-            log("ticket_created", subject.trim());
-            toast.success("Ticket raised");
-            setSubject("");
-            setDescription("");
-            setOpen(false);
+              if (!res.ok) {
+                toast.error(res.error || "Failed to save support ticket to database.");
+                return;
+              }
+              log("ticket_created", subject.trim());
+              toast.success("Ticket raised");
+              setSubject("");
+              setDescription("");
+              setOpen(false);
+            } finally {
+              setSubmitting(false);
+            }
           }}
         >
           <div className="space-y-2">
@@ -379,8 +411,8 @@ function NewTicket() {
               </Select>
             </div>
           </div>
-          <Button type="submit" className="w-full">
-            Submit ticket
+          <Button type="submit" className="w-full" disabled={submitting}>
+            {submitting ? "Submitting…" : "Submit ticket"}
           </Button>
         </form>
       </DialogContent>

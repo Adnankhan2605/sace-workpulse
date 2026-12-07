@@ -56,15 +56,19 @@ async function syncUsersToPortalState(): Promise<void> {
 }
 
 export async function listUsersRecord(caller: CallerContext): Promise<User[]> {
-  if (caller.role !== "super_admin" && caller.role !== "admin") {
-    await assertModuleAccess(caller.userId, caller.role, "user_management", "view");
-  }
   const { loadAuthoritativeUsersFromPostgres } = await import("./auth.server.ts");
   const publicUsers = stripCredentialsFromUsers(await loadAuthoritativeUsersFromPostgres());
   if (caller.role === "super_admin" || caller.role === "admin") {
     return publicUsers;
   }
-  return publicUsers.filter((u) => u.id === caller.userId);
+  return publicUsers.map((u) => {
+    if (u.id === caller.userId) return u;
+    return {
+      ...u,
+      casualBalance: 0,
+      sickBalance: 0,
+    };
+  });
 }
 
 export async function createAccountRecord(
@@ -207,6 +211,12 @@ export async function createAccountRecord(
   const workMode = skipSchedule ? "WFO" : (data.workMode ?? "WFO");
   const geoFenceMandatory = skipSchedule ? true : (data.geoFenceMandatory ?? true);
 
+  const departmentHeadId =
+    data.departmentHeadId && data.departmentHeadId.trim() && data.departmentHeadId.trim() !== id
+      ? data.departmentHeadId.trim()
+      : null;
+  const isDepartmentHead = Boolean(data.isDepartmentHead);
+
   await db.insert(schema.users).values({
     id,
     fullName: data.fullName.trim(),
@@ -220,6 +230,8 @@ export async function createAccountRecord(
     reportingAdminIds: validReportingAdminIds,
     reportingAdminAuthority,
     reportingAdminAuthorities,
+    departmentHeadId,
+    isDepartmentHead,
     active: true,
     dailyVision: null,
     avatarColor:
@@ -248,6 +260,10 @@ export async function createAccountRecord(
   await syncUsersToPortalState();
   const createdPublicUser = toPublicUser(persisted);
   publishBroadcast("user:created", { user: createdPublicUser });
+  publishBroadcast("portal:updated", {
+    actorId: caller.userId,
+    areas: ["users", "leaderboard"],
+  });
 
   return {
     ok: true as const,
@@ -522,6 +538,13 @@ export async function saveAccountRecord(
         : fallbackAuthority;
   }
 
+  if (data.departmentHeadId !== undefined) {
+    const cleanHeadId = data.departmentHeadId?.trim() || null;
+    dbPatch.departmentHeadId = cleanHeadId && cleanHeadId !== data.userId ? cleanHeadId : null;
+  }
+  if (data.isDepartmentHead !== undefined) {
+    dbPatch.isDepartmentHead = Boolean(data.isDepartmentHead);
+  }
   if (data.casualBalance !== undefined) dbPatch.casualBalance = data.casualBalance;
   if (data.sickBalance !== undefined) dbPatch.sickBalance = data.sickBalance;
   if (data.shiftStartTime !== undefined) dbPatch.shiftStartTime = data.shiftStartTime;
@@ -587,6 +610,10 @@ export async function saveAccountRecord(
   const updatedPublicUser = refreshed[0] ? toPublicUser(refreshed[0]) : undefined;
   if (updatedPublicUser) {
     publishBroadcast("user:updated", { user: updatedPublicUser });
+    publishBroadcast("portal:updated", {
+      actorId: caller.userId,
+      areas: ["users", "leaderboard"],
+    });
   }
 
   return {

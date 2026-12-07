@@ -1,7 +1,16 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { Award, Crown, Medal, Trophy } from "lucide-react";
+import {
+  Award,
+  CalendarCheck2,
+  CheckCircle2,
+  Crown,
+  Medal,
+  RefreshCw,
+  ShieldCheck,
+  Trophy,
+} from "lucide-react";
 import { AppShell, EmptyState, Initials, PageHeader } from "@/components/app-shell";
 import { StatCard } from "@/components/portal-ui";
 import { Button } from "@/components/ui/button";
@@ -25,6 +34,8 @@ import {
 } from "@/components/ui/select";
 import { useApp, newId } from "@/lib/store";
 import { monthKey } from "@/lib/format";
+import { getClientSessionToken } from "@/lib/portal-session-client";
+import type { LeaderboardEntry, RecognitionAward } from "@/lib/types";
 
 export const Route = createFileRoute("/leaderboard")({
   head: () => ({
@@ -61,48 +72,195 @@ const AWARD_TYPES = [
 function LeaderboardPage() {
   const { state, can, canEditModule } = useApp();
   const canNominate = can("manage_recognition") && canEditModule("dashboard");
+  const [serverEntries, setServerEntries] = React.useState<LeaderboardEntry[] | null>(null);
+  const [serverAwards, setServerAwards] = React.useState<RecognitionAward[] | null>(null);
+  const [refreshing, setRefreshing] = React.useState(false);
 
-  const rows = state.users
-    .filter((u) => u.active)
-    .map((u) => {
-      const tasks = state.tasks.filter((t) => t.assigneeId === u.id);
-      const done = tasks.filter((t) => t.status === "completed" || t.status === "approved").length;
-      const present = state.attendance.filter((a) => a.userId === u.id).length;
-      const awards = state.awards.filter((a) => a.userId === u.id).length;
-      const score = done * 10 + present * 3 + awards * 15;
-      return { user: u, done, tasks: tasks.length, present, awards, score };
-    })
-    .sort((a, b) => b.score - a.score);
+  const fetchLeaderboard = React.useCallback(async (showSpinner = false) => {
+    if (showSpinner) setRefreshing(true);
+    try {
+      const token = (getClientSessionToken() ?? "").trim();
+      const response = await fetch("/api/leaderboard", {
+        method: "GET",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+      });
+      if (!response.ok) return;
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        leaderboard?: LeaderboardEntry[];
+        awards?: RecognitionAward[];
+      } | null;
+      if (res?.ok && Array.isArray(res.leaderboard)) {
+        setServerEntries(res.leaderboard);
+        if (Array.isArray(res.awards)) {
+          setServerAwards(res.awards);
+        }
+      }
+    } catch {
+      /* ignore background fetch error; fallback to computed rows */
+    } finally {
+      if (showSpinner) setRefreshing(false);
+    }
+  }, []);
 
-  const featured = state.awards.filter((a) => a.featured);
+  React.useEffect(() => {
+    void fetchLeaderboard(false);
+  }, [fetchLeaderboard, state.users.length, state.tasks, state.attendance, state.awards]);
+
+  React.useEffect(() => {
+    const onPortalUpdated = () => {
+      void fetchLeaderboard(false);
+    };
+    window.addEventListener("workpulse:portal-updated", onPortalUpdated);
+    window.addEventListener("workpulse:user-updated", onPortalUpdated);
+    return () => {
+      window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
+      window.removeEventListener("workpulse:user-updated", onPortalUpdated);
+    };
+  }, [fetchLeaderboard]);
+
+  const fallbackEntries = React.useMemo<LeaderboardEntry[]>(() => {
+    return state.users
+      .filter((u) => u.active && u.id !== "u-superadmin" && u.email !== "superadmin@sace.com")
+      .map((u) => {
+        const userTasks = state.tasks.filter((t) => t.assigneeId === u.id);
+        const tasksDone = userTasks.filter(
+          (t) => t.status === "completed" || t.status === "approved",
+        ).length;
+        const distinctPresentDates = new Set<string>();
+        for (const a of state.attendance) {
+          if (a.userId !== u.id || !a.date) continue;
+          const isPresentDay =
+            Boolean(a.punchIn) ||
+            (typeof a.hours === "number" && a.hours > 0) ||
+            a.status === "present" ||
+            a.status === "late";
+          if (isPresentDay) {
+            distinctPresentDates.add(a.date);
+          }
+        }
+        const daysPresent = distinctPresentDates.size;
+        const awardsCount = state.awards.filter((a) => a.userId === u.id).length;
+        const score = tasksDone * 10 + daysPresent * 3 + awardsCount * 15;
+        return {
+          userId: u.id,
+          fullName: u.fullName,
+          username: u.username,
+          designation: u.designation,
+          department: u.department,
+          role: u.role,
+          avatarColor: u.avatarColor,
+          avatarUrl: u.avatarUrl,
+          departmentHeadId: u.departmentHeadId ?? null,
+          isDepartmentHead: Boolean(u.isDepartmentHead),
+          daysPresent,
+          tasksDone,
+          totalTasks: userTasks.length,
+          awardsCount,
+          score,
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.tasksDone - a.tasksDone ||
+          b.daysPresent - a.daysPresent ||
+          a.fullName.localeCompare(b.fullName),
+      );
+  }, [state.users, state.tasks, state.attendance, state.awards]);
+
+  const rows = React.useMemo<LeaderboardEntry[]>(() => {
+    if (!serverEntries || serverEntries.length === 0) {
+      return fallbackEntries;
+    }
+    const mergedById = new Map<string, LeaderboardEntry>();
+    for (const entry of serverEntries) {
+      mergedById.set(entry.userId, entry);
+    }
+    for (const fb of fallbackEntries) {
+      const existing = mergedById.get(fb.userId);
+      if (!existing) {
+        mergedById.set(fb.userId, fb);
+      } else {
+        const latestUser = state.users.find((u) => u.id === fb.userId);
+        if (latestUser) {
+          mergedById.set(fb.userId, {
+            ...existing,
+            fullName: latestUser.fullName,
+            designation: latestUser.designation,
+            department: latestUser.department,
+            avatarColor: latestUser.avatarColor,
+            avatarUrl: latestUser.avatarUrl,
+            departmentHeadId: latestUser.departmentHeadId ?? existing.departmentHeadId ?? null,
+            isDepartmentHead: Boolean(latestUser.isDepartmentHead ?? existing.isDepartmentHead),
+          });
+        }
+      }
+    }
+    return Array.from(mergedById.values()).sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.tasksDone - a.tasksDone ||
+        b.daysPresent - a.daysPresent ||
+        a.fullName.localeCompare(b.fullName),
+    );
+  }, [serverEntries, fallbackEntries, state.users]);
+
+  const allAwards = serverAwards ?? state.awards;
+  const featured = allAwards.filter((a) => a.featured);
 
   return (
     <>
       <PageHeader
         title="Leaderboard & Recognition"
-        description="Consistency, delivery and impact — celebrated every month."
-        actions={canNominate ? <NominateDialog /> : null}
+        description="Organization-wide performance rankings across every department — celebrating consistency, attendance, and task delivery."
+        actions={
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void fetchLeaderboard(true)}
+              disabled={refreshing}
+              className="gap-1.5"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+            {canNominate ? (
+              <NominateDialog onPublished={() => void fetchLeaderboard(false)} />
+            ) : null}
+          </div>
+        }
       />
 
       <div className="mb-6 grid gap-4 sm:grid-cols-3">
-        <StatCard label="Top performer" value={rows[0]?.user.fullName ?? "—"} icon={Crown} />
-        <StatCard label="Awards given" value={state.awards.length} icon={Trophy} accent="purple" />
-        <StatCard label="Featured this month" value={featured.length} icon={Award} accent="teal" />
+        <StatCard label="Top performer" value={rows[0]?.fullName ?? "—"} icon={Crown} />
+        <StatCard label="Active members ranked" value={rows.length} icon={Trophy} accent="purple" />
+        <StatCard label="Featured awards" value={featured.length} icon={Award} accent="teal" />
       </div>
 
       {featured.length > 0 && (
         <div className="mb-6 grid gap-4 md:grid-cols-2">
           {featured.map((a) => {
             const u = state.users.find((x) => x.id === a.userId);
+            const entry = rows.find((x) => x.userId === a.userId);
             return (
               <Card key={a.id} className="rounded-2xl border-primary/30 bg-primary/5">
                 <CardContent className="flex gap-4 p-5">
-                  <Initials name={u?.fullName ?? "?"} color={u?.avatarColor} size={48} />
+                  <Initials
+                    name={u?.fullName ?? entry?.fullName ?? "?"}
+                    color={u?.avatarColor ?? entry?.avatarColor}
+                    size={48}
+                  />
                   <div>
                     <p className="text-xs font-semibold uppercase tracking-wide text-primary">
                       {a.type}
                     </p>
-                    <p className="font-semibold">{u?.fullName}</p>
+                    <p className="font-semibold">{u?.fullName ?? entry?.fullName}</p>
                     <p className="mt-1 text-sm text-muted-foreground">{a.reason}</p>
                     {a.quote ? <p className="mt-2 text-sm italic">“{a.quote}”</p> : null}
                   </div>
@@ -123,35 +281,66 @@ function LeaderboardPage() {
                 <tr>
                   <th className="px-5 py-3">#</th>
                   <th className="px-5 py-3">Member</th>
-                  <th className="px-5 py-3">Tasks done</th>
-                  <th className="px-5 py-3">Days present</th>
+                  <th className="px-5 py-3">Department</th>
+                  <th className="px-5 py-3">Days Present</th>
+                  <th className="px-5 py-3">Tasks Done</th>
                   <th className="px-5 py-3">Awards</th>
                   <th className="px-5 py-3">Score</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((r, i) => (
-                  <tr key={r.user.id} className="border-t border-border">
+                  <tr key={r.userId} className="border-t border-border hover:bg-muted/20">
                     <td className="px-5 py-3 font-semibold">
-                      {i < 3 ? <Medal className="h-4 w-4 text-primary" /> : i + 1}
+                      {i < 3 ? (
+                        <span className="inline-flex items-center gap-1 text-primary">
+                          <Medal className="h-4 w-4" /> #{i + 1}
+                        </span>
+                      ) : (
+                        `#${i + 1}`
+                      )}
                     </td>
                     <td className="px-5 py-3">
                       <span className="flex items-center gap-3">
-                        <Initials name={r.user.fullName} color={r.user.avatarColor} size={30} />
+                        <Initials
+                          name={r.fullName}
+                          color={r.avatarColor}
+                          avatarUrl={r.avatarUrl}
+                          size={32}
+                        />
                         <span>
-                          <span className="block font-medium">{r.user.fullName}</span>
+                          <span className="flex items-center gap-1.5 font-medium">
+                            {r.fullName}
+                            {r.isDepartmentHead ? (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-purple-600 dark:text-purple-300">
+                                <ShieldCheck className="h-3 w-3" /> Dept Head
+                              </span>
+                            ) : null}
+                          </span>
                           <span className="block text-xs text-muted-foreground">
-                            {r.user.designation}
+                            {r.designation}
                           </span>
                         </span>
                       </span>
                     </td>
+                    <td className="px-5 py-3 text-xs text-muted-foreground">{r.department}</td>
                     <td className="px-5 py-3">
-                      {r.done}/{r.tasks}
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        <CalendarCheck2 className="h-3.5 w-3.5" />
+                        {r.daysPresent} {r.daysPresent === 1 ? "day" : "days"}
+                      </span>
                     </td>
-                    <td className="px-5 py-3">{r.present}</td>
-                    <td className="px-5 py-3">{r.awards}</td>
-                    <td className="px-5 py-3 font-semibold text-primary">{r.score}</td>
+                    <td className="px-5 py-3">
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/25 bg-blue-500/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {r.tasksDone} {r.tasksDone === 1 ? "task" : "tasks"}
+                        <span className="text-[11px] font-normal text-muted-foreground">
+                          / {r.totalTasks}
+                        </span>
+                      </span>
+                    </td>
+                    <td className="px-5 py-3 tabular-nums">{r.awardsCount}</td>
+                    <td className="px-5 py-3 font-semibold text-primary tabular-nums">{r.score}</td>
                   </tr>
                 ))}
               </tbody>
@@ -163,14 +352,22 @@ function LeaderboardPage() {
   );
 }
 
-function NominateDialog() {
-  const { state, me, update, notify, log, visibleUsers } = useApp();
+function NominateDialog({ onPublished }: { onPublished?: () => void }) {
+  const { state, me, update, notify, log } = useApp();
   const [open, setOpen] = React.useState(false);
-  const people = visibleUsers().filter((u) => u.active);
+  const people = state.users.filter(
+    (u) => u.active && u.id !== "u-superadmin" && u.email !== "superadmin@sace.com",
+  );
   const [userId, setUserId] = React.useState(people[0]?.id ?? "");
   const [type, setType] = React.useState(AWARD_TYPES[0]!);
   const [reason, setReason] = React.useState("");
   const [quote, setQuote] = React.useState("");
+
+  React.useEffect(() => {
+    if (!userId && people[0]?.id) {
+      setUserId(people[0].id);
+    }
+  }, [people, userId]);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -212,6 +409,7 @@ function NominateDialog() {
             setReason("");
             setQuote("");
             setOpen(false);
+            onPublished?.();
           }}
         >
           <div className="space-y-2">
@@ -223,7 +421,7 @@ function NominateDialog() {
               <SelectContent>
                 {people.map((u) => (
                   <SelectItem key={u.id} value={u.id}>
-                    {u.fullName}
+                    {u.fullName} · {u.department}
                   </SelectItem>
                 ))}
               </SelectContent>

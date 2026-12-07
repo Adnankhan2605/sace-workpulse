@@ -43,8 +43,28 @@ export interface User {
   weekOffs?: string[] | null;
   workMode?: WorkMode;
   geoFenceMandatory?: boolean;
+  departmentHeadId?: string | null;
+  isDepartmentHead?: boolean;
   lastLoginAt?: string | null;
   lastActiveAt?: string | null;
+}
+
+export interface LeaderboardEntry {
+  userId: string;
+  fullName: string;
+  username: string;
+  designation: string;
+  department: string;
+  role: Role;
+  avatarColor: string;
+  avatarUrl?: string | null;
+  departmentHeadId?: string | null;
+  isDepartmentHead?: boolean;
+  daysPresent: number;
+  tasksDone: number;
+  totalTasks: number;
+  awardsCount: number;
+  score: number;
 }
 
 export type AttendanceStatus =
@@ -139,12 +159,17 @@ export type TaskStatus =
 export type Priority = "low" | "medium" | "high" | "urgent";
 export type ProofType = "image" | "file" | "link" | "any";
 
+export type TaskProofStatus = "pending" | "approved" | "rejected" | "revision_requested";
+
 export interface TaskProof {
   id: string;
   type: "image" | "file" | "link" | "text";
   value: string;
+  url?: string;
+  fileName?: string;
   note: string;
   submittedAt: string;
+  status?: TaskProofStatus;
 }
 
 export interface TaskComment {

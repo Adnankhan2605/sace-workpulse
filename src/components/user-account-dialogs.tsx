@@ -553,6 +553,18 @@ export function CreateUserForm({
     [state.users],
   );
 
+  const departmentHeadCandidates = React.useMemo(
+    () =>
+      state.users
+        .filter((u) => u.active && u.email.toLowerCase() !== "superadmin@sace.com")
+        .sort(
+          (a, b) =>
+            Number(Boolean(b.isDepartmentHead)) - Number(Boolean(a.isDepartmentHead)) ||
+            a.fullName.localeCompare(b.fullName),
+        ),
+    [state.users],
+  );
+
   const [busyMode, setBusyMode] = React.useState<"skip" | "schedule" | null>(null);
   const [scheduleExpanded, setScheduleExpanded] = React.useState(false);
 
@@ -563,6 +575,8 @@ export function CreateUserForm({
     designation: "",
     department: "",
     role: "member" as Role,
+    departmentHeadId: "none",
+    isDepartmentHead: false,
     reportingAdminIds: !isSuperAdmin && me?.id ? [me.id] : ([] as string[]),
     reportingAdminAuthorities: (!isSuperAdmin && me?.id
       ? { [me.id]: "assign_and_monitor" }
@@ -613,6 +627,9 @@ export function CreateUserForm({
         ? "monitor_only"
         : (reportingAdminAuthorities[reportingAdminIds[0] ?? ""] ?? "assign_and_monitor");
 
+    const departmentHeadId =
+      core.departmentHeadId && core.departmentHeadId !== "none" ? core.departmentHeadId : null;
+
     setBusyMode(skipSchedule ? "skip" : "schedule");
     const res = await createAccount({
       fullName,
@@ -625,6 +642,8 @@ export function CreateUserForm({
       reportingAdminIds,
       reportingAdminAuthority,
       reportingAdminAuthorities,
+      departmentHeadId,
+      isDepartmentHead: core.isDepartmentHead,
       avatarColor: assignedRole === "member" ? "var(--brand-gold)" : "var(--brand-purple)",
       skipSchedule,
       ...(skipSchedule
@@ -649,6 +668,8 @@ export function CreateUserForm({
     log(
       "account_created",
       `${fullName} (${roleLabel(assignedRole)})${
+        core.isDepartmentHead ? " · Department Head" : ""
+      }${
         skipSchedule
           ? " · default policy"
           : policy.shiftTimingEnabled
@@ -669,6 +690,8 @@ export function CreateUserForm({
       designation: "",
       department: "",
       role: "member",
+      departmentHeadId: "none",
+      isDepartmentHead: false,
       reportingAdminIds: !isSuperAdmin && me?.id ? [me.id] : [],
       reportingAdminAuthorities: !isSuperAdmin && me?.id ? { [me.id]: "assign_and_monitor" } : {},
     });
@@ -757,6 +780,45 @@ export function CreateUserForm({
             </Select>
           </div>
         )}
+
+        <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-dept-head`}>Department Head</Label>
+          <Select
+            value={core.departmentHeadId}
+            onValueChange={(v) => setCore((f) => ({ ...f, departmentHeadId: v }))}
+          >
+            <SelectTrigger id={`${idPrefix}-dept-head`}>
+              <SelectValue placeholder="Assign a Department Head (optional)" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="none">No Department Head Assigned</SelectItem>
+              {departmentHeadCandidates.map((u) => (
+                <SelectItem key={u.id} value={u.id}>
+                  {u.fullName} · {u.department}
+                  {u.isDepartmentHead ? " (Dept Head)" : ` (${roleLabel(u.role)})`}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-2 sm:col-span-2">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-[#5B00A3]" />
+              Designate as Department Head
+            </p>
+            <p className="text-[11px] text-muted-foreground">
+              Mark this user account as a Department Head so team members can be assigned under
+              them.
+            </p>
+          </div>
+          <Switch
+            checked={core.isDepartmentHead}
+            onCheckedChange={(checked) => setCore((f) => ({ ...f, isDepartmentHead: checked }))}
+            aria-label="Designate as Department Head"
+          />
+        </div>
 
         {canRoleHaveReportingAdmins(isSuperAdmin ? core.role : "member") && admins.length > 0 && (
           <div className="space-y-1.5 sm:col-span-2">
@@ -1080,6 +1142,8 @@ export type EditableProfileUser = Pick<
   | "reportingAdminIds"
   | "reportingAdminAuthority"
   | "reportingAdminAuthorities"
+  | "departmentHeadId"
+  | "isDepartmentHead"
   | "active"
 >;
 
@@ -1103,6 +1167,19 @@ export function EditUserProfileDialog({
       ),
     [state.users],
   );
+  const departmentHeadCandidates = React.useMemo(
+    () =>
+      state.users
+        .filter(
+          (u) => u.active && u.id !== user?.id && u.email.toLowerCase() !== "superadmin@sace.com",
+        )
+        .sort(
+          (a, b) =>
+            Number(Boolean(b.isDepartmentHead)) - Number(Boolean(a.isDepartmentHead)) ||
+            a.fullName.localeCompare(b.fullName),
+        ),
+    [state.users, user?.id],
+  );
 
   const [saving, setSaving] = React.useState(false);
   const [fullName, setFullName] = React.useState("");
@@ -1110,6 +1187,8 @@ export function EditUserProfileDialog({
   const [designation, setDesignation] = React.useState("");
   const [department, setDepartment] = React.useState("");
   const [role, setRole] = React.useState<Role>("member");
+  const [departmentHeadId, setDepartmentHeadId] = React.useState<string>("none");
+  const [isDepartmentHead, setIsDepartmentHead] = React.useState(false);
   const [reportingAdminIds, setReportingAdminIds] = React.useState<string[]>([]);
   const [reportingAdminAuthorities, setReportingAdminAuthorities] = React.useState<
     Record<string, ReportingAdminAuthority>
@@ -1129,6 +1208,8 @@ export function EditUserProfileDialog({
     setDesignation(user.designation ?? "");
     setDepartment(user.department ?? "General");
     setRole(user.role ?? "member");
+    setDepartmentHeadId(user.departmentHeadId || "none");
+    setIsDepartmentHead(Boolean(user.isDepartmentHead));
     setReportingAdminIds(ids);
     setReportingAdminAuthorities(auths);
     setActive(user.active ?? true);
@@ -1139,6 +1220,7 @@ export function EditUserProfileDialog({
 
   const isSelf = me?.id === user.id;
   const canEditRole = isSuperAdmin && !isSelf;
+  const canEditDeptHead = isSuperAdmin || me?.role === "admin";
   const canEditTeamAndReporting =
     !isSelf &&
     canRoleHaveReportingAdmins(role) &&
@@ -1184,6 +1266,15 @@ export function EditUserProfileDialog({
       department: department.trim() || "General",
       ...(canEditRole ? { role } : {}),
       ...(canToggleActive ? { active } : {}),
+      ...(canEditDeptHead
+        ? {
+            departmentHeadId:
+              departmentHeadId && departmentHeadId !== "none" && departmentHeadId !== user.id
+                ? departmentHeadId
+                : null,
+            isDepartmentHead,
+          }
+        : {}),
       ...(canEditTeamAndReporting
         ? {
             reportingAdminId: sanitizedIds[0] ?? null,
@@ -1216,8 +1307,8 @@ export function EditUserProfileDialog({
             Edit Profile · {user.fullName}
           </DialogTitle>
           <DialogDescription>
-            Update account details, team assignment, reporting admin, and authority. Changes reflect
-            immediately across the portal.
+            Update account details, team assignment, Department Head, reporting admin, and
+            authority. Changes reflect immediately across the portal.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSave} className="space-y-4">
@@ -1273,6 +1364,45 @@ export function EditUserProfileDialog({
                     <SelectItem value="member">Team Member</SelectItem>
                   </SelectContent>
                 </Select>
+              </div>
+            )}
+
+            {canEditDeptHead && (
+              <div className="space-y-1.5">
+                <Label htmlFor={`edit-prof-dept-head-${user.id}`}>Department Head</Label>
+                <Select value={departmentHeadId} onValueChange={setDepartmentHeadId}>
+                  <SelectTrigger id={`edit-prof-dept-head-${user.id}`}>
+                    <SelectValue placeholder="Assign a Department Head" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">No Department Head Assigned</SelectItem>
+                    {departmentHeadCandidates.map((u) => (
+                      <SelectItem key={u.id} value={u.id}>
+                        {u.fullName} · {u.department}
+                        {u.isDepartmentHead ? " (Dept Head)" : ` (${roleLabel(u.role)})`}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+
+            {canEditDeptHead && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-2 sm:col-span-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5 text-[#5B00A3]" />
+                    Designate as Department Head
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Mark this user account as leading their department.
+                  </p>
+                </div>
+                <Switch
+                  checked={isDepartmentHead}
+                  onCheckedChange={setIsDepartmentHead}
+                  aria-label="Designate as Department Head"
+                />
               </div>
             )}
 

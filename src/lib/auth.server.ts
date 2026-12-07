@@ -325,6 +325,8 @@ export function toPublicUser(row: typeof schema.users.$inferSelect): User {
     weekOffs: Array.isArray(row.weekOffs) ? row.weekOffs : null,
     workMode,
     geoFenceMandatory: row.geoFenceMandatory ?? true,
+    departmentHeadId: row.departmentHeadId ?? null,
+    isDepartmentHead: Boolean(row.isDepartmentHead),
     lastLoginAt: row.lastLoginAt ?? null,
     lastActiveAt: row.lastActiveAt ?? null,
   };
@@ -372,6 +374,8 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "week_offs" jsonb,
       "work_mode" text DEFAULT 'WFO' NOT NULL,
       "geo_fence_mandatory" boolean DEFAULT true NOT NULL,
+      "department_head_id" text,
+      "is_department_head" boolean DEFAULT false NOT NULL,
       "created_at" timestamp with time zone DEFAULT now()
     )
   `);
@@ -405,6 +409,10 @@ async function ensurePostgresTablesExist(): Promise<void> {
   );
   await db.execute(
     sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "geo_fence_mandatory" boolean DEFAULT true NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "department_head_id" text`);
+  await db.execute(
+    sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "is_department_head" boolean DEFAULT false NOT NULL`,
   );
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "last_login_at" text`);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "last_active_at" text`);
@@ -656,6 +664,137 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "weekly_action" text`);
   await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "planned_date" text`);
   await db.execute(sql`
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_name = 'tasks' AND column_name = 'proof_url'
+      ) THEN
+        EXECUTE '
+          UPDATE "tasks"
+          SET "proofs" = jsonb_build_array(
+            jsonb_build_object(
+              ''id'', ''p-legacy-'' || "id",
+              ''type'', CASE WHEN "proof_url" LIKE ''data:image/%'' THEN ''image'' ELSE ''link'' END,
+              ''value'', "proof_url",
+              ''url'', "proof_url",
+              ''fileName'', '''',
+              ''note'', '''',
+              ''submittedAt'', COALESCE("completed_at", now()::text),
+              ''status'', ''pending''
+            )
+          )
+          WHERE "proof_url" IS NOT NULL
+            AND btrim("proof_url") <> ''''
+            AND jsonb_array_length(COALESCE("proofs", ''[]''::jsonb)) = 0
+        ';
+      END IF;
+    END $$;
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "vault_items" (
+      "id" text PRIMARY KEY NOT NULL,
+      "title" text NOT NULL,
+      "category" text DEFAULT 'Passwords' NOT NULL,
+      "creator_id" text NOT NULL,
+      "recipient_id" text,
+      "visibility" text DEFAULT 'close' NOT NULL,
+      "password_protected" boolean DEFAULT true NOT NULL,
+      "encrypted_payload" text NOT NULL,
+      "iv" text NOT NULL,
+      "salt" text NOT NULL,
+      "checked_by_recipient" boolean DEFAULT false NOT NULL,
+      "created_at" text NOT NULL,
+      "unlocked_at" text
+    )
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "leads" (
+      "id" text PRIMARY KEY NOT NULL,
+      "name" text NOT NULL,
+      "description" text DEFAULT '' NOT NULL,
+      "source" text DEFAULT '' NOT NULL,
+      "uploaded_by_id" text NOT NULL,
+      "uploaded_at" text NOT NULL,
+      "visibility" text DEFAULT 'public' NOT NULL,
+      "locked" boolean DEFAULT false NOT NULL,
+      "records" integer DEFAULT 0 NOT NULL,
+      "tags" jsonb DEFAULT '[]'::jsonb NOT NULL
+    )
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "tickets" (
+      "id" text PRIMARY KEY NOT NULL,
+      "code" text NOT NULL,
+      "subject" text NOT NULL,
+      "category" text DEFAULT 'platform' NOT NULL,
+      "description" text NOT NULL,
+      "priority" text DEFAULT 'medium' NOT NULL,
+      "status" text DEFAULT 'open' NOT NULL,
+      "created_by_id" text NOT NULL,
+      "owner_id" text,
+      "created_at" text NOT NULL,
+      "comments" jsonb DEFAULT '[]'::jsonb NOT NULL
+    )
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "attendance" (
+      "id" text PRIMARY KEY NOT NULL,
+      "user_id" text NOT NULL,
+      "date" text NOT NULL,
+      "punch_in" text,
+      "punch_out" text,
+      "hours" numeric(5, 2) DEFAULT '0' NOT NULL,
+      "status" text,
+      "punch_in_latitude" numeric(10, 6),
+      "punch_in_longitude" numeric(10, 6),
+      "punch_in_distance_meters" numeric(10, 2),
+      "geofence_status" text,
+      "matched_office_id" text,
+      "matched_office_name" text,
+      "late_minutes" integer,
+      "required_logout_at" text,
+      "auto_logged_out" boolean,
+      "auto_logout_at" text
+    )
+  `);
+  await db.execute(sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "status" text`);
+  await db.execute(
+    sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "punch_in_latitude" numeric(10, 6)`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "punch_in_longitude" numeric(10, 6)`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "punch_in_distance_meters" numeric(10, 2)`,
+  );
+  await db.execute(sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "geofence_status" text`);
+  await db.execute(sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "matched_office_id" text`);
+  await db.execute(
+    sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "matched_office_name" text`,
+  );
+  await db.execute(sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "late_minutes" integer`);
+  await db.execute(
+    sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "required_logout_at" text`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "auto_logged_out" boolean`,
+  );
+  await db.execute(sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "auto_logout_at" text`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "awards" (
+      "id" text PRIMARY KEY NOT NULL,
+      "user_id" text NOT NULL,
+      "type" text NOT NULL,
+      "period" text NOT NULL,
+      "reason" text NOT NULL,
+      "nominated_by_id" text NOT NULL,
+      "quote" text,
+      "featured" boolean DEFAULT false NOT NULL
+    )
+  `);
+  await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "personal_todos" (
       "id" text PRIMARY KEY NOT NULL,
       "user_id" text NOT NULL,
@@ -777,8 +916,10 @@ async function runStartupMigration(): Promise<void> {
   const { migratePortalMessagesToTables } = await import("./messages.server.ts");
   await migratePortalMessagesToTables();
 
-  const { migratePortalTasksToTable } = await import("./portal-state.server.ts");
+  const { migratePortalTasksToTable, migratePortalEntitiesToTables } =
+    await import("./portal-state.server.ts");
   await migratePortalTasksToTable();
+  await migratePortalEntitiesToTables();
 
   await loadAuthoritativeUsersFromPostgres();
 }
@@ -835,10 +976,11 @@ export async function loadAuthoritativeUsersFromPostgres(
         defaultHash = hashPassword(seedPassword);
       }
       const rawPassword =
-        typeof rawU.password === "string" && rawU.password.trim().length > 0
-          ? rawU.password.startsWith("scrypt$")
-            ? rawU.password
-            : hashPassword(rawU.password)
+        typeof (rawU as User & { password?: string }).password === "string" &&
+        (rawU as User & { password?: string }).password!.trim().length > 0
+          ? (rawU as User & { password?: string }).password!.startsWith("scrypt$")
+            ? (rawU as User & { password?: string }).password!
+            : hashPassword((rawU as User & { password?: string }).password!)
           : defaultHash;
       const normalizedRole: Role =
         rawU.role === "super_admin" || rawU.role === "admin" ? rawU.role : "member";
@@ -882,6 +1024,8 @@ export async function loadAuthoritativeUsersFromPostgres(
             weekOffs: Array.isArray(rawU.weekOffs) ? rawU.weekOffs : null,
             workMode: rawU.workMode ?? "WFO",
             geoFenceMandatory: rawU.geoFenceMandatory !== false,
+            departmentHeadId: rawU.departmentHeadId ?? null,
+            isDepartmentHead: Boolean(rawU.isDepartmentHead),
             lastLoginAt: rawU.lastLoginAt ?? null,
             lastActiveAt: rawU.lastActiveAt ?? null,
           })
