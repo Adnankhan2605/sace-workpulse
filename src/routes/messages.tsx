@@ -261,6 +261,7 @@ function MessagesPage() {
     me,
     canEditModule,
     refreshAccounts,
+    refreshMessages,
     sendChatMessage,
     startDirectChat,
     createGroupChannel,
@@ -274,7 +275,13 @@ function MessagesPage() {
 
   React.useEffect(() => {
     void refreshAccounts();
-  }, [refreshAccounts]);
+    void refreshMessages();
+    const onPortalUpdated = () => {
+      void refreshMessages();
+    };
+    window.addEventListener("workpulse:portal-updated", onPortalUpdated);
+    return () => window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
+  }, [refreshAccounts, refreshMessages]);
 
   const [activeTab, setActiveTab] = React.useState<InboxFilterTab>("all");
   const [unreadOnly, setUnreadOnly] = React.useState(false);

@@ -73,7 +73,14 @@ import {
   getReportingAuthorityForAdmin,
   getUserReportingAdminIds,
 } from "@/lib/reporting";
-import type { ReportingAdminAuthority, User } from "@/lib/types";
+import {
+  formatTaskStatusLabel,
+  isTaskCompletedStatus,
+  isTaskPendingStatus,
+  isTaskWaitingForApprovalStatus,
+  type ReportingAdminAuthority,
+  type User,
+} from "@/lib/types";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
 import { useApp, dateKey } from "@/lib/store";
 import {
@@ -328,9 +335,9 @@ function MemberDashboard({
   }, 0);
 
   const myTasks = state.tasks.filter((t) => t.assigneeId === me!.id);
-  const activeTasks = myTasks.filter((t) => !["approved", "completed"].includes(t.status));
+  const activeTasks = myTasks.filter((t) => !isTaskCompletedStatus(t.status));
   const doneThisMonth = myTasks.filter(
-    (t) => ["approved", "completed"].includes(t.status) && t.dueDate.startsWith(mk),
+    (t) => isTaskCompletedStatus(t.status) && t.dueDate.startsWith(mk),
   ).length;
   const pendingLeaves = state.leaves.filter((l) => l.userId === me!.id && l.status === "pending");
   const myTickets = state.tickets.filter((t) => t.createdById === me!.id);
@@ -379,8 +386,8 @@ function MemberDashboard({
 
     setGeofenceAlert(null);
     const lateInfo =
-      res.lateMinutes && res.lateMinutes > 0 && res.requiredLogoutAt
-        ? ` Arrived +${formatMinutesDuration(res.lateMinutes)} late — logout shifted to ${fmtTime(res.requiredLogoutAt)}.`
+      res.lateMinutes && res.lateMinutes > 0
+        ? ` You are late by ${formatMinutesDuration(res.lateMinutes)} (shift starts ${formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).`
         : "";
     if (res.distanceMeters !== undefined) {
       toast.success(
@@ -468,15 +475,13 @@ function MemberDashboard({
                     : ""}
                 </span>
               )}
-              {punchedIn &&
-                logoutConstraint.lateMinutes > 0 &&
-                logoutConstraint.requiredLogoutAt && (
-                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-300 font-semibold">
-                    <Clock className="h-3 w-3" />+
-                    {formatMinutesDuration(logoutConstraint.lateMinutes)} late · Logout at{" "}
-                    {fmtTime(logoutConstraint.requiredLogoutAt)}
-                  </span>
-                )}
+              {logoutConstraint.lateMinutes > 0 && (record?.punchIn || punchedIn) && (
+                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-semibold">
+                  <Clock className="h-3 w-3" />
+                  Late by {formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at{" "}
+                  {fmtTime(record?.punchIn)})
+                </span>
+              )}
             </div>
 
             {geofenceAlert && !record?.punchIn && (
@@ -526,14 +531,15 @@ function MemberDashboard({
                   Punch out &amp; Submit EOD
                 </Button>
               )}
-              {punchedIn && logoutConstraint.blocked && logoutConstraint.requiredLogoutAt ? (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-700 dark:text-rose-200 tabular-nums">
+              {punchedIn && logoutConstraint.lateMinutes > 0 ? (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 tabular-nums">
                   <span>
-                    Late arrival carry-over (+{formatMinutesDuration(logoutConstraint.lateMinutes)}
-                    ): Logout unlocked at {fmtTime(logoutConstraint.requiredLogoutAt)}.
+                    Late by {formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at{" "}
+                    {fmtTime(record?.punchIn)} · Shift starts{" "}
+                    {formatShiftTime12h(me?.shiftStartTime || activeGeofence?.shiftStartTime)}).
                   </span>
-                  <span className="font-semibold shrink-0">
-                    {formatMinutesDuration(Math.ceil(logoutConstraint.remainingMs / 60_000))} left
+                  <span className="text-[11px] font-semibold shrink-0 opacity-85">
+                    Informational · Punch out anytime
                   </span>
                 </div>
               ) : null}
@@ -628,7 +634,7 @@ function MemberDashboard({
                   </div>
                   <div className="flex items-center gap-2">
                     <StatusPill value={t.priority} />
-                    <StatusPill value={t.status} />
+                    <StatusPill value={t.status} label={formatTaskStatusLabel(t.status)} />
                   </div>
                 </div>
               ))
@@ -804,9 +810,12 @@ function AdminDashboard({
 
   const teamTasks = state.tasks.filter((t) => teamIds.includes(t.assigneeId));
   const overdue = teamTasks.filter(
-    (t) => t.dueDate < todayKey && !["approved", "completed"].includes(t.status),
+    (t) =>
+      t.dueDate < todayKey &&
+      !isTaskCompletedStatus(t.status) &&
+      !isTaskWaitingForApprovalStatus(t.status),
   );
-  const awaitingReview = teamTasks.filter((t) => t.status === "submitted");
+  const awaitingReview = teamTasks.filter((t) => isTaskWaitingForApprovalStatus(t.status));
   const pendingLeaves = state.leaves.filter(
     (l) => l.status === "pending" && teamIds.includes(l.userId),
   );
@@ -1117,15 +1126,18 @@ function AdminDashboard({
           </CardHeader>
           <CardContent className="space-y-4">
             {[
-              { label: "Assigned", n: teamTasks.filter((t) => t.status === "assigned").length },
+              {
+                label: "Pending",
+                n: teamTasks.filter((t) => isTaskPendingStatus(t.status)).length,
+              },
               {
                 label: "In progress",
                 n: teamTasks.filter((t) => t.status === "in_progress").length,
               },
-              { label: "Awaiting proof review", n: awaitingReview.length },
+              { label: "Waiting for Approval", n: awaitingReview.length },
               {
-                label: "Completed / approved",
-                n: teamTasks.filter((t) => ["approved", "completed"].includes(t.status)).length,
+                label: "Completed",
+                n: teamTasks.filter((t) => isTaskCompletedStatus(t.status)).length,
               },
               { label: "Overdue", n: overdue.length },
             ].map((row) => (

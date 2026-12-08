@@ -69,13 +69,14 @@ export const getCurrentSession = createServerFn({ method: "GET" }).handler(async
         permissions: null,
         activePunchIn: null,
         todayRecord: null,
+        pendingPreviousEod: null,
       };
     }
     const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
     const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
       touchUserLastActive(auth.userId),
       getEffectivePermissionsForUser(auth.userId, auth.role),
-      getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+      getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
     ]);
     return {
       authenticated: true as const,
@@ -83,6 +84,7 @@ export const getCurrentSession = createServerFn({ method: "GET" }).handler(async
       permissions,
       activePunchIn: attendanceStatus.activePunchIn,
       todayRecord: attendanceStatus.todayRecord,
+      pendingPreviousEod: attendanceStatus.pendingPreviousEod,
     };
   } catch (err) {
     console.error("[SACE Auth] getCurrentSession error:", err);
@@ -92,6 +94,7 @@ export const getCurrentSession = createServerFn({ method: "GET" }).handler(async
       permissions: null,
       activePunchIn: null,
       todayRecord: null,
+      pendingPreviousEod: null,
     };
   }
 });

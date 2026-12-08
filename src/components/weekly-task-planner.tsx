@@ -33,7 +33,15 @@ import {
 import { titleCase } from "@/lib/format";
 import { isoNow, newId, useApp } from "@/lib/store";
 import { isMonitorOnlyForViewer } from "@/lib/reporting";
-import type { Priority, Task, TaskWeeklyAction, User } from "@/lib/types";
+import {
+  formatTaskStatusLabel,
+  hasValidTaskProof,
+  isTaskCompletedStatus,
+  type Priority,
+  type Task,
+  type TaskWeeklyAction,
+  type User,
+} from "@/lib/types";
 
 interface WeeklyTaskPlannerProps {
   isAdmin: boolean;
@@ -50,7 +58,7 @@ function getTaskScheduledDate(task: Task): string {
 }
 
 function isDoneStatus(status: Task["status"]): boolean {
-  return status === "completed" || status === "approved";
+  return isTaskCompletedStatus(status);
 }
 
 function formatWeeklyActionLabel(action: TaskWeeklyAction | null | undefined): string {
@@ -67,7 +75,7 @@ function formatWeeklyActionLabel(action: TaskWeeklyAction | null | undefined): s
 }
 
 export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTaskPlannerProps) {
-  const { state, me, update, createTask, log, notify, canEditModule } = useApp();
+  const { state, me, createTask, updateTaskStatus, log, notify, canEditModule } = useApp();
   const canEditTasks = canEditModule("tasks");
 
   const today = React.useMemo(() => new Date(), []);
@@ -244,21 +252,44 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
   if (!me) return null;
 
   const handleMarkDone = (task: Task) => {
-    const compDate = resolveTaskCompletionDateKey(task) ?? todayKey;
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (!t) return;
-      if (!isDoneStatus(t.status)) {
-        t.status = "completed";
+    void (async () => {
+      if (!isAdmin && !hasValidTaskProof(task.proofs)) {
+        toast.error(
+          "Please attach at least one valid proof on this task before marking it complete.",
+        );
+        return;
       }
-      t.completedAt = t.completedAt || compDate;
-      t.weeklyAction = "done";
-    });
-    log("Weekly task marked Done", task.title);
-    toast.success(`"${task.title}" marked as Done.`);
-    if (activeActionTask?.taskId === task.id) {
-      setActiveActionTask(null);
-    }
+      const compDate = resolveTaskCompletionDateKey(task) ?? todayKey;
+      const targetStatus: Task["status"] = isDoneStatus(task.status)
+        ? task.status
+        : isAdmin
+          ? "completed"
+          : "waiting_for_approval";
+      const res = await updateTaskStatus(task.id, {
+        status: targetStatus,
+        ...(isAdmin ? { action: "approve" as const } : { action: "submit_proof" as const }),
+        completedAt: targetStatus === "completed" ? task.completedAt || compDate : null,
+        weeklyAction: isAdmin ? "done" : undefined,
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to save task status to database.");
+        return;
+      }
+      log(
+        targetStatus === "waiting_for_approval"
+          ? "Task submitted for approval"
+          : "Weekly task marked Done",
+        task.title,
+      );
+      toast.success(
+        targetStatus === "waiting_for_approval"
+          ? `"${task.title}" submitted — Waiting for Admin Approval.`
+          : `"${task.title}" marked as Done.`,
+      );
+      if (activeActionTask?.taskId === task.id) {
+        setActiveActionTask(null);
+      }
+    })();
   };
 
   const openInlineAction = (task: Task, mode: "resume" | "rework" | "schedule") => {
@@ -286,84 +317,80 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
       return;
     }
 
-    const preservedCompletedAt = task.completedAt || resolveTaskCompletionDateKey(task) || todayKey;
+    void (async () => {
+      const nextStatus: Task["status"] =
+        mode === "resume" ? "in_progress" : mode === "rework" ? "revision_requested" : task.status;
+      const nextWeeklyAction: Task["weeklyAction"] | undefined =
+        mode === "resume" ? "resumed" : mode === "rework" ? "rework" : task.weeklyAction;
+      const commentBody =
+        mode === "resume"
+          ? `Resumed from weekly review · scheduled for ${targetDate}${note.trim() ? `: ${note.trim()}` : ""}`
+          : mode === "rework"
+            ? `Queued for rework · scheduled for ${targetDate}${note.trim() ? `: ${note.trim()}` : ""}`
+            : `Scheduled for ${targetDate}${note.trim() ? `: ${note.trim()}` : ""}`;
 
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (!t) return;
-      t.plannedDate = targetDate;
-      t.dueDate = targetDate;
+      const res = await updateTaskStatus(task.id, {
+        status: nextStatus,
+        completedAt: mode === "resume" || mode === "rework" ? null : (task.completedAt ?? null),
+        weeklyAction: nextWeeklyAction ?? null,
+        dueDate: targetDate,
+        plannedDate: targetDate,
+        comment: commentBody,
+      });
 
-      if (mode === "resume") {
-        t.completedAt = t.completedAt || preservedCompletedAt;
-        t.status = "in_progress";
-        t.weeklyAction = "resumed";
-        t.comments.push({
-          id: newId(),
-          authorId: me.id,
-          body: `Resumed from weekly review · scheduled for ${targetDate}${note.trim() ? `: ${note.trim()}` : ""}`,
-          at: isoNow(),
-        });
-      } else if (mode === "rework") {
-        t.completedAt = t.completedAt || preservedCompletedAt;
-        t.status = "revision_requested";
-        t.weeklyAction = "rework";
-        t.comments.push({
-          id: newId(),
-          authorId: me.id,
-          body: `Queued for rework · scheduled for ${targetDate}${note.trim() ? `: ${note.trim()}` : ""}`,
-          at: isoNow(),
-        });
-      } else {
-        t.comments.push({
-          id: newId(),
-          authorId: me.id,
-          body: `Scheduled for ${targetDate}${note.trim() ? `: ${note.trim()}` : ""}`,
-          at: isoNow(),
-        });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to update task in database.");
+        return;
       }
-    });
 
-    if (task.assigneeId !== me.id) {
-      notify(
-        task.assigneeId,
-        mode === "rework"
-          ? "Task Sent for Rework"
-          : mode === "resume"
-            ? "Task Resumed"
-            : "Task Rescheduled",
-        `${me.fullName} updated "${task.title}" for ${targetDate}.`,
-        "/tasks",
+      if (task.assigneeId !== me.id) {
+        notify(
+          task.assigneeId,
+          mode === "rework"
+            ? "Task Sent for Rework"
+            : mode === "resume"
+              ? "Task Resumed"
+              : "Task Rescheduled",
+          `${me.fullName} updated "${task.title}" for ${targetDate}.`,
+          "/tasks",
+        );
+      }
+
+      log(
+        mode === "resume"
+          ? "Task resumed"
+          : mode === "rework"
+            ? "Task marked for rework"
+            : "Task scheduled",
+        `${task.title} → ${targetDate}`,
       );
-    }
-
-    log(
-      mode === "resume"
-        ? "Task resumed"
-        : mode === "rework"
-          ? "Task marked for rework"
-          : "Task scheduled",
-      `${task.title} → ${targetDate}`,
-    );
-    toast.success(
-      mode === "resume"
-        ? `Task resumed and scheduled for ${targetDate}`
-        : mode === "rework"
-          ? `Task sent to rework for ${targetDate}`
-          : `Task scheduled for ${targetDate}`,
-    );
-    setActiveActionTask(null);
+      toast.success(
+        mode === "resume"
+          ? `Task resumed and scheduled for ${targetDate}`
+          : mode === "rework"
+            ? `Task sent to rework for ${targetDate}`
+            : `Task scheduled for ${targetDate}`,
+      );
+      setActiveActionTask(null);
+    })();
   };
 
   const handleQuickAssignDate = (task: Task, targetDate: string) => {
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (!t) return;
-      t.plannedDate = targetDate;
-      t.dueDate = targetDate;
-    });
-    log("Task scheduled", `${task.title} → ${targetDate}`);
-    toast.success(`Scheduled "${task.title}" for ${targetDate}`);
+    void (async () => {
+      const res = await updateTaskStatus(task.id, {
+        status: task.status,
+        completedAt: task.completedAt ?? null,
+        weeklyAction: task.weeklyAction ?? null,
+        dueDate: targetDate,
+        plannedDate: targetDate,
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to reschedule task in database.");
+        return;
+      }
+      log("Task scheduled", `${task.title} → ${targetDate}`);
+      toast.success(`Scheduled "${task.title}" for ${targetDate}`);
+    })();
   };
 
   const handleCreateQuickPlannedTask = async (targetDate: string) => {
@@ -751,7 +778,10 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <StatusPill value={task.status} />
+                              <StatusPill
+                                value={task.status}
+                                label={formatTaskStatusLabel(task.status)}
+                              />
                               {canAct && (
                                 <>
                                   {(!done || task.weeklyAction !== "done") && (
@@ -1095,7 +1125,10 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <StatusPill value={task.status} />
+                        <StatusPill
+                          value={task.status}
+                          label={formatTaskStatusLabel(task.status)}
+                        />
                         {canAct && (
                           <>
                             <Button
@@ -1252,7 +1285,10 @@ export function WeeklyTaskPlanner({ isAdmin, teamMembers, onEditTask }: WeeklyTa
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <StatusPill value={task.status} />
+                        <StatusPill
+                          value={task.status}
+                          label={formatTaskStatusLabel(task.status)}
+                        />
                         {canAct && (
                           <Select
                             value=""

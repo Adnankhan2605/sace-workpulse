@@ -111,7 +111,10 @@ function MonthlyReviewsPage() {
       (t) =>
         t.assigneeId === targetUserId &&
         t.dueDate.startsWith(selectedMonthKey) &&
-        (t.status === "completed" || t.status === "approved" || t.status === "submitted"),
+        (t.status === "completed" ||
+          t.status === "approved" ||
+          t.status === "waiting_for_approval" ||
+          t.status === "submitted"),
     );
   }, [state.tasks, targetUserId, selectedMonthKey]);
 

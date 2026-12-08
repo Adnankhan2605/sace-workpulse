@@ -85,6 +85,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { fmtDate, fmtDateTime, fmtTime, titleCase } from "@/lib/format";
+import { formatMinutesDuration } from "@/lib/geofence";
 import {
   INITIATIVE_STATUS_LABELS,
   INITIATIVE_STATUS_VALUES,
@@ -99,6 +100,11 @@ import {
 import { getClientSessionToken } from "@/lib/portal-session-client";
 import { getDisplayAuthorityBadgeValue, getUserReportingAdminIds } from "@/lib/reporting";
 import { useApp } from "@/lib/store";
+import {
+  formatTaskStatusLabel,
+  isTaskCompletedStatus,
+  isTaskWaitingForApprovalStatus,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/owner-dashboard")({
@@ -2347,12 +2353,14 @@ function OwnerDashboardPage() {
                             <span
                               className={cn(
                                 "shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                                t.status === "completed" || t.status === "approved"
+                                isTaskCompletedStatus(t.status)
                                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                                  : "border-border bg-muted/60 text-foreground",
+                                  : isTaskWaitingForApprovalStatus(t.status)
+                                    ? "border-purple-500/30 bg-purple-500/10 text-purple-700 dark:text-purple-300"
+                                    : "border-border bg-muted/60 text-foreground",
                               )}
                             >
-                              {titleCase(t.status)}
+                              {formatTaskStatusLabel(t.status)}
                             </span>
                           </div>
                         ))
@@ -2418,7 +2426,7 @@ function OwnerDashboardPage() {
                                 {fmtDate(att.date)}
                               </span>
                             </div>
-                            <div className="flex items-center gap-3 text-muted-foreground">
+                            <div className="flex flex-wrap items-center gap-3 text-muted-foreground">
                               <span>
                                 In:{" "}
                                 <strong className="text-foreground">
@@ -2431,6 +2439,11 @@ function OwnerDashboardPage() {
                                   {att.punchOut ? fmtTime(att.punchOut) : "—"}
                                 </strong>
                               </span>
+                              {(att.lateMinutes ?? 0) > 0 && (
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                  Late by {formatMinutesDuration(att.lateMinutes!)}
+                                </span>
+                              )}
                               <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
                                 {titleCase(att.status ?? "present")}
                               </span>

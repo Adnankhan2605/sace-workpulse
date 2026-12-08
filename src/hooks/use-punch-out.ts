@@ -1,14 +1,8 @@
 import * as React from "react";
-import { toast } from "sonner";
 import { getTodaysAssignedTasks, getTodaysCompletedTasks } from "@/lib/eod-helpers";
-import { fmtTime } from "@/lib/format";
-import {
-  formatMinutesDuration,
-  getEffectiveLogoutConstraint,
-  type LogoutConstraint,
-} from "@/lib/geofence";
+import { getEffectiveLogoutConstraint, type LogoutConstraint } from "@/lib/geofence";
 import { dateKey, useApp } from "@/lib/store";
-import type { AttendanceRecord } from "@/lib/types";
+import type { AttendanceRecord, PendingPreviousEod } from "@/lib/types";
 
 export interface PunchOutGuardState {
   todayRecord: AttendanceRecord | undefined;
@@ -17,17 +11,19 @@ export interface PunchOutGuardState {
   canPunchOut: boolean;
   canPunchOutByTasks: boolean;
   logoutConstraint: LogoutConstraint;
+  pendingPreviousEod: PendingPreviousEod;
   handlePunchOutClick: () => void;
 }
 
 /**
  * Shared hook that evaluates whether the current user has an active open shift today,
- * enforces any late-arrival carryover logout constraint, and opens the EOD & Punch-Out dialog.
+ * computes informational late-by timing, and immediately opens the EOD & Punch-Out dialog
+ * without blocking early or late punch-outs.
  * Always prioritizes an open shift (`!a.punchOut`) on today's date so refreshing the tab
  * never misidentifies an active session as closed.
  */
 export function usePunchOutGuard(onOpenEod?: () => void): PunchOutGuardState {
-  const { me, state, activePunchIn } = useApp();
+  const { me, state, activePunchIn, pendingPreviousEod } = useApp();
   const [nowMs, setNowMs] = React.useState(() => Date.now());
 
   const todayKey = dateKey(new Date(nowMs));
@@ -35,43 +31,88 @@ export function usePunchOutGuard(onOpenEod?: () => void): PunchOutGuardState {
   // Prioritize any active open shift record (!a.punchOut) for today before falling back to a closed record
   const todayRecord = React.useMemo<AttendanceRecord | undefined>(() => {
     if (!me) return undefined;
+    const activeRec = activePunchIn?.record;
+    const activeRecPunchIn =
+      activeRec?.punchIn ??
+      activeRec?.punch_in_time ??
+      activePunchIn?.punchIn ??
+      activePunchIn?.punch_in_time ??
+      null;
+    const activeRecPunchOut = activeRec?.punchOut ?? activeRec?.punch_out_time ?? null;
+    const activeRecDate =
+      activeRec?.date ||
+      activePunchIn?.date ||
+      (activeRecPunchIn ? dateKey(new Date(activeRecPunchIn)) : null);
+
     if (
-      activePunchIn?.record &&
-      activePunchIn.record.userId === me.id &&
-      activePunchIn.record.punchIn &&
-      !activePunchIn.record.punchOut
+      activeRec &&
+      activeRec.userId === me.id &&
+      activeRecPunchIn &&
+      !activeRecPunchOut &&
+      activeRecDate === todayKey
     ) {
-      return activePunchIn.record;
+      return {
+        ...activeRec,
+        punchIn: activeRecPunchIn,
+        punchOut: null,
+        punch_in_time: activeRecPunchIn,
+        punch_out_time: null,
+      };
     }
-    const openToday = state.attendance.find(
-      (a) =>
+
+    const openToday = state.attendance.find((a) => {
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      const pOut = a.punchOut ?? a.punch_out_time ?? null;
+      const pInKey = pIn ? dateKey(new Date(pIn)) : null;
+      return (
         a.userId === me.id &&
-        a.date === todayKey &&
-        Boolean(a.punchIn) &&
-        !a.punchOut &&
-        a.status !== "week_off",
-    );
-    if (openToday) return openToday;
+        (a.date === todayKey || pInKey === todayKey) &&
+        Boolean(pIn) &&
+        !pOut &&
+        a.status !== "week_off"
+      );
+    });
+    if (openToday) {
+      const pIn = openToday.punchIn ?? openToday.punch_in_time ?? null;
+      return {
+        ...openToday,
+        punchIn: pIn,
+        punchOut: null,
+        punch_in_time: pIn,
+        punch_out_time: null,
+      };
+    }
 
-    const anyOpen = state.attendance
-      .filter(
-        (a) => a.userId === me.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
-      )
-      .sort((a, b) => (b.date || "").localeCompare(a.date || ""))[0];
-    if (anyOpen) return anyOpen;
-
-    return state.attendance.find((a) => a.userId === me.id && a.date === todayKey);
+    const closedToday = state.attendance.find((a) => {
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      const pInKey = pIn ? dateKey(new Date(pIn)) : null;
+      return a.userId === me.id && (a.date === todayKey || pInKey === todayKey);
+    });
+    if (closedToday) {
+      return {
+        ...closedToday,
+        punchIn: closedToday.punchIn ?? closedToday.punch_in_time ?? null,
+        punchOut: closedToday.punchOut ?? closedToday.punch_out_time ?? null,
+        punch_in_time: closedToday.punchIn ?? closedToday.punch_in_time ?? null,
+        punch_out_time: closedToday.punchOut ?? closedToday.punch_out_time ?? null,
+      };
+    }
+    return undefined;
   }, [me, activePunchIn, state.attendance, todayKey]);
 
   const isPunchedIn = Boolean(
     (todayRecord &&
       todayRecord.status !== "week_off" &&
-      todayRecord.punchIn &&
-      !todayRecord.punchOut) ||
+      (todayRecord.punchIn ?? todayRecord.punch_in_time) &&
+      !(todayRecord.punchOut ?? todayRecord.punch_out_time)) ||
     (activePunchIn && (activePunchIn.punchIn || activePunchIn.punch_in_time)),
   );
 
-  const isPunchedOut = Boolean(!isPunchedIn && todayRecord?.punchIn && todayRecord?.punchOut);
+  const isPunchedOut = Boolean(
+    !isPunchedIn &&
+    (todayRecord?.punchIn ?? todayRecord?.punch_in_time) &&
+    (todayRecord?.punchOut ?? todayRecord?.punch_out_time),
+  );
 
   React.useEffect(() => {
     if (!isPunchedIn) return;
@@ -92,22 +133,20 @@ export function usePunchOutGuard(onOpenEod?: () => void): PunchOutGuardState {
   const canPunchOutByTasks = assignedToday.length === 0 || completedToday.length > 0;
 
   const logoutConstraint = React.useMemo(
-    () => getEffectiveLogoutConstraint(todayRecord, state.officeGeofence, nowMs),
-    [todayRecord, state.officeGeofence, nowMs],
+    () =>
+      getEffectiveLogoutConstraint(todayRecord, state.officeGeofence, nowMs, {
+        shiftStartTime: me?.shiftStartTime,
+        shiftEndTime: me?.shiftEndTime,
+      }),
+    [todayRecord, state.officeGeofence, nowMs, me?.shiftStartTime, me?.shiftEndTime],
   );
 
-  const canPunchOut = isPunchedIn && canPunchOutByTasks && !logoutConstraint.blocked;
+  // Punch-out is never blocked by late arrival or shift duration timers
+  const canPunchOut = isPunchedIn;
 
   const handlePunchOutClick = React.useCallback(() => {
-    if (logoutConstraint.blocked && logoutConstraint.requiredLogoutAt) {
-      const remMins = Math.max(1, Math.ceil(logoutConstraint.remainingMs / 60_000));
-      toast.error(
-        `Late shift carryover (+${formatMinutesDuration(logoutConstraint.lateMinutes)}): You can punch out at ${fmtTime(logoutConstraint.requiredLogoutAt)} (${formatMinutesDuration(remMins)} remaining).`,
-      );
-      return;
-    }
     onOpenEod?.();
-  }, [logoutConstraint, onOpenEod]);
+  }, [onOpenEod]);
 
   return {
     todayRecord,
@@ -116,6 +155,7 @@ export function usePunchOutGuard(onOpenEod?: () => void): PunchOutGuardState {
     canPunchOut,
     canPunchOutByTasks,
     logoutConstraint,
+    pendingPreviousEod,
     handlePunchOutClick,
   };
 }

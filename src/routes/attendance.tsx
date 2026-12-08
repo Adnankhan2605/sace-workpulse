@@ -50,7 +50,12 @@ import { useApp, dateKey, newId } from "@/lib/store";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
 import { LiveAttendanceMonitor } from "@/components/live-attendance-monitor";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
-import { formatDistanceMeters, formatMinutesDuration } from "@/lib/geofence";
+import {
+  formatDistanceMeters,
+  formatMinutesDuration,
+  formatShiftTime12h,
+  getEffectiveLogoutConstraint,
+} from "@/lib/geofence";
 import { fmtTime, getRecordActualHours, hoursLabel, titleCase } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
@@ -101,6 +106,8 @@ function AttendancePage() {
     state,
     me,
     activePunchIn,
+    pendingPreviousEod,
+    openPreviousEodModal,
     visibleUsers,
     attendanceStatus,
     punchInWithLocation,
@@ -139,21 +146,44 @@ function AttendancePage() {
     }
   }, [me, selectedUserId]);
 
+  const cursorMonthKey = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, "0")}`;
+  React.useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("workpulse:refresh-state"));
+    }
+  }, [activeTab, selectedUserId, cursorMonthKey]);
+
   if (!me) return null;
 
   const todayKey = dateKey(new Date());
   const myRecordToday =
     activePunchIn?.record ??
-    state.attendance.find((a) => a.userId === me.id && a.date === todayKey) ??
-    state.attendance.find(
-      (a) => a.userId === me.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
-    );
+    state.attendance.find((a) => {
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      const pInKey = pIn ? dateKey(new Date(pIn)) : null;
+      return a.userId === me.id && (a.date === todayKey || pInKey === todayKey);
+    });
+  const myPunchInToday =
+    myRecordToday?.punchIn ??
+    myRecordToday?.punch_in_time ??
+    activePunchIn?.punchIn ??
+    activePunchIn?.punch_in_time ??
+    null;
+  const myPunchOutToday = myRecordToday?.punchOut ?? myRecordToday?.punch_out_time ?? null;
   const isPunchedIn =
-    (!!myRecordToday?.punchIn && !myRecordToday?.punchOut) || Boolean(activePunchIn?.punch_in_time);
+    (Boolean(myPunchInToday) && !myPunchOutToday) ||
+    Boolean(activePunchIn?.punch_in_time || activePunchIn?.punchIn);
 
   // Punch actions for active user (enforces geofence + backend audit trail)
   const punchIn = async () => {
-    if (myRecordToday?.punchIn || punchBusy) return;
+    if (myPunchInToday || punchBusy) return;
+    if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+      toast.warning(
+        `Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`,
+      );
+      openPreviousEodModal("punch_in");
+      return;
+    }
     setPunchBusy(true);
     setGeofenceError(null);
 
@@ -175,8 +205,8 @@ function AttendancePage() {
 
     setGeofenceError(null);
     const lateInfo =
-      res.lateMinutes && res.lateMinutes > 0 && res.requiredLogoutAt
-        ? ` Arrived +${formatMinutesDuration(res.lateMinutes)} late — logout shifted to ${fmtTime(res.requiredLogoutAt)}.`
+      res.lateMinutes && res.lateMinutes > 0
+        ? ` You are late by ${formatMinutesDuration(res.lateMinutes)} (shift starts ${formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).`
         : "";
     toast.success(
       (typeof res.distanceMeters === "number"
@@ -185,8 +215,13 @@ function AttendancePage() {
     );
   };
 
-  // Team scope
-  const teamMembers = visibleUsers();
+  // Team scope (exclude hidden system Super Admin account)
+  const teamMembers = visibleUsers().filter(
+    (u) =>
+      u.id !== "u-superadmin" &&
+      u.email?.trim().toLowerCase() !== "superadmin@sace.com" &&
+      u.username?.trim().toLowerCase() !== "superadmin@sace.com",
+  );
   const departments = Array.from(new Set(teamMembers.map((u) => u.department).filter(Boolean)));
 
   // Selected daily date calculations
@@ -195,11 +230,30 @@ function AttendancePage() {
   const isDailyWeekend = parsedDaily.getDay() === 0 || parsedDaily.getDay() === 6;
 
   const roster = teamMembers.map((u) => {
-    const matchingRecs = state.attendance.filter((a) => a.userId === u.id && a.date === dailyDate);
-    const rec =
-      matchingRecs.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
-      matchingRecs.find((a) => Boolean(a.punchIn)) ??
+    const matchingRecs = state.attendance.filter((a) => {
+      if (a.userId !== u.id) return false;
+      if (a.date === dailyDate) return true;
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      if (pIn && dateKey(new Date(pIn)) === dailyDate) return true;
+      return false;
+    });
+    const rawRec =
+      (isDailyToday && u.id === me.id && activePunchIn?.record ? activePunchIn.record : null) ??
+      matchingRecs.find(
+        (a) =>
+          Boolean(a.punchIn ?? a.punch_in_time) &&
+          !(a.punchOut ?? a.punch_out_time) &&
+          a.status !== "week_off",
+      ) ??
+      matchingRecs.find((a) => Boolean(a.punchIn ?? a.punch_in_time)) ??
       matchingRecs[0];
+    const rec = rawRec
+      ? {
+          ...rawRec,
+          punchIn: rawRec.punchIn ?? rawRec.punch_in_time ?? null,
+          punchOut: rawRec.punchOut ?? rawRec.punch_out_time ?? null,
+        }
+      : undefined;
     const status = attendanceStatus(u.id, parsedDaily);
     const proofsCount = state.tasks.filter(
       (t) =>
@@ -212,7 +266,7 @@ function AttendancePage() {
         dailyDate >= l.startDate &&
         dailyDate <= l.endDate,
     );
-    const isCurrentlyWorking = !!rec?.punchIn && !rec?.punchOut;
+    const isCurrentlyWorking = Boolean(rec?.punchIn && !rec?.punchOut);
 
     return {
       user: u,
@@ -389,21 +443,119 @@ function AttendancePage() {
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const lead = first.getDay();
 
-  const recordFor = (d: Date) => {
-    const key = dateKey(d);
-    const matching = state.attendance.filter((a) => a.userId === target.id && a.date === key);
-    return (
-      matching.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
-      matching.find((a) => Boolean(a.punchIn)) ??
-      matching[0]
-    );
+  const calendarDateKey = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+  const resolveUserDateAttendanceRecord = (
+    userId: string,
+    key: string,
+  ): AttendanceRecord | undefined => {
+    const matching = state.attendance.filter((a) => {
+      if (a.userId !== userId) return false;
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      const pOut = a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt ?? null;
+      if (pIn && pIn.includes("T") && !Number.isNaN(Date.parse(pIn))) {
+        const pInDate = dateKey(new Date(pIn));
+        if (pInDate === key) return true;
+        if (key === todayKey && !pOut && a.status !== "week_off") return true;
+      }
+      if (a.date === key) return true;
+      if (
+        pOut &&
+        pOut.includes("T") &&
+        !Number.isNaN(Date.parse(pOut)) &&
+        dateKey(new Date(pOut)) === key
+      ) {
+        return true;
+      }
+      return false;
+    });
+    const rawRec =
+      matching.find(
+        (a) =>
+          Boolean(a.punchIn ?? a.punch_in_time) &&
+          !(a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt) &&
+          a.status !== "week_off",
+      ) ??
+      matching.find(
+        (a) =>
+          Boolean(a.punchIn ?? a.punch_in_time) ||
+          Boolean(a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt) ||
+          Boolean(a.autoLoggedOut) ||
+          (a.hours ?? 0) > 0 ||
+          a.status === "present" ||
+          a.status === "late",
+      ) ??
+      matching[0];
+
+    const matchingEod = (state.eodReports || []).find((r) => {
+      if (r.userId !== userId) return false;
+      if (r.date === key) return true;
+      if (
+        r.autoLoggedOut &&
+        r.submittedAt &&
+        !Number.isNaN(Date.parse(r.submittedAt)) &&
+        dateKey(new Date(r.submittedAt)) === key
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (!rawRec && !matchingEod) return undefined;
+
+    if (rawRec && !matchingEod) {
+      return {
+        ...rawRec,
+        punchIn: rawRec.punchIn ?? rawRec.punch_in_time ?? null,
+        punchOut: rawRec.punchOut ?? rawRec.punch_out_time ?? rawRec.autoLogoutAt ?? null,
+      };
+    }
+
+    const eodHours = Number(matchingEod?.hours ?? 0) > 0 ? Number(matchingEod!.hours) : 9;
+    const mergedHours = Math.max(rawRec?.hours ?? 0, eodHours);
+    const rawOut =
+      rawRec?.punchOut ??
+      rawRec?.punch_out_time ??
+      rawRec?.autoLogoutAt ??
+      (matchingEod?.submittedAt &&
+      matchingEod.submittedAt.includes("T") &&
+      !Number.isNaN(Date.parse(matchingEod.submittedAt)) &&
+      dateKey(new Date(matchingEod.submittedAt)) === key
+        ? matchingEod.submittedAt
+        : `${key}T18:24:00.000Z`);
+    const rawIn =
+      rawRec?.punchIn ??
+      rawRec?.punch_in_time ??
+      new Date(Date.parse(rawOut) - mergedHours * 3_600_000).toISOString();
+
+    return {
+      ...(rawRec ?? {
+        id: `att-eod-${userId}-${key}`,
+        userId,
+        date: key,
+      }),
+      punchIn: rawIn,
+      punchOut: rawOut,
+      punch_in_time: rawIn,
+      punch_out_time: rawOut,
+      hours: mergedHours,
+      status: mergedHours >= 9 ? "present" : "late",
+      autoLoggedOut: Boolean(rawRec?.autoLoggedOut || matchingEod?.autoLoggedOut),
+      autoLogoutAt: rawRec?.autoLogoutAt ?? (matchingEod?.autoLoggedOut ? rawOut : null),
+    };
   };
 
+  const recordFor = (d: Date) => resolveUserDateAttendanceRecord(target.id, calendarDateKey(d));
+
   const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}`;
-  const monthRecords = state.attendance.filter(
-    (a) => a.userId === target.id && a.date.startsWith(monthPrefix),
-  );
-  const totalHours = monthRecords.reduce((s, r) => s + getRecordActualHours(r), 0);
+  const monthRecords = state.attendance.filter((a) => {
+    if (a.userId !== target.id) return false;
+    if (a.date.startsWith(monthPrefix)) return true;
+    const pIn = a.punchIn ?? a.punch_in_time ?? null;
+    return pIn ? dateKey(new Date(pIn)).startsWith(monthPrefix) : false;
+  });
+  let totalHours = 0;
 
   let workingDays = 0;
   let holidayWeekdays = 0;
@@ -414,7 +566,7 @@ function AttendancePage() {
     const d = new Date(year, month, i);
     const dayOfWeek = d.getDay();
     const isWk = dayOfWeek !== 0 && dayOfWeek !== 6;
-    const dKey = dateKey(d);
+    const dKey = calendarDateKey(d);
     const isHoliday = (state.holidays || []).some((h: CompanyHoliday) => h.date === dKey);
     if (isWk) {
       if (isHoliday) {
@@ -427,6 +579,10 @@ function AttendancePage() {
     if (st === "present") presentDays++;
     if (st === "late") lateDays++;
     if (st === "absent") absents++;
+    const dayRec = recordFor(d);
+    if (dayRec) {
+      totalHours += getRecordActualHours(dayRec);
+    }
   }
 
   // 9-hour shift target per working day (deduct 9h per holiday falling on a scheduled workday)
@@ -437,13 +593,13 @@ function AttendancePage() {
 
   const selectedRecord = selectedDay ? recordFor(selectedDay) : null;
   const selectedHoliday = selectedDay
-    ? (state.holidays || []).find((h: CompanyHoliday) => h.date === dateKey(selectedDay))
+    ? (state.holidays || []).find((h: CompanyHoliday) => h.date === calendarDateKey(selectedDay))
     : null;
   const selectedTasks = selectedDay
     ? state.tasks.filter(
         (t) =>
           t.assigneeId === target.id &&
-          t.proofs.some((p) => p.submittedAt.slice(0, 10) === dateKey(selectedDay)),
+          t.proofs.some((p) => p.submittedAt.slice(0, 10) === calendarDateKey(selectedDay)),
       )
     : [];
   const selectedLeave = selectedDay
@@ -451,8 +607,8 @@ function AttendancePage() {
         (l) =>
           l.userId === target.id &&
           l.status === "approved" &&
-          dateKey(selectedDay) >= l.startDate &&
-          dateKey(selectedDay) <= l.endDate,
+          calendarDateKey(selectedDay) >= l.startDate &&
+          calendarDateKey(selectedDay) <= l.endDate,
       )
     : null;
 
@@ -471,7 +627,18 @@ function AttendancePage() {
               <span className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-muted-foreground">
                 <Eye className="h-3.5 w-3.5" /> Attendance View-Only
               </span>
-            ) : !myRecordToday?.punchIn ? (
+            ) : !myPunchInToday && pendingPreviousEod.required && pendingPreviousEod.missingDate ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => openPreviousEodModal("punch_in")}
+                className="gap-2 border-rose-500/40 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 font-semibold shadow-sm"
+                title={`Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`}
+              >
+                <AlertTriangle className="h-4 w-4 text-rose-600" />
+                Submit Previous EOD ({pendingPreviousEod.missingDate}) First
+              </Button>
+            ) : !myPunchInToday ? (
               <Button size="sm" disabled={punchBusy} onClick={punchIn} className="gap-2 shadow-sm">
                 {punchBusy ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -487,9 +654,11 @@ function AttendancePage() {
                 onClick={handlePunchOutClick}
                 className="gap-2"
                 title={
-                  canPunchOut
-                    ? "Punch out and submit End-of-Day report"
-                    : "Submit proof for at least one completed task before punching out"
+                  logoutConstraint.lateMinutes > 0
+                    ? `Punch out and submit End-of-Day report (Late by ${formatMinutesDuration(logoutConstraint.lateMinutes)})`
+                    : canPunchOut
+                      ? "Punch out and submit End-of-Day report"
+                      : "Punch out and submit End-of-Day report"
                 }
               >
                 <Clock className="h-4 w-4" /> Punch out
@@ -503,6 +672,34 @@ function AttendancePage() {
           </div>
         }
       />
+
+      {pendingPreviousEod.required && pendingPreviousEod.missingDate && (
+        <div
+          role="alert"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-950"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+            <div>
+              <p className="font-semibold">
+                You were auto-logged out on {pendingPreviousEod.missingDate} without submitting your
+                EOD. Please submit it now to continue.
+              </p>
+              <p className="text-[11px] opacity-90">
+                Please submit your EOD report for {pendingPreviousEod.missingDate} before punching
+                in for today.
+              </p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            onClick={() => openPreviousEodModal("punch_in")}
+            className="bg-[#5B00A3] hover:bg-[#4a0085] text-white text-xs h-8 shrink-0"
+          >
+            Submit {pendingPreviousEod.missingDate} EOD Now
+          </Button>
+        </div>
+      )}
 
       {geofenceError && !myRecordToday?.punchIn && (
         <div
@@ -523,18 +720,17 @@ function AttendancePage() {
         </div>
       )}
 
-      {isPunchedIn && logoutConstraint.blocked && logoutConstraint.requiredLogoutAt && (
+      {isPunchedIn && logoutConstraint.lateMinutes > 0 && (
         <div
           role="status"
-          className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200 tabular-nums"
+          className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 tabular-nums"
         >
           <span>
-            Late shift carry-over (+{formatMinutesDuration(logoutConstraint.lateMinutes)}): Your
-            required logout time has been shifted to {fmtTime(logoutConstraint.requiredLogoutAt)}.
+            Late by {formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at{" "}
+            {fmtTime(myPunchInToday)} · Shift starts{" "}
+            {formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).
           </span>
-          <span className="font-semibold shrink-0">
-            {formatMinutesDuration(Math.ceil(logoutConstraint.remainingMs / 60_000))} remaining
-          </span>
+          <span className="font-semibold shrink-0">Informational only · Punch out anytime</span>
         </div>
       )}
 
@@ -911,6 +1107,19 @@ function AttendancePage() {
                                       <span className="font-semibold text-foreground block">
                                         {fmtTime(record.punchIn)}
                                       </span>
+                                      {(() => {
+                                        const recLateMins = getEffectiveLogoutConstraint(
+                                          record,
+                                          state.officeGeofence,
+                                          undefined,
+                                          user,
+                                        ).lateMinutes;
+                                        return recLateMins > 0 ? (
+                                          <span className="block text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                            Late by {formatMinutesDuration(recLateMins)}
+                                          </span>
+                                        ) : null;
+                                      })()}
                                       {record.geofenceStatus && (
                                         <span className="text-[11px] text-muted-foreground">
                                           {record.geofenceStatus}
@@ -941,7 +1150,7 @@ function AttendancePage() {
                                 <td className="px-4 py-4 text-xs tabular-nums font-medium">
                                   {record?.punchIn
                                     ? record?.punchOut
-                                      ? hoursLabel(getRecordActualHours(record))
+                                      ? `${hoursLabel(getRecordActualHours(record))} / 9h`
                                       : "In progress"
                                     : "0h 0m"}
                                 </td>
@@ -1162,16 +1371,24 @@ function AttendanceCalendarView(props: CalendarViewProps) {
 
   const isAllStaffMode = canSeeOthers && selectedUserId === "all";
   const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}`;
+  const todayIstKey = dateKey(new Date());
 
   const allStaffMonthlyRows = React.useMemo(() => {
     if (!canSeeOthers) return [];
     return visibleUsers
-      .filter((u) => u.active !== false)
+      .filter(
+        (u) =>
+          u.active !== false &&
+          u.id !== "u-superadmin" &&
+          u.email?.trim().toLowerCase() !== "superadmin@sace.com" &&
+          u.username?.trim().toLowerCase() !== "superadmin@sace.com",
+      )
       .map((u) => {
         let uPresent = 0;
         let uLate = 0;
         let uAbsent = 0;
         let uLeave = 0;
+        let uHours = 0;
         const dailyStatuses: {
           day: number;
           date: Date;
@@ -1181,32 +1398,71 @@ function AttendanceCalendarView(props: CalendarViewProps) {
 
         for (let i = 1; i <= daysInMonth; i++) {
           const d = new Date(year, month, i);
-          const dKey = dateKey(d);
+          const dKey = `${monthPrefix}-${String(i).padStart(2, "0")}`;
           const st = attendanceStatus(u.id, d);
           if (st === "present") uPresent++;
           else if (st === "late") uLate++;
           else if (st === "absent") uAbsent++;
           else if (st === "casual_leave" || st === "sick_leave") uLeave++;
 
-          const matching = (state.attendance as AttendanceRecord[]).filter(
-            (a) => a.userId === u.id && a.date === dKey,
-          );
+          const matching = (state.attendance as AttendanceRecord[]).filter((a) => {
+            if (a.userId !== u.id) return false;
+            const pIn = a.punchIn ?? a.punch_in_time ?? null;
+            const pOut = a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt ?? null;
+            if (pIn && pIn.includes("T") && !Number.isNaN(Date.parse(pIn))) {
+              const pInDate = dateKey(new Date(pIn));
+              if (pInDate === dKey) return true;
+              if (dKey === todayIstKey && !pOut && a.status !== "week_off") return true;
+            }
+            if (a.date === dKey) return true;
+            if (
+              pOut &&
+              pOut.includes("T") &&
+              !Number.isNaN(Date.parse(pOut)) &&
+              dateKey(new Date(pOut)) === dKey
+            ) {
+              return true;
+            }
+            return false;
+          });
           const rec =
-            matching.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
-            matching.find((a) => Boolean(a.punchIn)) ??
+            matching.find(
+              (a) =>
+                Boolean(a.punchIn ?? a.punch_in_time) &&
+                !(a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt) &&
+                a.status !== "week_off",
+            ) ??
+            matching.find(
+              (a) =>
+                Boolean(a.punchIn ?? a.punch_in_time) ||
+                Boolean(a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt) ||
+                Boolean(a.autoLoggedOut) ||
+                (a.hours ?? 0) > 0 ||
+                a.status === "present" ||
+                a.status === "late",
+            ) ??
             matching[0];
+          const matchingEod = (state.eodReports || []).find(
+            (r) =>
+              r.userId === u.id &&
+              (r.date === dKey ||
+                (r.autoLoggedOut &&
+                  r.submittedAt &&
+                  !Number.isNaN(Date.parse(r.submittedAt)) &&
+                  dateKey(new Date(r.submittedAt)) === dKey)),
+          );
+          const dayHours = Math.max(
+            rec ? getRecordActualHours(rec) : 0,
+            matchingEod ? (Number(matchingEod.hours ?? 0) > 0 ? Number(matchingEod.hours) : 9) : 0,
+          );
+          uHours += dayHours;
           dailyStatuses.push({
             day: i,
             date: d,
             status: st,
-            hours: rec ? getRecordActualHours(rec) : 0,
+            hours: dayHours,
           });
         }
-
-        const uRecords = (state.attendance as AttendanceRecord[]).filter(
-          (a) => a.userId === u.id && a.date.startsWith(monthPrefix),
-        );
-        const uHours = uRecords.reduce((s, r) => s + getRecordActualHours(r), 0);
 
         return {
           user: u,
@@ -1226,7 +1482,8 @@ function AttendanceCalendarView(props: CalendarViewProps) {
     month,
     attendanceStatus,
     state.attendance,
-    monthPrefix,
+    state.eodReports,
+    todayIstKey,
   ]);
 
   return (
@@ -1564,10 +1821,23 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                             <span className="text-amber-500 font-medium">
                               Holiday Worked · {hoursLabel(actualHrs)}
                             </span>
-                          ) : status === "late" ? (
-                            `${hoursLabel(actualHrs)} / 9h · ${rec && !rec.punchOut ? "In Progress" : "Late (< 9h)"}`
                           ) : (
-                            `${hoursLabel(actualHrs)} · ${proofCount} proof${proofCount === 1 ? "" : "s"}`
+                            (() => {
+                              const cellLateMins = rec
+                                ? getEffectiveLogoutConstraint(
+                                    rec,
+                                    state.officeGeofence,
+                                    undefined,
+                                    target,
+                                  ).lateMinutes
+                                : 0;
+                              if (cellLateMins > 0) {
+                                return `${hoursLabel(actualHrs)} / 9h · Late ${formatMinutesDuration(cellLateMins)}`;
+                              }
+                              return status === "late"
+                                ? `${hoursLabel(actualHrs)} / 9h · ${rec && !rec.punchOut ? "In Progress" : "Late (< 9h)"}`
+                                : `${hoursLabel(actualHrs)} · ${proofCount} proof${proofCount === 1 ? "" : "s"}`;
+                            })()
                           )}
                         </span>
                       )}
@@ -1639,6 +1909,23 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                 <span className="text-muted-foreground">Punch in</span>
                 <span>{fmtTime(selectedRecord?.punchIn)}</span>
               </div>
+              {selectedRecord?.punchIn &&
+                (() => {
+                  const selLateMins = getEffectiveLogoutConstraint(
+                    selectedRecord,
+                    state.officeGeofence,
+                    undefined,
+                    target,
+                  ).lateMinutes;
+                  return selLateMins > 0 ? (
+                    <div className="flex items-center justify-between">
+                      <span className="text-muted-foreground">Late arrival</span>
+                      <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                        Late by {formatMinutesDuration(selLateMins)}
+                      </span>
+                    </div>
+                  ) : null;
+                })()}
               {selectedRecord?.geofenceStatus && (
                 <div className="flex items-center justify-between">
                   <span className="text-muted-foreground">Location audit</span>
@@ -1656,8 +1943,8 @@ function AttendanceCalendarView(props: CalendarViewProps) {
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Total hours</span>
-                <span className="font-semibold text-foreground">
-                  {hoursLabel(getRecordActualHours(selectedRecord))}
+                <span className="font-semibold text-foreground tabular-nums">
+                  {hoursLabel(getRecordActualHours(selectedRecord))} / 9h target
                 </span>
               </div>
               {selectedLeave ? (

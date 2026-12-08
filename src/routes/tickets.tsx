@@ -59,15 +59,25 @@ const STATUSES: TicketStatus[] = [
 ];
 
 function TicketsPage() {
-  const { state, me, can, canEditModule, update, saveTicket, log, notify } = useApp();
+  const { state, me, can, canEditModule, update, refreshSupportTickets, saveTicket, log, notify } =
+    useApp();
   const isAgent = can("view_all_tickets");
   const canEditTickets = canEditModule("messages_tickets");
   const [filter, setFilter] = React.useState<"all" | TicketStatus>("all");
 
+  React.useEffect(() => {
+    void refreshSupportTickets();
+    const onPortalUpdated = () => {
+      void refreshSupportTickets();
+    };
+    window.addEventListener("workpulse:portal-updated", onPortalUpdated);
+    return () => window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
+  }, [refreshSupportTickets]);
+
   if (!me) return null;
 
   const tickets = state.tickets
-    .filter((t) => (isAgent ? true : t.createdById === me.id))
+    .filter((t) => (isAgent ? true : t.createdById === me.id || t.ownerId === me.id))
     .filter((t) => (filter === "all" ? true : t.status === filter))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 

@@ -8,7 +8,12 @@ import {
   toPublicUser,
   verifySignedToken,
 } from "./auth.server.ts";
-import { DEFAULT_PORTAL_TIMEZONE, formatTimeInZone, resolvePortalTimeZone } from "./geofence.ts";
+import {
+  DEFAULT_PORTAL_TIMEZONE,
+  formatMinutesDuration,
+  formatTimeInZone,
+  resolvePortalTimeZone,
+} from "./geofence.ts";
 import { createEmptyPortalState } from "./seed.ts";
 import { sendPortalMailAndTeamsAlert } from "./smtp.server.ts";
 import { publishToUsers } from "./realtime.server.ts";
@@ -212,6 +217,30 @@ export async function notifyLeadership(params: {
       eventType: params.eventType,
     }));
 
+    if (createdNotifications.length > 0) {
+      try {
+        await db
+          .insert(schema.notifications)
+          .values(
+            createdNotifications.map((n) => ({
+              id: n.id,
+              userId: n.userId,
+              title: n.title,
+              body: n.body,
+              at: n.at,
+              read: n.read,
+              href: n.href ?? null,
+            })),
+          )
+          .onConflictDoNothing({ target: schema.notifications.id });
+      } catch (pgNotifErr) {
+        console.error(
+          "[Workpulse Leadership Notify] Failed saving notifications to schema.notifications:",
+          pgNotifErr,
+        );
+      }
+    }
+
     if (createdNotifications.length > 0 && params.persistInPortalState !== false) {
       try {
         const stateRows = await db
@@ -282,6 +311,82 @@ export async function notifyLeadership(params: {
   }
 }
 
+export async function notifyUserInPostgres(params: {
+  userId: string;
+  title: string;
+  body: string;
+  link: string;
+  eventType?: AppNotification["eventType"];
+}): Promise<AppNotification | null> {
+  const cleanUserId = String(params.userId ?? "").trim();
+  if (!cleanUserId) return null;
+  try {
+    const notif: AppNotification = {
+      id: `notif-${crypto.randomUUID().slice(0, 12)}`,
+      userId: cleanUserId,
+      title: params.title,
+      body: params.body,
+      href: params.link,
+      read: false,
+      at: new Date().toISOString(),
+      ...(params.eventType ? { eventType: params.eventType } : {}),
+    };
+
+    try {
+      await db
+        .insert(schema.notifications)
+        .values({
+          id: notif.id,
+          userId: notif.userId,
+          title: notif.title,
+          body: notif.body,
+          at: notif.at,
+          read: notif.read,
+          href: notif.href ?? null,
+        })
+        .onConflictDoNothing({ target: schema.notifications.id });
+    } catch (pgErr) {
+      console.error("[Workpulse User Notify] Failed saving notification row:", pgErr);
+    }
+
+    try {
+      const stateRows = await db
+        .select()
+        .from(schema.portalState)
+        .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+        .limit(1);
+      const current = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+      const nextNotifications = [notif, ...(current.notifications ?? [])].slice(0, 5000);
+      await db
+        .insert(schema.portalState)
+        .values({
+          id: PORTAL_STATE_ID,
+          data: { ...current, notifications: nextNotifications },
+        })
+        .onConflictDoUpdate({
+          target: schema.portalState.id,
+          set: {
+            data: { ...current, notifications: nextNotifications },
+            updatedAt: new Date(),
+          },
+        });
+    } catch (stateErr) {
+      console.error("[Workpulse User Notify] Failed updating portalState notifications:", stateErr);
+    }
+
+    try {
+      publishToUsers([cleanUserId], "notification:new", { notification: notif });
+    } catch {
+      /* non-fatal SSE dispatch */
+    }
+
+    return notif;
+  } catch (err) {
+    console.error("[Workpulse User Notify] Unexpected error:", err);
+    return null;
+  }
+}
+
 export async function notifySuperAdminsOnPunchIn(params: {
   userId: string;
   record: AttendanceRecord;
@@ -302,7 +407,7 @@ export async function notifySuperAdminsOnPunchIn(params: {
     const officeLabel = params.record.matchedOfficeName || "Office";
     const statusText =
       params.record.lateMinutes && params.record.lateMinutes > 0
-        ? `Late by ${params.record.lateMinutes} mins`
+        ? `Late by ${formatMinutesDuration(params.record.lateMinutes)}`
         : "On time";
 
     const subject = `[Workpulse] Punch In — ${emp.fullName} (${timeLabel})`;

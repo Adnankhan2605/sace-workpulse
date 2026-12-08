@@ -273,8 +273,9 @@ export async function getOwnerAnalyticsRecord(
   const todayStr = dateKey(now);
 
   // Guard all portal arrays against null/undefined
-  const { loadAuthoritativeTasksFromPostgres } = await import("./portal-state.server.ts");
-  const rawAttendance = Array.isArray(portalState.attendance) ? portalState.attendance : [];
+  const { loadAuthoritativeTasksFromPostgres, loadAuthoritativeAttendanceFromPostgres } =
+    await import("./portal-state.server.ts");
+  const rawAttendance = await loadAuthoritativeAttendanceFromPostgres(portalState.attendance);
   const rawTasks = await loadAuthoritativeTasksFromPostgres(portalState.tasks);
   const rawEods = Array.isArray(portalState.eodReports) ? portalState.eodReports : [];
   const rawLeaves = Array.isArray(portalState.leaves) ? portalState.leaves : [];
@@ -397,15 +398,30 @@ export async function getOwnerAnalyticsRecord(
         (b.createdAt || "").localeCompare(a.createdAt || ""),
       );
 
-      const todayAtt = userAtt.find((a) => a.date === todayStr);
+      const openAtt = userAtt.find(
+        (a) =>
+          Boolean(a.punchIn ?? a.punch_in_time) &&
+          !(a.punchOut ?? a.punch_out_time) &&
+          a.status !== "week_off",
+      );
+      const todayAtt =
+        openAtt ??
+        userAtt.find((a) => {
+          if (a.date === todayStr) return true;
+          const pIn = a.punchIn ?? a.punch_in_time;
+          return pIn ? dateKey(new Date(pIn)) === todayStr : false;
+        });
       const approvedLeaveToday = userLeaves.find(
         (l) => l.status === "approved" && l.startDate <= todayStr && l.endDate >= todayStr,
       );
 
+      const todayPunchInIso = todayAtt?.punchIn ?? todayAtt?.punch_in_time ?? null;
+      const todayPunchOutIso = todayAtt?.punchOut ?? todayAtt?.punch_out_time ?? null;
+
       let todayAttendanceStatus: OwnerTodayAttendanceState = "not_checked_in";
-      if (todayAtt?.punchIn && todayAtt?.punchOut) {
+      if (todayPunchInIso && todayPunchOutIso) {
         todayAttendanceStatus = "checked_out";
-      } else if (todayAtt?.punchIn) {
+      } else if (todayPunchInIso) {
         todayAttendanceStatus = "checked_in";
       } else if (approvedLeaveToday) {
         todayAttendanceStatus = "on_leave";
@@ -500,8 +516,8 @@ export async function getOwnerAnalyticsRecord(
         lastLoginAt: u.lastLoginAt ?? null,
         lastActiveAt: u.lastActiveAt ?? null,
         todayAttendanceStatus,
-        todayPunchIn: todayAtt?.punchIn ?? null,
-        todayPunchOut: todayAtt?.punchOut ?? null,
+        todayPunchIn: todayPunchInIso,
+        todayPunchOut: todayPunchOutIso,
         todayLateMinutes,
         attendanceRatePct,
         daysPresent,

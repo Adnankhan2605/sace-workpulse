@@ -19,10 +19,12 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   UserCheck,
   Users,
+  XCircle,
   ZoomIn,
 } from "lucide-react";
 import { AppShell, EmptyState, Initials, PageHeader } from "@/components/app-shell";
@@ -67,15 +69,20 @@ import {
   formatWorkweekRange,
   getWorkweekDays,
 } from "@/lib/cadence";
-import type {
-  Priority,
-  ProofType,
-  Task,
-  TaskCadence,
-  TaskProof,
-  TaskProofStatus,
-  TaskStatus,
-  User,
+import {
+  formatTaskStatusLabel,
+  hasValidTaskProof,
+  isTaskCompletedStatus,
+  isTaskPendingStatus,
+  isTaskWaitingForApprovalStatus,
+  type Priority,
+  type ProofType,
+  type Task,
+  type TaskCadence,
+  type TaskProof,
+  type TaskProofStatus,
+  type TaskStatus,
+  type User,
 } from "@/lib/types";
 
 export const Route = createFileRoute("/tasks")({
@@ -102,14 +109,33 @@ export const Route = createFileRoute("/tasks")({
   ),
 });
 
+function isTaskCompletedOrApproved(task: {
+  status?: string;
+  completedAt?: string | null;
+}): boolean {
+  return isTaskCompletedStatus(task.status);
+}
+
 function TasksPage() {
-  const { state, me, ready, visibleUsers, update, log, canEditModule, refreshTasks } = useApp();
+  const {
+    state,
+    me,
+    ready,
+    visibleUsers,
+    createTask,
+    updateTaskStatus,
+    log,
+    canEditModule,
+    refreshTasks,
+  } = useApp();
   const canEditTasks = canEditModule("tasks");
   const isAdmin = Boolean(me && me.role !== "member");
   const [activeTab, setActiveTab] = React.useState<"team" | "my" | "weekly" | "proofs">(
     isAdmin ? "team" : "my",
   );
   const syncedInitialRoleTabRef = React.useRef<string | null>(null);
+  const [highlightedTaskId, setHighlightedTaskId] = React.useState<string | null>(null);
+  const [autoOpenReviewTaskId, setAutoOpenReviewTaskId] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!me?.id) return;
@@ -138,6 +164,42 @@ function TasksPage() {
     taskTitle: string;
     assigneeName: string;
   } | null>(null);
+
+  // Deep-link support from Admin / Staff notifications: /tasks?reviewTask=<taskId>
+  const handledReviewParamRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (typeof window === "undefined" || !me?.id) return;
+    const checkReviewQuery = () => {
+      const params = new URLSearchParams(window.location.search);
+      const reviewId = params.get("reviewTask")?.trim() || "";
+      if (!reviewId || handledReviewParamRef.current === reviewId) return;
+      const target = state.tasks.find((t) => t.id === reviewId);
+      if (!target) return;
+      handledReviewParamRef.current = reviewId;
+      setActiveTab(me.role !== "member" ? "team" : "my");
+      setMemberFilter("all");
+      setStatusFilter("all");
+      setCadenceFilter("all");
+      setDateFilter("");
+      setQuery("");
+      setHighlightedTaskId(reviewId);
+      if (
+        me.role !== "member" &&
+        (isTaskWaitingForApprovalStatus(target.status) || target.proofs.length > 0)
+      ) {
+        setAutoOpenReviewTaskId(reviewId);
+      }
+      window.setTimeout(() => {
+        document.getElementById(`task-card-${reviewId}`)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+      }, 180);
+    };
+    checkReviewQuery();
+    window.addEventListener("popstate", checkReviewQuery);
+    return () => window.removeEventListener("popstate", checkReviewQuery);
+  }, [me?.id, me?.role, state.tasks]);
 
   // All proofs for gallery
   const allProofsWithTask = React.useMemo(() => {
@@ -176,7 +238,13 @@ function TasksPage() {
       return false;
     }
     if (statusFilter === "overdue") {
-      if (!(t.dueDate < todayKey && !["approved", "completed"].includes(t.status))) return false;
+      if (!(t.dueDate < todayKey && !isTaskCompletedOrApproved(t))) return false;
+    } else if (statusFilter === "pending") {
+      if (!isTaskPendingStatus(t.status)) return false;
+    } else if (statusFilter === "waiting_for_approval") {
+      if (!isTaskWaitingForApprovalStatus(t.status)) return false;
+    } else if (statusFilter === "completed") {
+      if (!isTaskCompletedOrApproved(t)) return false;
     } else if (statusFilter !== "all" && t.status !== statusFilter) {
       return false;
     }
@@ -200,12 +268,12 @@ function TasksPage() {
   // Metrics for team
   const totalCount = rawTasks.length;
   const inProgressCount = rawTasks.filter((t) => t.status === "in_progress").length;
-  const submittedCount = rawTasks.filter((t) => t.status === "submitted").length;
-  const completedCount = rawTasks.filter((t) =>
-    ["approved", "completed"].includes(t.status),
+  const waitingApprovalCount = rawTasks.filter((t) =>
+    isTaskWaitingForApprovalStatus(t.status),
   ).length;
+  const completedCount = rawTasks.filter((t) => isTaskCompletedOrApproved(t)).length;
   const overdueCount = rawTasks.filter(
-    (t) => t.dueDate < todayKey && !["approved", "completed"].includes(t.status),
+    (t) => t.dueDate < todayKey && !isTaskCompletedOrApproved(t),
   ).length;
 
   return (
@@ -280,18 +348,13 @@ function TasksPage() {
           <StatCard label="Total Tasks" value={totalCount} icon={CalendarCheck} />
           <StatCard label="In Progress" value={inProgressCount} icon={Clock} accent="teal" />
           <StatCard
-            label="Needs Review"
-            value={submittedCount}
+            label="Waiting for Approval"
+            value={waitingApprovalCount}
             icon={FileCheck2}
             accent="purple"
-            hint="Proofs awaiting review"
+            hint="Proofs awaiting admin approval"
           />
-          <StatCard
-            label="Approved / Done"
-            value={completedCount}
-            icon={CheckCircle2}
-            accent="success"
-          />
+          <StatCard label="Completed" value={completedCount} icon={CheckCircle2} accent="success" />
           <StatCard
             label="Overdue"
             value={overdueCount}
@@ -396,7 +459,10 @@ function TasksPage() {
                     <CardContent className="p-4 space-y-3">
                       <div>
                         <div className="flex items-center justify-between gap-2">
-                          <StatusPill value={task.status} />
+                          <StatusPill
+                            value={task.status}
+                            label={formatTaskStatusLabel(task.status)}
+                          />
                           <span className="text-[10px] text-muted-foreground">
                             {fmtDateTime(proof.submittedAt)}
                           </span>
@@ -424,7 +490,7 @@ function TasksPage() {
                           </span>
                         </div>
 
-                        {isAdmin && canEditTasks && task.status === "submitted" && (
+                        {isAdmin && canEditTasks && isTaskWaitingForApprovalStatus(task.status) && (
                           <TaskActions
                             task={task}
                             isAdmin={isAdmin}
@@ -476,25 +542,20 @@ function TasksPage() {
             )}
 
             <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="w-40 text-xs">
+              <SelectTrigger className="w-48 text-xs">
                 <SelectValue placeholder="Status" />
               </SelectTrigger>
               <SelectContent>
                 {[
                   "all",
-                  "assigned",
+                  "pending",
                   "in_progress",
-                  "submitted",
-                  "approved",
+                  "waiting_for_approval",
                   "completed",
                   "overdue",
                 ].map((s) => (
                   <SelectItem key={s} value={s}>
-                    {s === "all"
-                      ? "All statuses"
-                      : s === "submitted"
-                        ? "Submitted (Review)"
-                        : titleCase(s)}
+                    {s === "all" ? "All statuses" : formatTaskStatusLabel(s)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -545,14 +606,33 @@ function TasksPage() {
           ) : (
             <div className="space-y-4">
               {filteredTasks.map((task) => {
-                const overdue =
-                  task.dueDate < todayKey && !["approved", "completed"].includes(task.status);
+                const isDone = isTaskCompletedOrApproved(task);
+                const isWaitingApproval = isTaskWaitingForApprovalStatus(task.status);
+                const overdue = task.dueDate < todayKey && !isDone && !isWaitingApproval;
+                const displayStatus = isDone
+                  ? "completed"
+                  : isWaitingApproval
+                    ? "waiting_for_approval"
+                    : overdue
+                      ? "overdue"
+                      : task.status;
                 const assignee = state.users.find((u) => u.id === task.assigneeId);
+                const approver = task.approvedBy
+                  ? state.users.find((u) => u.id === task.approvedBy)
+                  : undefined;
                 const isAssignedToMe = task.assigneeId === me!.id;
                 const canEditTask = canEditTasks && (isAdmin || task.assignedById === me!.id);
 
                 return (
-                  <Card key={task.id} className="rounded-2xl transition-shadow hover:shadow-sm">
+                  <Card
+                    id={`task-card-${task.id}`}
+                    key={task.id}
+                    className={`rounded-2xl transition-shadow hover:shadow-sm ${
+                      highlightedTaskId === task.id
+                        ? "ring-2 ring-primary border-primary/50 shadow-md"
+                        : ""
+                    }`}
+                  >
                     <CardContent className="p-5">
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
@@ -604,6 +684,16 @@ function TasksPage() {
                               </span>
                             </div>
                           )}
+
+                          {isDone && (approver || task.approvedAt) && (
+                            <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                              <span>
+                                Approved by {approver?.fullName ?? "Admin"}
+                                {task.approvedAt ? ` · ${fmtDateTime(task.approvedAt)}` : ""}
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
@@ -618,7 +708,10 @@ function TasksPage() {
                             </Button>
                           )}
                           <StatusPill value={task.priority} />
-                          <StatusPill value={overdue ? "overdue" : task.status} />
+                          <StatusPill
+                            value={displayStatus}
+                            label={formatTaskStatusLabel(displayStatus)}
+                          />
                         </div>
                       </div>
 
@@ -791,19 +884,27 @@ function TasksPage() {
                                               key={opt.status}
                                               type="button"
                                               onClick={() => {
-                                                update((d) => {
-                                                  const targetTask = d.tasks.find(
-                                                    (x) => x.id === task.id,
+                                                void (async () => {
+                                                  const updatedProofs = (task.proofs ?? []).map(
+                                                    (pr) =>
+                                                      pr.id === p.id
+                                                        ? { ...pr, status: opt.status }
+                                                        : pr,
                                                   );
-                                                  if (!targetTask) return;
-                                                  const targetProof = targetTask.proofs.find(
-                                                    (pr) => pr.id === p.id,
-                                                  );
-                                                  if (targetProof) {
-                                                    targetProof.status = opt.status;
+                                                  const res = await createTask({
+                                                    ...task,
+                                                    proofs: updatedProofs,
+                                                  });
+                                                  if (!res.ok) {
+                                                    toast.error(
+                                                      res.error || "Failed to save proof review.",
+                                                    );
+                                                    return;
                                                   }
-                                                });
-                                                toast.success(`Proof item marked as ${opt.label}`);
+                                                  toast.success(
+                                                    `Proof item marked as ${opt.label}`,
+                                                  );
+                                                })();
                                               }}
                                               className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                                                 effectiveProofStatus === opt.status
@@ -835,23 +936,37 @@ function TasksPage() {
                               toast.error("Admin privileges required to review task proofs.");
                               return;
                             }
-                            const statusMap: Record<string, TaskStatus> = {
-                              Accepted: "approved",
-                              Rejected: "rejected",
-                              "Re-upload": "revision_requested",
-                            };
-                            const targetStatus = statusMap[newStatus] || "submitted";
-                            update((d) => {
-                              const t = d.tasks.find((x) => x.id === task.id);
-                              if (t) {
-                                t.status = targetStatus;
-                                if (targetStatus === "approved") {
-                                  t.completedAt = t.completedAt || isoNow();
-                                }
+                            void (async () => {
+                              const isAccept = newStatus === "Accepted";
+                              const isReject = newStatus === "Rejected";
+                              const res = await updateTaskStatus(task.id, {
+                                action: isAccept
+                                  ? "approve"
+                                  : isReject
+                                    ? "reject"
+                                    : "request_changes",
+                                status: isAccept ? "completed" : "in_progress",
+                                ...(isAccept
+                                  ? {
+                                      completedAt: task.completedAt || isoNow(),
+                                      weeklyAction: "done" as const,
+                                    }
+                                  : {
+                                      completedAt: null,
+                                      weeklyAction: "rework" as const,
+                                    }),
+                              });
+                              if (!res.ok) {
+                                toast.error(res.error || "Failed to update task status.");
+                                return;
                               }
-                            });
-                            log("Task review status updated", `${task.title} → ${newStatus}`);
-                            toast.success(`Task status updated to ${newStatus}`);
+                              log("Task review status updated", `${task.title} → ${newStatus}`);
+                              toast.success(
+                                isAccept
+                                  ? "Task approved and marked Completed."
+                                  : "Changes requested — task returned to In Progress.",
+                              );
+                            })();
                           }}
                         />
                       )}
@@ -861,6 +976,8 @@ function TasksPage() {
                         task={task}
                         isAdmin={isAdmin}
                         isAssignedToMe={isAssignedToMe}
+                        autoOpenReview={autoOpenReviewTaskId === task.id}
+                        onAutoReviewConsumed={() => setAutoOpenReviewTaskId(null)}
                         onPreviewProof={(p, title, name) =>
                           setPreviewProof({ proof: p, taskTitle: title, assigneeName: name })
                         }
@@ -924,340 +1041,426 @@ function TaskActions({
   isAdmin,
   isAssignedToMe,
   compact = false,
+  autoOpenReview = false,
+  onAutoReviewConsumed,
   onPreviewProof,
 }: {
   task: Task;
   isAdmin: boolean;
   isAssignedToMe: boolean;
   compact?: boolean;
+  autoOpenReview?: boolean;
+  onAutoReviewConsumed?: () => void;
   onPreviewProof?: (proof: TaskProof, taskTitle: string, assigneeName: string) => void;
 }) {
-  const { update, log, me, notify, state, canEditModule } = useApp();
+  const { updateTaskStatus, log, state, canEditModule } = useApp();
   const canEditTasks = canEditModule("tasks");
   const [reviewOpen, setReviewOpen] = React.useState(false);
   const [reviewNote, setReviewNote] = React.useState("");
-  const [reviewStatus, setReviewStatus] = React.useState<"approved" | "rejected" | "reupload">(
-    "approved",
-  );
+  const [reviewStatus, setReviewStatus] = React.useState<"approve" | "request_changes">("approve");
+  const [statusBusy, setStatusBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    if (autoOpenReview && isAdmin) {
+      setReviewOpen(true);
+      onAutoReviewConsumed?.();
+    }
+  }, [autoOpenReview, isAdmin, onAutoReviewConsumed]);
 
   if (!canEditTasks) return null;
 
   const assigneeUser = state.users.find((u) => u.id === task.assigneeId);
   const assigneeName = assigneeUser?.fullName ?? "Team Member";
+  const isCompletedOrApproved = isTaskCompletedOrApproved(task);
+  const isWaitingForApproval = isTaskWaitingForApprovalStatus(task.status);
+  const isPendingTask = isTaskPendingStatus(task.status);
+  const hasProof = hasValidTaskProof(task.proofs);
 
-  const setStatus = (status: TaskStatus, msg: string) => {
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (t) {
-        t.status = status;
-        if (status === "completed" || status === "approved") {
-          t.completedAt = isoNow();
-        }
+  const setStatus = async (
+    status: TaskStatus,
+    msg: string,
+    weeklyAction?: Task["weeklyAction"] | null,
+    action?: "approve" | "request_changes" | "reject" | "submit_proof",
+  ) => {
+    if (statusBusy) return;
+    setStatusBusy(true);
+    try {
+      const isClosing = status === "completed" || status === "approved";
+      const res = await updateTaskStatus(task.id, {
+        status,
+        ...(action ? { action } : {}),
+        completedAt: isClosing ? isoNow() : null,
+        ...(weeklyAction !== undefined
+          ? { weeklyAction }
+          : isClosing
+            ? { weeklyAction: "done" }
+            : {}),
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to update task status in database.");
+        return;
       }
-    });
-    log("Task updated", `${task.title} → ${titleCase(status)}`);
-    toast.success(msg);
-  };
-
-  const handleApprove = () => {
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (t) {
-        t.status = "approved";
-        t.completedAt = t.completedAt || isoNow();
-        if (reviewNote.trim()) {
-          t.comments.push({
-            id: newId(),
-            authorId: me!.id,
-            body: `Approved: ${reviewNote.trim()}`,
-            at: isoNow(),
-          });
-        }
-      }
-    });
-    notify(
-      task.assigneeId,
-      "Task Approved",
-      `Your task "${task.title}" has been approved.`,
-      "/tasks",
-    );
-    log("Task approved", task.title);
-    toast.success("Task approved.");
-    setReviewOpen(false);
-  };
-
-  const handleReject = () => {
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (t) {
-        t.status = "rejected";
-        if (reviewNote.trim()) {
-          t.comments.push({
-            id: newId(),
-            authorId: me!.id,
-            body: `Rejected: ${reviewNote.trim()}`,
-            at: isoNow(),
-          });
-        }
-      }
-    });
-    notify(
-      task.assigneeId,
-      "Task Rejected",
-      `Your task "${task.title}" was rejected: ${reviewNote.trim() || "No feedback provided."}`,
-      "/tasks",
-    );
-    log("Task rejected", task.title);
-    toast.success("Task rejected.");
-    setReviewOpen(false);
-  };
-
-  const handleRequestRevision = () => {
-    if (!reviewNote.trim()) {
-      toast.error("Please add feedback explaining the required revisions.");
-      return;
+      log("Task updated", `${task.title} → ${formatTaskStatusLabel(status)}`);
+      toast.success(msg);
+    } finally {
+      setStatusBusy(false);
     }
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === task.id);
-      if (t) {
-        t.status = "revision_requested";
-        t.comments.push({
-          id: newId(),
-          authorId: me!.id,
-          body: `Revision requested (Reupload): ${reviewNote.trim()}`,
-          at: isoNow(),
-        });
+  };
+
+  const handleResumeTask = async () => {
+    if (statusBusy) return;
+    setStatusBusy(true);
+    try {
+      const res = await updateTaskStatus(task.id, {
+        status: "in_progress",
+        completedAt: null,
+        weeklyAction: "resumed",
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to resume task in database.");
+        return;
       }
-    });
-    notify(
-      task.assigneeId,
-      "Reupload / Revision Requested",
-      `Your admin requested reupload on "${task.title}": ${reviewNote.trim()}`,
-      "/tasks",
-    );
-    log("Task reupload requested", task.title);
-    toast.success("Reupload / Revision requested.");
-    setReviewOpen(false);
+      log("Task resumed", task.title);
+      toast.success("Task resumed");
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+
+  const handleReworkTask = async () => {
+    if (statusBusy) return;
+    setStatusBusy(true);
+    try {
+      const res = await updateTaskStatus(task.id, {
+        status: "revision_requested",
+        completedAt: null,
+        weeklyAction: "rework",
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to send task for rework.");
+        return;
+      }
+      log("Task queued for rework", task.title);
+      toast.success("Task sent for rework");
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+
+  const handleApprove = async () => {
+    if (statusBusy) return;
+    setStatusBusy(true);
+    try {
+      const res = await updateTaskStatus(task.id, {
+        action: "approve",
+        status: "completed",
+        completedAt: task.completedAt || isoNow(),
+        weeklyAction: "done",
+        ...(reviewNote.trim() ? { comment: `Approved: ${reviewNote.trim()}` } : {}),
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to approve task.");
+        return;
+      }
+      log("Task approved & completed", task.title);
+      toast.success(`"${task.title}" approved and marked Completed.`);
+      setReviewNote("");
+      setReviewOpen(false);
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+
+  const handleRequestChanges = async () => {
+    if (statusBusy) return;
+    setStatusBusy(true);
+    try {
+      const trimmed = reviewNote.trim();
+      const res = await updateTaskStatus(task.id, {
+        action: "request_changes",
+        status: "in_progress",
+        completedAt: null,
+        weeklyAction: "rework",
+        ...(trimmed
+          ? { comment: `Changes requested: ${trimmed}` }
+          : { comment: "Changes requested — returned to In Progress." }),
+      });
+      if (!res.ok) {
+        toast.error(res.error || "Failed to request changes.");
+        return;
+      }
+      log("Task changes requested", task.title);
+      toast.success(`Changes requested on "${task.title}" — returned to In Progress.`);
+      setReviewNote("");
+      setReviewOpen(false);
+    } finally {
+      setStatusBusy(false);
+    }
   };
 
   const handleSubmitReview = () => {
-    if (reviewStatus === "approved") {
-      handleApprove();
-    } else if (reviewStatus === "rejected") {
-      handleReject();
-    } else if (reviewStatus === "reupload") {
-      handleRequestRevision();
+    if (reviewStatus === "approve") {
+      void handleApprove();
+    } else {
+      void handleRequestChanges();
     }
+  };
+
+  const handleEmployeeMarkCompleteClick = () => {
+    if (!hasProof) {
+      toast.error(
+        "Please attach at least one valid proof (screenshot, file, link, or note) before submitting for completion.",
+      );
+      return;
+    }
+    void setStatus(
+      "waiting_for_approval",
+      "Proof submitted — Waiting for Admin Approval.",
+      undefined,
+      "submit_proof",
+    );
   };
 
   return (
     <div className={`flex flex-wrap items-center gap-2 ${compact ? "mt-0" : "mt-4"}`}>
       {/* Member actions */}
-      {isAssignedToMe && task.status === "assigned" && (
+      {isAssignedToMe && !isCompletedOrApproved && !isWaitingForApproval && isPendingTask && (
         <Button
           size="sm"
           variant="outline"
-          onClick={() => setStatus("in_progress", "Task started")}
+          disabled={statusBusy}
+          onClick={() => void setStatus("in_progress", "Task started")}
         >
           Start task
         </Button>
       )}
 
-      {isAssignedToMe && !["approved", "completed"].includes(task.status) && (
-        <SubmitProofDialog task={task} />
-      )}
+      {isAssignedToMe && !isCompletedOrApproved && <SubmitProofDialog task={task} />}
 
-      {isAssignedToMe && task.status !== "completed" && task.status !== "approved" && (
+      {/* Staff Mark Complete: proof-gated and transitions to Waiting for Approval */}
+      {isAssignedToMe && !isAdmin && !isCompletedOrApproved && !isWaitingForApproval && (
         <Button
           size="sm"
-          variant="ghost"
-          onClick={() => setStatus("completed", "Task marked complete")}
+          variant={hasProof ? "secondary" : "outline"}
+          disabled={statusBusy || !hasProof}
+          title={
+            hasProof
+              ? "Submit attached proof for Admin approval"
+              : "Attach proof first before marking complete"
+          }
+          onClick={handleEmployeeMarkCompleteClick}
+          className={!hasProof ? "opacity-60 cursor-not-allowed" : ""}
         >
-          Mark complete
+          {hasProof ? "Submit for Approval" : "Mark as Complete (Proof required)"}
         </Button>
       )}
 
-      {(isAssignedToMe || isAdmin) && ["approved", "completed"].includes(task.status) && (
+      {!isAdmin && isWaitingForApproval && (
+        <span className="inline-flex items-center gap-1.5 rounded-lg border border-brand-purple/30 bg-brand-purple/10 px-2.5 py-1 text-xs font-medium text-brand-purple">
+          <Clock className="h-3.5 w-3.5" />
+          Waiting for Admin Approval
+        </span>
+      )}
+
+      {(isAssignedToMe || isAdmin) && isCompletedOrApproved && (
         <>
           <Button
             size="sm"
-            variant="outline"
-            onClick={() => {
-              update((d) => {
-                const t = d.tasks.find((x) => x.id === task.id);
-                if (!t) return;
-                t.completedAt = t.completedAt || isoNow();
-                t.status = "in_progress";
-                t.weeklyAction = "resumed";
-              });
-              log("Task resumed", task.title);
-              toast.success("Task resumed");
-            }}
+            variant="secondary"
+            disabled={statusBusy}
+            onClick={() => void handleResumeTask()}
           >
             Resume
           </Button>
           <Button
             size="sm"
             variant="outline"
-            onClick={() => {
-              update((d) => {
-                const t = d.tasks.find((x) => x.id === task.id);
-                if (!t) return;
-                t.completedAt = t.completedAt || isoNow();
-                t.status = "revision_requested";
-                t.weeklyAction = "rework";
-              });
-              log("Task queued for rework", task.title);
-              toast.success("Task sent for rework");
-            }}
+            disabled={statusBusy}
+            onClick={() => void handleReworkTask()}
           >
             <RotateCcw className="h-3.5 w-3.5 mr-1" /> Rework
           </Button>
         </>
       )}
 
-      {/* Admin review actions for submitted tasks */}
-      {isAdmin && task.status === "submitted" && (
-        <Dialog open={reviewOpen} onOpenChange={setReviewOpen}>
-          <DialogTrigger asChild>
-            <Button size="sm" className="gap-1.5 shadow-sm">
-              <FileCheck2 className="h-4 w-4" /> Review proof
-            </Button>
-          </DialogTrigger>
-          <DialogContent className="rounded-2xl max-w-lg overflow-hidden">
-            <DialogHeader>
-              <DialogTitle>Review Task Proof</DialogTitle>
-              <DialogDescription>
-                Review submitted proof for &quot;{task.title}&quot; and select action.
-              </DialogDescription>
-            </DialogHeader>
-            <div className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
-              <div className="rounded-xl bg-muted p-3.5 text-xs space-y-2.5 overflow-hidden">
-                <p className="font-semibold text-foreground">Submitted proof details:</p>
-                {task.proofs.map((p) => {
-                  const isImage =
-                    p.type === "image" ||
-                    p.value.startsWith("data:image") ||
-                    p.value.includes("images.unsplash.com") ||
-                    /\.(jpg|jpeg|png|webp|gif)/i.test(p.value);
+      {/* Admin & Super Admin review actions */}
+      {isAdmin && !isCompletedOrApproved && (isWaitingForApproval || hasProof) && (
+        <>
+          <Dialog open={reviewOpen} onOpenChange={setReviewOpen}>
+            <DialogTrigger asChild>
+              <Button size="sm" variant="outline" className="gap-1.5 shadow-xs">
+                <FileCheck2 className="h-4 w-4" /> Review Proof
+              </Button>
+            </DialogTrigger>
+            <DialogContent className="rounded-2xl max-w-lg overflow-hidden">
+              <DialogHeader>
+                <DialogTitle>Review Task Proof</DialogTitle>
+                <DialogDescription>
+                  Inspect proof submitted by {assigneeName} for &quot;{task.title}&quot; and approve
+                  or request changes.
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-4 max-h-[75vh] overflow-y-auto pr-1">
+                <div className="rounded-xl bg-muted p-3.5 text-xs space-y-2.5 overflow-hidden">
+                  <p className="font-semibold text-foreground">
+                    Submitted proof details ({task.proofs.length}):
+                  </p>
+                  {task.proofs.map((p) => {
+                    const proofSrc = p.url || p.value;
+                    const isImage =
+                      p.type === "image" ||
+                      proofSrc.startsWith("data:image") ||
+                      proofSrc.includes("images.unsplash.com") ||
+                      /\.(jpg|jpeg|png|webp|gif)/i.test(proofSrc);
 
-                  return (
-                    <div
-                      key={p.id}
-                      className="rounded-lg border bg-card p-3 space-y-2 overflow-hidden max-w-full"
-                    >
-                      <div className="flex items-center justify-between">
-                        <Badge variant="outline" className="text-[10px] uppercase font-mono">
-                          {p.type} proof
-                        </Badge>
-                        <span className="text-[10px] text-muted-foreground">
-                          {fmtDateTime(p.submittedAt)}
-                        </span>
-                      </div>
-
-                      {isImage ? (
-                        <div
-                          className="relative h-28 w-full cursor-pointer overflow-hidden rounded-md border border-border bg-muted/40 group"
-                          onClick={() => {
-                            setReviewOpen(false);
-                            onPreviewProof?.(p, task.title, assigneeName);
-                          }}
-                        >
-                          <img
-                            src={p.value}
-                            alt="Proof thumbnail"
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                          />
-                          <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white font-medium text-xs gap-1">
-                            <ZoomIn className="h-4 w-4" /> Click to enlarge proof
-                          </div>
-                        </div>
-                      ) : p.type === "link" ? (
-                        sanitizeExternalUrl(p.value) ? (
-                          <a
-                            href={sanitizeExternalUrl(p.value)!}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="block text-primary underline truncate text-xs font-mono break-all"
-                          >
-                            {p.value} <ExternalLink className="h-3 w-3 inline shrink-0 ml-1" />
-                          </a>
-                        ) : (
-                          <span className="block text-destructive text-xs font-mono">
-                            Blocked unsafe URL
+                    return (
+                      <div
+                        key={p.id}
+                        className="rounded-lg border bg-card p-3 space-y-2 overflow-hidden max-w-full"
+                      >
+                        <div className="flex items-center justify-between">
+                          <Badge variant="outline" className="text-[10px] uppercase font-mono">
+                            {p.type} proof
+                          </Badge>
+                          <span className="text-[10px] text-muted-foreground">
+                            {fmtDateTime(p.submittedAt)}
                           </span>
-                        )
-                      ) : (
-                        <p className="text-foreground font-mono text-xs break-all bg-muted/50 p-2 rounded">
-                          {p.value}
-                        </p>
-                      )}
+                        </div>
 
-                      {p.note && (
-                        <p className="text-muted-foreground text-[11px] italic">Note: {p.note}</p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                        {isImage ? (
+                          <div
+                            className="relative h-28 w-full cursor-pointer overflow-hidden rounded-md border border-border bg-muted/40 group"
+                            onClick={() => {
+                              setReviewOpen(false);
+                              onPreviewProof?.(p, task.title, assigneeName);
+                            }}
+                          >
+                            <img
+                              src={proofSrc}
+                              alt="Proof thumbnail"
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                            />
+                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white font-medium text-xs gap-1">
+                              <ZoomIn className="h-4 w-4" /> Click to enlarge proof
+                            </div>
+                          </div>
+                        ) : p.type === "link" ? (
+                          sanitizeExternalUrl(proofSrc) ? (
+                            <a
+                              href={sanitizeExternalUrl(proofSrc)!}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block text-primary underline truncate text-xs font-mono break-all"
+                            >
+                              {proofSrc} <ExternalLink className="h-3 w-3 inline shrink-0 ml-1" />
+                            </a>
+                          ) : (
+                            <span className="block text-destructive text-xs font-mono">
+                              Blocked unsafe URL
+                            </span>
+                          )
+                        ) : (
+                          <p className="text-foreground font-mono text-xs break-all bg-muted/50 p-2 rounded">
+                            {p.fileName || p.value}
+                          </p>
+                        )}
 
-              {/* Admin Status Dropdown */}
-              <div className="space-y-1.5">
-                <Label htmlFor="review-status-select" className="text-xs">
-                  Review Status Action
-                </Label>
-                <Select
-                  value={reviewStatus}
-                  onValueChange={(v) => setReviewStatus(v as "approved" | "rejected" | "reupload")}
-                >
-                  <SelectTrigger id="review-status-select" className="text-xs">
-                    <SelectValue placeholder="Select status action" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="approved">Approved</SelectItem>
-                    <SelectItem value="rejected">Rejected</SelectItem>
-                    <SelectItem value="reupload">Reupload (Request Revision)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+                        {p.note && (
+                          <p className="text-muted-foreground text-[11px] italic">Note: {p.note}</p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
 
-              <div className="space-y-2">
-                <Label htmlFor="review-note" className="text-xs">
-                  Review feedback{" "}
-                  {reviewStatus === "reupload" || reviewStatus === "rejected"
-                    ? "(required)"
-                    : "(optional)"}
-                </Label>
-                <Textarea
-                  id="review-note"
-                  placeholder="Feedback or instructions…"
-                  value={reviewNote}
-                  onChange={(e) => setReviewNote(e.target.value)}
-                  rows={3}
-                  className="text-xs"
-                />
-              </div>
+                {/* Admin Decision */}
+                <div className="space-y-1.5">
+                  <Label htmlFor="review-status-select" className="text-xs">
+                    Review Decision
+                  </Label>
+                  <Select
+                    value={reviewStatus}
+                    onValueChange={(v) => setReviewStatus(v as "approve" | "request_changes")}
+                  >
+                    <SelectTrigger id="review-status-select" className="text-xs">
+                      <SelectValue placeholder="Select action" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="approve">Approve (Mark Completed)</SelectItem>
+                      <SelectItem value="request_changes">
+                        Reject / Request Changes (Return to In Progress)
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
 
-              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-border">
-                <Button variant="outline" size="sm" onClick={() => setReviewOpen(false)}>
-                  Cancel
-                </Button>
-                <Button size="sm" onClick={handleSubmitReview}>
-                  Submit Review Action
-                </Button>
+                <div className="space-y-2">
+                  <Label htmlFor="review-note" className="text-xs">
+                    Feedback note (optional)
+                  </Label>
+                  <Textarea
+                    id="review-note"
+                    placeholder="Feedback or revision instructions…"
+                    value={reviewNote}
+                    onChange={(e) => setReviewNote(e.target.value)}
+                    rows={3}
+                    className="text-xs"
+                  />
+                </div>
+
+                <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-border">
+                  <Button variant="outline" size="sm" onClick={() => setReviewOpen(false)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={reviewStatus === "approve" ? "default" : "destructive"}
+                    disabled={statusBusy}
+                    onClick={handleSubmitReview}
+                  >
+                    {reviewStatus === "approve" ? "Approve & Complete" : "Reject / Request Changes"}
+                  </Button>
+                </div>
               </div>
-            </div>
-          </DialogContent>
-        </Dialog>
+            </DialogContent>
+          </Dialog>
+
+          <Button
+            size="sm"
+            disabled={statusBusy}
+            onClick={() => void handleApprove()}
+            className="gap-1 bg-emerald-600 hover:bg-emerald-700 text-white"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+          </Button>
+
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={statusBusy}
+            onClick={() => {
+              setReviewStatus("request_changes");
+              setReviewOpen(true);
+            }}
+            className="gap-1 border-destructive/40 text-destructive hover:bg-destructive/10"
+          >
+            <XCircle className="h-3.5 w-3.5" /> Reject / Request Changes
+          </Button>
+        </>
       )}
 
-      {isAdmin && task.status !== "approved" && task.status !== "completed" && (
+      {/* Admin/Super Admin manual completion bypass when no proof has been submitted */}
+      {isAdmin && !isCompletedOrApproved && !isWaitingForApproval && !hasProof && (
         <Button
           size="sm"
           variant="outline"
-          onClick={() => setStatus("approved", "Task approved by admin")}
+          disabled={statusBusy}
+          onClick={() =>
+            void setStatus("completed", "Task marked Completed by Admin.", "done", "approve")
+          }
+          className="gap-1"
         >
-          Quick approve
+          <CheckCircle2 className="h-3.5 w-3.5" /> Mark as Complete
         </Button>
       )}
     </div>
@@ -1417,7 +1620,10 @@ function SubmitProofDialog({ task }: { task: Task }) {
       const updatedTask: Task = {
         ...task,
         proofs: [...(task.proofs ?? []), ...queue],
-        status: "submitted",
+        status: "waiting_for_approval",
+        completedAt: null,
+        approvedBy: null,
+        approvedAt: null,
       };
       const res = await createTask(updatedTask);
       if (!res.ok) {
@@ -1425,20 +1631,11 @@ function SubmitProofDialog({ task }: { task: Task }) {
         return;
       }
 
-      const adminUser = state.users.find((u) => u.role === "admin" || u.role === "super_admin");
-      if (adminUser) {
-        notify(
-          adminUser.id,
-          "Proof Submitted",
-          `${me?.fullName} submitted ${queue.length} proof item(s) for "${task.title}".`,
-          "/tasks",
-        );
-      }
       log("Task proof submitted", `${task.title} (${queue.length} proof item(s))`);
       toast.success(
         queue.length === 1
-          ? "Proof submitted successfully."
-          : `${queue.length} proof items submitted successfully.`,
+          ? "Proof submitted — Waiting for Admin Approval."
+          : `${queue.length} proof items submitted — Waiting for Admin Approval.`,
       );
       setOpen(false);
       setValue("");
@@ -1669,8 +1866,9 @@ function EditTaskDialog({
   onOpenChange: (open: boolean) => void;
   teamMembers: User[];
 }) {
-  const { update, log, notify, me } = useApp();
+  const { createTask, log, notify, me } = useApp();
   const isMonitorOnlyTarget = (u: User) => isMonitorOnlyForViewer(u, me);
+  const [saving, setSaving] = React.useState(false);
   const [form, setForm] = React.useState({
     title: task.title,
     description: task.description,
@@ -1827,47 +2025,58 @@ function EditTaskDialog({
           </div>
 
           <div className="flex justify-end gap-2 pt-2 border-t">
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" size="sm" disabled={saving} onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
             <Button
               size="sm"
-              disabled={!form.title.trim()}
+              disabled={!form.title.trim() || saving}
               onClick={() => {
-                const wasReassigned = form.assigneeId !== task.assigneeId;
-                const targetUser = teamMembers.find((u) => u.id === form.assigneeId);
-                if (wasReassigned && targetUser && isMonitorOnlyTarget(targetUser)) {
-                  toast.error(
-                    "Monitor Only authority: you cannot reassign tasks to this team member.",
-                  );
-                  return;
-                }
-                update((d) => {
-                  const t = d.tasks.find((x) => x.id === task.id);
-                  if (!t) return;
-                  t.title = form.title.trim();
-                  t.description = form.description.trim();
-                  t.assigneeId = form.assigneeId;
-                  t.cadence = form.cadence;
-                  t.priority = form.priority;
-                  t.dueDate = form.dueDate;
-                  t.plannedDate = form.dueDate;
-                  t.requiredProof = form.requiredProof;
-                });
-                if (wasReassigned && form.assigneeId !== me!.id) {
-                  notify(
-                    form.assigneeId,
-                    "Task Assigned to You",
-                    `${me?.fullName} assigned you: "${form.title}"`,
-                    "/tasks",
-                  );
-                }
-                log("Task updated", form.title);
-                toast.success("Task updated successfully");
-                onOpenChange(false);
+                void (async () => {
+                  const wasReassigned = form.assigneeId !== task.assigneeId;
+                  const targetUser = teamMembers.find((u) => u.id === form.assigneeId);
+                  if (wasReassigned && targetUser && isMonitorOnlyTarget(targetUser)) {
+                    toast.error(
+                      "Monitor Only authority: you cannot reassign tasks to this team member.",
+                    );
+                    return;
+                  }
+                  setSaving(true);
+                  try {
+                    const updatedTask: Task = {
+                      ...task,
+                      title: form.title.trim(),
+                      description: form.description.trim(),
+                      assigneeId: form.assigneeId,
+                      cadence: form.cadence,
+                      priority: form.priority,
+                      dueDate: form.dueDate,
+                      plannedDate: form.dueDate,
+                      requiredProof: form.requiredProof,
+                    };
+                    const res = await createTask(updatedTask);
+                    if (!res.ok) {
+                      toast.error(res.error || "Failed to update task in database.");
+                      return;
+                    }
+                    if (wasReassigned && form.assigneeId !== me!.id) {
+                      notify(
+                        form.assigneeId,
+                        "Task Assigned to You",
+                        `${me?.fullName} assigned you: "${form.title}"`,
+                        "/tasks",
+                      );
+                    }
+                    log("Task updated", form.title);
+                    toast.success("Task updated successfully");
+                    onOpenChange(false);
+                  } finally {
+                    setSaving(false);
+                  }
+                })();
               }}
             >
-              Save changes
+              {saving ? "Saving…" : "Save changes"}
             </Button>
           </div>
         </div>

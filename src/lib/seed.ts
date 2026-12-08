@@ -11,7 +11,7 @@ import type {
   UserPresence,
   Battalion,
 } from "./types";
-import { DEFAULT_OFFICE_GEOFENCE } from "./geofence";
+import { DEFAULT_OFFICE_GEOFENCE, DEFAULT_PORTAL_TIMEZONE, formatDateKeyInZone } from "./geofence";
 import { DEFAULT_PORTAL_BRANDING } from "./branding";
 
 export const DEFAULT_ADMIN_PERMS: Perm[] = [
@@ -24,8 +24,7 @@ export const DEFAULT_ADMIN_PERMS: Perm[] = [
   "manage_holidays",
 ];
 
-export const dateKey = (d: Date) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+export const dateKey = (d: Date) => formatDateKeyInZone(d, DEFAULT_PORTAL_TIMEZONE);
 
 export function createEmptyPortalState(): AppState {
   return {

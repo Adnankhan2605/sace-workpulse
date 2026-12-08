@@ -1,9 +1,21 @@
 export const fmtTime = (iso?: string | null) =>
-  iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
+  iso
+    ? new Date(iso).toLocaleTimeString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      })
+    : "—";
 
 export const fmtDate = (value?: string | null) =>
   value
-    ? new Date(value).toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric" })
+    ? new Date(value).toLocaleDateString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      })
     : "—";
 
 export const fmtDateTime = (iso?: string | null) =>
@@ -12,6 +24,8 @@ export const fmtDateTime = (iso?: string | null) =>
 export interface PunchRecordLike {
   punchIn?: string | null;
   punchOut?: string | null;
+  punch_in_time?: string | null;
+  punch_out_time?: string | null;
   hours?: number | null;
 }
 
@@ -33,11 +47,14 @@ export function getRecordActualHours(
 ): number {
   if (!record) return 0;
 
-  if (record.punchIn) {
-    const tIn = new Date(record.punchIn).getTime();
+  const punchInIso = record.punchIn ?? record.punch_in_time ?? null;
+  const punchOutIso = record.punchOut ?? record.punch_out_time ?? null;
+
+  if (punchInIso) {
+    const tIn = new Date(punchInIso).getTime();
     if (!isNaN(tIn)) {
-      if (record.punchOut) {
-        const tOut = new Date(record.punchOut).getTime();
+      if (punchOutIso) {
+        const tOut = new Date(punchOutIso).getTime();
         if (!isNaN(tOut) && tOut >= tIn) {
           return (tOut - tIn) / 3600000;
         }

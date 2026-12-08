@@ -751,12 +751,12 @@ function SettingsPage() {
             <div className="flex items-start justify-between gap-3 pt-1 border-t border-border/60">
               <div className="space-y-0.5">
                 <Label htmlFor="late-carryover-toggle" className="text-xs font-semibold">
-                  Carry forward late arrival to logout time
+                  Track late arrival &amp; shift target carryover (Auto-Logout)
                 </Label>
                 <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  If a teammate logs in late (e.g. +40 mins after{" "}
-                  {formatShiftTime12h(shiftStartTime)}), they can only punch out after +40 mins past{" "}
-                  {formatShiftTime12h(shiftEndTime)}.
+                  Displays late-by duration relative to {formatShiftTime12h(shiftStartTime)} and
+                  extends the automatic logout target past {formatShiftTime12h(shiftEndTime)} when a
+                  teammate arrives late. Manual punch-out is never blocked.
                 </p>
               </div>
               <Switch

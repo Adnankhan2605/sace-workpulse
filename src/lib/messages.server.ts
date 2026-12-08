@@ -314,28 +314,51 @@ export async function sendMessageRecord(
 
   const nowIso = new Date().toISOString();
   const messageId = data.id?.trim() || newMsgId();
-  const message: Message = {
-    id: messageId,
-    conversationId: conv.id,
-    senderId: caller.userId,
-    body,
-    at: nowIso,
-    readBy: [caller.userId],
-    ...(attachment ? { attachment } : {}),
-  };
+  const directRecipient =
+    conv.kind === "direct"
+      ? (conv.participantIds.find((pid) => pid !== caller.userId) ?? caller.userId)
+      : "";
+  const channelIdVal = conv.kind === "group" || conv.kind === "announcement" ? conv.id : conv.id;
 
-  await db
+  const [insertedRow] = await db
     .insert(schema.messages)
     .values({
-      id: message.id,
-      conversationId: message.conversationId,
-      senderId: message.senderId,
-      body: message.body,
-      at: message.at,
-      readBy: message.readBy,
-      attachment: message.attachment ?? null,
+      id: messageId,
+      companyId: "sace",
+      conversationId: conv.id,
+      senderId: caller.userId,
+      recipientId: directRecipient,
+      channelId: channelIdVal,
+      body,
+      at: nowIso,
+      createdAt: nowIso,
+      readBy: [caller.userId],
+      isRead: false,
+      attachment: attachment ?? null,
+      attachments: attachment ? [attachment] : [],
     })
-    .onConflictDoNothing({ target: schema.messages.id });
+    .onConflictDoUpdate({
+      target: schema.messages.id,
+      set: {
+        body,
+        at: nowIso,
+        attachment: attachment ?? null,
+        attachments: attachment ? [attachment] : [],
+      },
+    })
+    .returning();
+
+  const message: Message = insertedRow
+    ? toMessage(insertedRow)
+    : {
+        id: messageId,
+        conversationId: conv.id,
+        senderId: caller.userId,
+        body,
+        at: nowIso,
+        readBy: [caller.userId],
+        ...(attachment ? { attachment } : {}),
+      };
 
   await db
     .update(schema.conversations)
@@ -746,7 +769,7 @@ export async function markMessagesReadRecord(
     const nextReadBy = Array.from(new Set([...currentReadBy, caller.userId]));
     await db
       .update(schema.messages)
-      .set({ readBy: nextReadBy })
+      .set({ readBy: nextReadBy, isRead: true })
       .where(eq(schema.messages.id, row.id));
     updatedIds.push(row.id);
     conv.participantIds.forEach((pid) => notifyUsers.add(pid));
@@ -761,4 +784,41 @@ export async function markMessagesReadRecord(
   }
 
   return { ok: true as const, updatedMessageIds: updatedIds };
+}
+
+export async function markSingleMessageReadRecord(
+  caller: CallerContext,
+  messageId: string,
+): Promise<{ ok: true; message: Message | null; updatedMessageIds: string[] }> {
+  await assertModuleAccess(caller.userId, caller.role, "messages_tickets", "view");
+  await assertPersistentStorageReady();
+
+  const cleanId = messageId.trim();
+  if (!cleanId) {
+    throw new Error("Missing message ID.");
+  }
+
+  const rows = await db
+    .select()
+    .from(schema.messages)
+    .where(eq(schema.messages.id, cleanId))
+    .limit(1);
+  const row = rows[0];
+  if (!row) {
+    return { ok: true as const, message: null, updatedMessageIds: [] };
+  }
+
+  const currentReadBy = Array.isArray(row.readBy) ? row.readBy : [];
+  const nextReadBy = Array.from(new Set([...currentReadBy, caller.userId]));
+  const [updatedRow] = await db
+    .update(schema.messages)
+    .set({ readBy: nextReadBy, isRead: true })
+    .where(eq(schema.messages.id, cleanId))
+    .returning();
+
+  return {
+    ok: true as const,
+    message: updatedRow ? toMessage(updatedRow) : toMessage(row),
+    updatedMessageIds: [cleanId],
+  };
 }

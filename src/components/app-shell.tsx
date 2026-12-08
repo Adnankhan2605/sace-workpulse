@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
+  AlertTriangle,
   Bell,
   CalendarDays,
   CalendarHeart,
@@ -46,7 +47,7 @@ import {
   unlockReminderAudio,
 } from "@/lib/reminder-sound";
 import { resolveEffectiveLogoSrc } from "@/lib/branding";
-import { formatDistanceMeters } from "@/lib/geofence";
+import { formatDistanceMeters, formatMinutesDuration, formatShiftTime12h } from "@/lib/geofence";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -62,6 +63,7 @@ import {
 import { SaceLogo } from "@/components/sace-logo";
 import type { Role } from "@/lib/types";
 import { EodLogoutDialog } from "@/components/eod-logout-dialog";
+import { PreviousShiftEodModal } from "@/components/previous-shift-eod-modal";
 import { fmtRelativeTime, fmtTime } from "@/lib/format";
 import { DualTimezoneClock } from "@/components/dual-timezone-clock";
 import { BattalionNavItem } from "@/components/battalion-nav-item";
@@ -626,17 +628,28 @@ function NotificationBell() {
 }
 
 function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
-  const { state, me, activePunchIn, punchInWithLocation, canViewModule, canEditModule } = useApp();
+  const {
+    state,
+    me,
+    activePunchIn,
+    pendingPreviousEod,
+    openPreviousEodModal,
+    punchInWithLocation,
+    canViewModule,
+    canEditModule,
+  } = useApp();
   const [punchBusy, setPunchBusy] = React.useState(false);
   const todayKey = dateKey(new Date());
   const rec =
     activePunchIn?.record ??
-    state.attendance.find((a) => a.userId === me?.id && a.date === todayKey) ??
-    state.attendance.find(
-      (a) => a.userId === me?.id && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
-    );
+    state.attendance.find((a) => {
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      const pInKey = pIn ? dateKey(new Date(pIn)) : null;
+      return a.userId === me?.id && (a.date === todayKey || pInKey === todayKey);
+    });
 
   const {
+    todayRecord,
     isPunchedIn,
     isPunchedOut,
     canPunchOut,
@@ -650,8 +663,31 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
   }
   const canEditAttendance = canEditModule("attendance");
 
+  const effectivePunchInIso =
+    todayRecord?.punchIn ??
+    todayRecord?.punch_in_time ??
+    rec?.punchIn ??
+    rec?.punch_in_time ??
+    activePunchIn?.punchIn ??
+    activePunchIn?.punch_in_time ??
+    null;
+
+  const effectivePunchOutIso =
+    todayRecord?.punchOut ??
+    todayRecord?.punch_out_time ??
+    rec?.punchOut ??
+    rec?.punch_out_time ??
+    null;
+
   const handleQuickPunchIn = async () => {
     if (punchBusy || !canEditAttendance) return;
+    if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+      toast.warning(
+        `Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`,
+      );
+      openPreviousEodModal("punch_in");
+      return;
+    }
     setPunchBusy(true);
     const res = await punchInWithLocation("header");
     setPunchBusy(false);
@@ -668,8 +704,8 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
     }
 
     const lateNote =
-      res.lateMinutes && res.lateMinutes > 0 && res.requiredLogoutAt
-        ? ` Arrived +${res.lateMinutes}m late — logout shifted to ${fmtTime(res.requiredLogoutAt)}.`
+      res.lateMinutes && res.lateMinutes > 0
+        ? ` You are late by ${formatMinutesDuration(res.lateMinutes)} (shift starts ${formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).`
         : "";
     toast.success(
       (typeof res.distanceMeters === "number"
@@ -683,16 +719,19 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
       <div className="flex items-center gap-2">
         <Link
           to="/attendance"
-          className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 transition-colors"
+          className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 transition-colors"
         >
           <span className="relative flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
             <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
           </span>
-          <span>In at {fmtTime(rec!.punchIn!)}</span>
-          {logoutConstraint.blocked && logoutConstraint.requiredLogoutAt && (
-            <span className="border-l border-emerald-500/30 pl-1.5 text-[11px] font-semibold text-amber-600 dark:text-amber-300 tabular-nums">
-              +{logoutConstraint.lateMinutes}m · Out {fmtTime(logoutConstraint.requiredLogoutAt)}
+          <span>Punched in • {fmtTime(effectivePunchInIso)}</span>
+          {logoutConstraint.lateMinutes > 0 && (
+            <span
+              className="border-l border-emerald-500/30 pl-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 tabular-nums"
+              title={`You are late by ${formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at ${fmtTime(effectivePunchInIso)})`}
+            >
+              Late by {formatMinutesDuration(logoutConstraint.lateMinutes)}
             </span>
           )}
         </Link>
@@ -703,11 +742,11 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
             onClick={handlePunchOutClick}
             className="h-8 gap-1 text-xs border-border"
             title={
-              logoutConstraint.blocked && logoutConstraint.requiredLogoutAt
-                ? `Late arrival (+${logoutConstraint.lateMinutes}m): Logout allowed after ${fmtTime(logoutConstraint.requiredLogoutAt)}`
+              logoutConstraint.lateMinutes > 0
+                ? `Punch out and submit End-of-Day report (Late by ${formatMinutesDuration(logoutConstraint.lateMinutes)})`
                 : canPunchOut && canPunchOutByTasks
                   ? "Punch out and submit End-of-Day report"
-                  : "Complete today's task proof/update and daily EOD report before punching out"
+                  : "Punch out and submit End-of-Day report"
             }
           >
             <LogOut className="h-3.5 w-3.5" /> Punch out
@@ -721,11 +760,44 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
     return (
       <Link
         to="/attendance"
-        className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
+        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-3 py-1 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
       >
         <CheckCircle2 className="h-3.5 w-3.5 text-muted-foreground" />
-        <span>Out at {fmtTime(rec!.punchOut!)}</span>
+        <span>Out at {fmtTime(effectivePunchOutIso)}</span>
       </Link>
+    );
+  }
+
+  if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+    return (
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => openPreviousEodModal("punch_in")}
+          className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 transition-colors"
+          title={`Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`}
+        >
+          <AlertTriangle className="h-3.5 w-3.5 text-rose-600 shrink-0" />
+          <span>Submit Previous EOD First ({pendingPreviousEod.missingDate})</span>
+        </button>
+        {canEditAttendance && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              toast.warning(
+                `Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`,
+              );
+              openPreviousEodModal("punch_in");
+            }}
+            className="h-8 gap-1.5 text-xs border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20"
+            title={`Punch-in is locked until your ${pendingPreviousEod.missingDate} EOD report is submitted.`}
+          >
+            <Lock className="h-3.5 w-3.5" />
+            Punch in (Locked)
+          </Button>
+        )}
+      </div>
     );
   }
 
@@ -733,7 +805,7 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
     <div className="flex items-center gap-2">
       <Link
         to="/attendance"
-        className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors"
+        className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 transition-colors"
       >
         <span className="h-2 w-2 rounded-full bg-amber-500" />
         <span>Not punched in</span>
@@ -805,13 +877,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     me,
     ready,
-    logout,
     can,
     canViewModule,
     canEditModule,
     unreadCounts,
     markModuleRead,
     branding,
+    pendingPreviousEod,
+    openPreviousEodModal,
   } = useApp();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -828,6 +901,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   React.useEffect(() => {
     if (!ready || !me || !canViewBattalion || !canEditBattalion) return;
+    if (pendingPreviousEod.required) return;
     try {
       const alreadySet = window.sessionStorage.getItem(PRESENCE_SESSION_KEY);
       if (!alreadySet) {
@@ -837,7 +911,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore storage access restrictions
     }
-  }, [ready, me, canViewBattalion, canEditBattalion]);
+  }, [ready, me, canViewBattalion, canEditBattalion, pendingPreviousEod.required]);
 
   React.useEffect(() => {
     if (localStorage.getItem(SIDEBAR_KEY) === "closed") setSidebarOpen(false);
@@ -999,6 +1073,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="border-t border-sidebar-border p-3">
         <button
           onClick={() => {
+            if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+              toast.error(
+                `You were auto-logged out on ${pendingPreviousEod.missingDate} without submitting your EOD. Please submit it now to continue.`,
+              );
+              openPreviousEodModal("logout");
+              return;
+            }
             if (isPunchedIn && canEditModule("attendance") && canEditModule("eod")) {
               handleSidebarPunchOut();
               return;
@@ -1089,6 +1170,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           )}
         </main>
       </div>
+      <PreviousShiftEodModal />
       <PresenceSetupModal
         open={presenceModalOpen}
         onOpenChange={(nextOpen) => {

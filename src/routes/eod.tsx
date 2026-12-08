@@ -1,6 +1,6 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { CalendarRange, Download, Edit3, Plus, X } from "lucide-react";
+import { AlertTriangle, CalendarDays, CalendarRange, Download, Edit3, Plus, X } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell, EmptyState, Initials, PageHeader } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
@@ -14,7 +14,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useApp } from "@/lib/store";
+import { dateKey, useApp } from "@/lib/store";
 import { fmtDateTime } from "@/lib/format";
 import {
   EOD_PERIODS,
@@ -63,7 +63,15 @@ function EodPage() {
   const [fromDate, setFromDate] = React.useState<string>("");
   const [toDate, setToDate] = React.useState<string>("");
   const [writeDialogOpen, setWriteDialogOpen] = React.useState(false);
+  const [writeInitialDate, setWriteInitialDate] = React.useState<string | null>(null);
   const [editingReport, setEditingReport] = React.useState<EodReport | null>(null);
+
+  const todayKey = dateKey(new Date());
+  const yesterdayKey = React.useMemo(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    return dateKey(d);
+  }, []);
 
   React.useEffect(() => {
     if (me && !isAdmin && personId === "all") {
@@ -71,7 +79,47 @@ function EodPage() {
     }
   }, [me, isAdmin, personId]);
 
+  const missingMyPriorDates = React.useMemo(() => {
+    if (!me) return [];
+    const submittedDates = new Set(
+      state.eodReports
+        .filter(
+          (r) =>
+            r.userId === me.id &&
+            r.autoLoggedOut !== true &&
+            r.status !== "still_working" &&
+            Boolean((r.worked && r.worked.trim()) || (r.completed && r.completed.trim())),
+        )
+        .map((r) => r.date),
+    );
+    const dates = new Set<string>();
+    for (const a of state.attendance) {
+      if (a.userId !== me.id) continue;
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      if (!pIn) continue;
+      if (
+        a.status === "week_off" ||
+        a.status === "leave" ||
+        a.status === "holiday" ||
+        a.status === "absent"
+      ) {
+        continue;
+      }
+      const effDate =
+        a.date && /^\d{4}-\d{2}-\d{2}$/.test(a.date) ? a.date : dateKey(new Date(pIn));
+      if (effDate && effDate < todayKey && !submittedDates.has(effDate)) {
+        dates.add(effDate);
+      }
+    }
+    return Array.from(dates).sort((a, b) => b.localeCompare(a));
+  }, [me, state.attendance, state.eodReports, todayKey]);
+
   if (!me) return null;
+
+  const openWriteForDate = (targetDate: string | null) => {
+    setWriteInitialDate(targetDate);
+    setWriteDialogOpen(true);
+  };
 
   const scopeUsers = isAdmin ? visibleUsers() : [me];
   const scopeIds = scopeUsers.map((u) => u.id);
@@ -131,19 +179,29 @@ function EodPage() {
         title="EOD Reports"
         description={
           isAdmin
-            ? "End-of-day reports submitted across team members. Working hours are auto-calculated from punch in/out. Easily review, edit, or download PDF summaries."
-            : "Your daily end-of-day reports. View logged hours, track completed items, edit past reports, or export as PDF."
+            ? "End-of-day reports submitted across team members. Working hours are auto-calculated from punch in/out. Easily review, edit, write previous-date reports, or download PDF summaries."
+            : "Your daily end-of-day reports. View logged hours, write reports for today or previous dates, edit past reports, or export as PDF."
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {canEditEod && (
-              <Button
-                size="sm"
-                onClick={() => setWriteDialogOpen(true)}
-                className="gap-1.5 shadow-sm"
-              >
-                <Plus className="h-4 w-4" /> Write report
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  onClick={() => openWriteForDate(todayKey)}
+                  className="gap-1.5 shadow-sm"
+                >
+                  <Plus className="h-4 w-4" /> Write today&apos;s EOD
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => openWriteForDate(missingMyPriorDates[0] ?? yesterdayKey)}
+                  className="gap-1.5 border-[#5B00A3]/35 text-[#5B00A3] hover:bg-[#5B00A3]/10 dark:border-purple-400/35 dark:text-purple-300"
+                >
+                  <CalendarDays className="h-4 w-4" /> Write previous date EOD
+                </Button>
+              </>
             )}
             <Button
               size="sm"
@@ -156,6 +214,37 @@ function EodPage() {
           </div>
         }
       />
+
+      {/* Missing Previous Shift EOD Reports Banner */}
+      {canEditEod && missingMyPriorDates.length > 0 && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-950 dark:text-amber-100">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+            <div>
+              <p className="font-semibold">
+                You have {missingMyPriorDates.length} previous shift date
+                {missingMyPriorDates.length === 1 ? "" : "s"} without a submitted EOD report:
+              </p>
+              <p className="text-[11px] opacity-90">
+                Click any date below to write and submit that day&apos;s EOD report.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {missingMyPriorDates.slice(0, 6).map((d) => (
+              <Button
+                key={d}
+                size="sm"
+                onClick={() => openWriteForDate(d)}
+                className="h-7 px-2.5 text-xs bg-[#5B00A3] hover:bg-[#4a0085] text-white"
+              >
+                <CalendarDays className="h-3.5 w-3.5 mr-1" />
+                Write {d} EOD
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Summary KPI Cards */}
       <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -285,7 +374,24 @@ function EodPage() {
           hint={
             hasCustomDates
               ? "No EOD records match the selected From–To date range. Try adjusting or clearing the date filter."
-              : "Try selecting 'All Reports' or click '+ Write report' to create a report for today or any previous date."
+              : "Try selecting 'All Reports' or click 'Write previous date EOD' to create a report for any past date."
+          }
+          action={
+            canEditEod ? (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button size="sm" onClick={() => openWriteForDate(todayKey)} className="gap-1.5">
+                  <Plus className="h-4 w-4" /> Write today&apos;s EOD
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => openWriteForDate(missingMyPriorDates[0] ?? yesterdayKey)}
+                  className="gap-1.5"
+                >
+                  <CalendarDays className="h-4 w-4" /> Write previous date EOD
+                </Button>
+              </div>
+            ) : undefined
           }
         />
       ) : (
@@ -318,7 +424,7 @@ function EodPage() {
                               variant="outline"
                               className="border-amber-500/40 bg-amber-500/10 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
                             >
-                              Still working
+                              Still working (EOD Pending)
                             </Badge>
                           )}
                           {r.autoLoggedOut && (
@@ -338,6 +444,15 @@ function EodPage() {
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
+                      {canEdit && (r.status === "still_working" || r.autoLoggedOut) && (
+                        <Button
+                          size="sm"
+                          onClick={() => openWriteForDate(r.date)}
+                          className="h-8 gap-1 text-xs bg-[#5B00A3] hover:bg-[#4a0085] text-white"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" /> Submit {r.date} EOD
+                        </Button>
+                      )}
                       {canEdit && (
                         <Button
                           size="sm"
@@ -414,12 +529,13 @@ function EodPage() {
         </div>
       )}
 
-      {/* New Report Dialog */}
+      {/* New Report Dialog (Supports Today or Any Previous Date) */}
       {canEditEod && (
         <EodLogoutDialog
           open={writeDialogOpen}
           onOpenChange={setWriteDialogOpen}
           mode="write"
+          initialDate={writeInitialDate}
           onDone={() => setWriteDialogOpen(false)}
         />
       )}

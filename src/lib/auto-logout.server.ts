@@ -7,6 +7,7 @@ import { buildEodPrefillFromTasks, getTodaysCompletedTasks } from "./eod-helpers
 import {
   DEFAULT_OFFICE_GEOFENCE,
   computeAutoLogoutSchedule,
+  formatDateKeyInZone,
   formatTimeInZone,
   resolvePortalTimeZone,
 } from "./geofence.ts";
@@ -129,12 +130,25 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
     const publicUsers = stripCredentialsFromUsers(userRows.map(toPublicUser));
     const userById = new Map<string, User>(publicUsers.map((u) => [u.id, u]));
 
-    const { loadAuthoritativeTasksFromPostgres, upsertTasksToPostgresTable } =
-      await import("./portal-state.server.ts");
-    const nextAttendance: AttendanceRecord[] = [...(baseState.attendance ?? [])];
-    let nextTasks: Task[] = await loadAuthoritativeTasksFromPostgres(baseState.tasks);
+    const {
+      loadAuthoritativeAttendanceFromPostgres,
+      loadAuthoritativeEodReportsFromPostgres,
+      loadAuthoritativeTasksFromPostgres,
+      upsertAttendanceToPostgresTable,
+      upsertEodReportsToPostgresTable,
+      upsertTasksToPostgresTable,
+    } = await import("./portal-state.server.ts");
+    const [authoritativeAttendance, authoritativeEods, authoritativeTasks] = await Promise.all([
+      loadAuthoritativeAttendanceFromPostgres(baseState.attendance),
+      loadAuthoritativeEodReportsFromPostgres(baseState.eodReports),
+      loadAuthoritativeTasksFromPostgres(baseState.tasks),
+    ]);
+    const nextAttendance: AttendanceRecord[] = [...authoritativeAttendance];
+    let nextTasks: Task[] = authoritativeTasks;
     const shiftedTasksToPersist: Task[] = [];
-    const nextEodReports: EodReport[] = [...(baseState.eodReports ?? [])];
+    const closedAttendanceToPersist: AttendanceRecord[] = [];
+    const eodReportsToPersist: EodReport[] = [];
+    const nextEodReports: EodReport[] = [...authoritativeEods];
     const nextAudit: AuditLog[] = [...(baseState.audit ?? [])];
     const holidays = baseState.holidays ?? [];
 
@@ -187,39 +201,55 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
         Math.round(((deadlineMs - punchInMs) / 3_600_000) * 100) / 100,
       );
 
+      const canonicalIstDate = formatDateKeyInZone(new Date(att.punchIn), "Asia/Kolkata");
       const closedRecord: AttendanceRecord = {
         ...att,
+        date: canonicalIstDate,
+        punchIn: att.punchIn,
         punchOut: schedule.autoLogoutAt,
+        punch_in_time: att.punchIn,
+        punch_out_time: schedule.autoLogoutAt,
         autoLogoutAt: schedule.autoLogoutAt,
         autoLoggedOut: true,
         hours: totalHours,
-        status: "present",
+        status: totalHours >= 9 || (att.lateMinutes ?? 0) <= 0 ? "present" : "late",
       };
       nextAttendance[i] = closedRecord;
+      closedAttendanceToPersist.push(closedRecord);
 
-      const nextWorkingDay = getNextWorkingDayKey(att.date, emp.weekOffs, holidays);
-      const completedToday = getTodaysCompletedTasks(nextTasks, emp.id, att.date);
+      const nextWorkingDay = getNextWorkingDayKey(canonicalIstDate, emp.weekOffs, holidays);
+      const completedToday = getTodaysCompletedTasks(nextTasks, emp.id, canonicalIstDate);
       const completedIds = new Set(completedToday.map((t) => t.id));
       const stillWorking = completedToday.length === 0;
 
       let shiftedCount = 0;
       nextTasks = nextTasks.map((task) => {
         if (task.assigneeId !== emp.id) return task;
+        const normStatus = String(task.status ?? "")
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, "_");
+        if (normStatus === "completed" || normStatus === "approved" || Boolean(task.completedAt)) {
+          return task;
+        }
         const isClosedStatus =
-          task.status === "submitted" || task.status === "approved" || task.status === "completed";
+          normStatus === "waiting_for_approval" ||
+          normStatus === "submitted" ||
+          normStatus === "approved" ||
+          normStatus === "completed";
 
         if (!stillWorking && (isClosedStatus || completedIds.has(task.id))) {
           return task;
         }
-        if (stillWorking && (task.status === "approved" || task.status === "completed")) {
+        if (stillWorking && (normStatus === "approved" || normStatus === "completed")) {
           return task;
         }
 
         const isDueOrScheduledTodayOrEarlier =
           task.cadence === "today" ||
-          task.dueDate <= att.date ||
-          task.startDate === att.date ||
-          task.plannedDate === att.date;
+          task.dueDate <= canonicalIstDate ||
+          task.startDate === canonicalIstDate ||
+          task.plannedDate === canonicalIstDate;
 
         if (!isDueOrScheduledTodayOrEarlier) {
           return task;
@@ -228,30 +258,40 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
         shiftedCount += 1;
         const shiftedTask: Task = {
           ...task,
-          dueDate: task.dueDate <= att.date ? nextWorkingDay : task.dueDate,
+          dueDate: task.dueDate <= canonicalIstDate ? nextWorkingDay : task.dueDate,
           plannedDate: nextWorkingDay,
         };
         shiftedTasksToPersist.push(shiftedTask);
         return shiftedTask;
       });
 
-      const existingEod = nextEodReports.find((r) => r.userId === emp.id && r.date === att.date);
+      const existingEod = nextEodReports.find(
+        (r) => r.userId === emp.id && (r.date === canonicalIstDate || r.date === att.date),
+      );
+      const wasAlreadyManuallySubmitted = Boolean(
+        existingEod &&
+        existingEod.autoLoggedOut !== true &&
+        existingEod.status !== "still_working" &&
+        (existingEod.worked?.trim() || existingEod.completed?.trim()),
+      );
 
       let eodReport: EodReport;
       const nowIso = new Date().toISOString();
-      if (existingEod) {
+      if (existingEod && wasAlreadyManuallySubmitted) {
         eodReport = {
           ...existingEod,
-          autoLoggedOut: true,
+          date: canonicalIstDate,
+          status: "submitted",
+          autoLoggedOut: false,
           hours: existingEod.hours || totalHours,
         };
         const eodIdx = nextEodReports.findIndex((r) => r.id === existingEod.id);
         if (eodIdx >= 0) nextEodReports[eodIdx] = eodReport;
       } else if (stillWorking) {
         eodReport = {
-          id: `eod-${crypto.randomUUID().slice(0, 12)}`,
+          id: existingEod?.id ?? `eod-${crypto.randomUUID().slice(0, 12)}`,
           userId: emp.id,
-          date: att.date,
+          date: canonicalIstDate,
           worked: "Still working",
           completed: "Still working — no tasks or proofs completed before auto-logout",
           blockers:
@@ -264,13 +304,18 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
           status: "still_working",
           autoLoggedOut: true,
         };
-        nextEodReports.unshift(eodReport);
+        if (existingEod) {
+          const eodIdx = nextEodReports.findIndex((r) => r.id === existingEod.id);
+          if (eodIdx >= 0) nextEodReports[eodIdx] = eodReport;
+        } else {
+          nextEodReports.unshift(eodReport);
+        }
       } else {
-        const prefill = buildEodPrefillFromTasks(completedToday, att.date);
+        const prefill = buildEodPrefillFromTasks(completedToday, canonicalIstDate);
         eodReport = {
-          id: `eod-${crypto.randomUUID().slice(0, 12)}`,
+          id: existingEod?.id ?? `eod-${crypto.randomUUID().slice(0, 12)}`,
           userId: emp.id,
-          date: att.date,
+          date: canonicalIstDate,
           worked: prefill.workedText || "Worked on assigned tasks for the day.",
           completed:
             prefill.completedText ||
@@ -282,17 +327,23 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
           hours: totalHours,
           taskIds: completedToday.map((t) => t.id),
           submittedAt: nowIso,
-          status: "submitted",
+          status: "still_working",
           autoLoggedOut: true,
         };
-        nextEodReports.unshift(eodReport);
+        if (existingEod) {
+          const eodIdx = nextEodReports.findIndex((r) => r.id === existingEod.id);
+          if (eodIdx >= 0) nextEodReports[eodIdx] = eodReport;
+        } else {
+          nextEodReports.unshift(eodReport);
+        }
       }
+      eodReportsToPersist.push(eodReport);
 
       nextAudit.unshift({
         id: `aud-${crypto.randomUUID().slice(0, 12)}`,
         actorId: emp.id,
         action: "auto_logged_out",
-        detail: `${emp.fullName} auto-logged out at ${formatTimeInZone(schedule.autoLogoutAt, portalTz)} (${schedule.graceMinutes}m grace). EOD: ${stillWorking ? "Still working" : "Submitted"}; ${completedToday.length} completed, ${shiftedCount} shifted to ${nextWorkingDay}.`,
+        detail: `${emp.fullName} auto-logged out at ${formatTimeInZone(schedule.autoLogoutAt, portalTz)} (${schedule.graceMinutes}m grace). EOD: ${wasAlreadyManuallySubmitted ? "Submitted" : "Pending manual EOD"}; ${completedToday.length} completed, ${shiftedCount} shifted to ${nextWorkingDay}.`,
         at: nowIso,
       });
 
@@ -311,6 +362,12 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
       return { processed: 0 };
     }
 
+    if (closedAttendanceToPersist.length > 0) {
+      await upsertAttendanceToPostgresTable(closedAttendanceToPersist);
+    }
+    if (eodReportsToPersist.length > 0) {
+      await upsertEodReportsToPostgresTable(eodReportsToPersist);
+    }
     if (shiftedTasksToPersist.length > 0) {
       await upsertTasksToPostgresTable(shiftedTasksToPersist);
     }

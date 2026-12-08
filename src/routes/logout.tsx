@@ -17,15 +17,31 @@ export const Route = createFileRoute("/logout")({
 });
 
 function LogoutPage() {
-  const { logout } = useApp();
+  const { logout, ready, me, pendingPreviousEod, activePunchIn, openPreviousEodModal } = useApp();
   const navigate = useNavigate();
   const startedRef = React.useRef(false);
 
   React.useEffect(() => {
+    if (!ready) return;
     if (startedRef.current) return;
     startedRef.current = true;
     let active = true;
     (async () => {
+      if (me && me.role !== "super_admin") {
+        if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+          openPreviousEodModal("logout");
+          if (active) {
+            void navigate({ to: "/dashboard", replace: true });
+          }
+          return;
+        }
+        if (activePunchIn?.punchIn) {
+          if (active) {
+            void navigate({ to: "/attendance", replace: true });
+          }
+          return;
+        }
+      }
       try {
         await logout();
       } finally {
@@ -37,7 +53,7 @@ function LogoutPage() {
     return () => {
       active = false;
     };
-  }, [logout, navigate]);
+  }, [logout, navigate, ready, me, pendingPreviousEod, activePunchIn, openPreviousEodModal]);
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-background px-6 text-center">

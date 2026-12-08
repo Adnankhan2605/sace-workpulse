@@ -1,11 +1,16 @@
-import type { Task } from "./types";
+import { isTaskCompletedStatus, isTaskWaitingForApprovalStatus, type Task } from "./types";
 
-const DONE_STATUSES = new Set<Task["status"]>(["submitted", "approved", "completed"]);
+const DONE_OR_SUBMITTED_STATUSES = new Set<Task["status"]>([
+  "waiting_for_approval",
+  "submitted",
+  "approved",
+  "completed",
+]);
 
 /**
  * Returns tasks assigned to `userId` that have either:
  * - at least one proof submitted on `dateStr` (yyyy-MM-dd), OR
- * - reached a submitted/approved/completed state for `dateStr`.
+ * - reached waiting_for_approval / approved / completed state for `dateStr`.
  */
 export function getTodaysCompletedTasks(
   tasks: Task[],
@@ -17,13 +22,26 @@ export function getTodaysCompletedTasks(
   return tasks.filter((t) => {
     if (t.assigneeId !== userId) return false;
     const hasProofToday = (t.proofs ?? []).some((p) => p.submittedAt.slice(0, 10) === dateStr);
-    const isDoneStatus = DONE_STATUSES.has(t.status);
+    const isDoneOrWaitingStatus = DONE_OR_SUBMITTED_STATUSES.has(t.status);
     const isForDate =
       t.dueDate === dateStr ||
       t.startDate === dateStr ||
       (t.completedAt ? t.completedAt.slice(0, 10) === dateStr : false);
-    return hasProofToday || (isDoneStatus && isForDate);
+    return hasProofToday || (isDoneOrWaitingStatus && isForDate);
   });
+}
+
+/**
+ * Returns only tasks explicitly approved/completed (never unapproved Waiting for Approval tasks).
+ */
+export function getTodaysFinalCompletedTasks(
+  tasks: Task[],
+  userId: string | undefined,
+  dateStr: string,
+): Task[] {
+  return getTodaysCompletedTasks(tasks, userId, dateStr).filter((t) =>
+    isTaskCompletedStatus(t.status),
+  );
 }
 
 /**
@@ -44,7 +62,10 @@ export function getTodaysAssignedTasks(
       t.startDate === dateStr ||
       (t.plannedDate ? t.plannedDate === dateStr : false);
     const isActivePending =
-      t.status === "assigned" || t.status === "in_progress" || t.status === "revision_requested";
+      t.status === "pending" ||
+      t.status === "assigned" ||
+      t.status === "in_progress" ||
+      t.status === "revision_requested";
     return isForDate || isActivePending;
   });
 }
@@ -67,17 +88,18 @@ export function buildEodPrefillFromTasks(
       .filter((p) => p.submittedAt.slice(0, 10) === dateStr)
       .at(-1);
     const note = proofToday?.note?.trim();
+    const statusSuffix = isTaskWaitingForApprovalStatus(t.status) ? " [Waiting for Approval]" : "";
 
     if (desc && note && desc !== note) {
-      return `• ${t.title}: ${desc} (${note})`;
+      return `• ${t.title}${statusSuffix}: ${desc} (${note})`;
     }
     if (desc) {
-      return `• ${t.title}: ${desc}`;
+      return `• ${t.title}${statusSuffix}: ${desc}`;
     }
     if (note) {
-      return `• ${t.title}: ${note}`;
+      return `• ${t.title}${statusSuffix}: ${note}`;
     }
-    return `• ${t.title}`;
+    return `• ${t.title}${statusSuffix}`;
   });
 
   const completedLines = tasks.map((t) => {
@@ -85,7 +107,8 @@ export function buildEodPrefillFromTasks(
       .filter((p) => p.submittedAt.slice(0, 10) === dateStr)
       .at(-1);
     const note = proofToday?.note?.trim();
-    return note ? `• ${t.title} — ${note}` : `• ${t.title}`;
+    const statusTag = isTaskWaitingForApprovalStatus(t.status) ? " [Waiting for Approval]" : "";
+    return note ? `• ${t.title}${statusTag} — ${note}` : `• ${t.title}${statusTag}`;
   });
 
   return {

@@ -259,7 +259,7 @@ export const WORKPULSE_MANUAL_CHAPTERS: ManualChapter[] = [
   {
     number: "05",
     title: "Attendance Hub, GPS Geofencing & Monthly Target Hours",
-    subtitle: "Geofenced punch in/out, late carry-over rules & monthly target calculation",
+    subtitle: "Geofenced punch in/out, informational late-by timing & monthly target calculation",
     access: "Super Admin, Admin, Team Member",
     navigation: "Sidebar -> Attendance",
     subsections: [
@@ -272,9 +272,9 @@ export const WORKPULSE_MANUAL_CHAPTERS: ManualChapter[] = [
               "Click Punch in today on the Dashboard header or Attendance Hub. Allow browser location access—Workpulse verifies your coordinates against all enabled office geofence radii configured in Settings.",
           },
           {
-            title: "Satisfy Punch-Out Requirements",
+            title: "Informational Late-By Timing & Anytime Punch-Out",
             detail:
-              "Two safeguards apply before punching out: (1) you must have submitted proof for at least one task today, and (2) if Late Arrival Carry-Over is enabled, arriving e.g. +30 minutes after standard login shifts your earliest punch-out by +30 minutes.",
+              "If you punch in after your assigned shift start time, Workpulse displays your exact late-by duration (e.g., Late by 2h 32m) as an informational notice in your header pill, dashboard, and attendance records. Punch-out is never blocked—you can click Punch out at any time.",
           },
           {
             title: "Complete Day via EOD Dialog",

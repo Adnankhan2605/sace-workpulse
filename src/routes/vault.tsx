@@ -98,11 +98,29 @@ function categoryIcon(category: VaultCategory) {
 }
 
 function VaultPage() {
-  const { state, me, canEditModule, update, saveVaultItem, deleteVaultItem, notify, log } =
-    useApp();
+  const {
+    state,
+    me,
+    canEditModule,
+    update,
+    refreshVaultItems,
+    saveVaultItem,
+    deleteVaultItem,
+    notify,
+    log,
+  } = useApp();
   const canEditVault = canEditModule("vault");
   const navigate = useNavigate();
   const { check: checkParam } = Route.useSearch();
+
+  React.useEffect(() => {
+    void refreshVaultItems();
+    const onPortalUpdated = () => {
+      void refreshVaultItems();
+    };
+    window.addEventListener("workpulse:portal-updated", onPortalUpdated);
+    return () => window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
+  }, [refreshVaultItems]);
 
   const [activeTab, setActiveTab] = React.useState<VaultTab>("all");
   const [categoryFilter, setCategoryFilter] = React.useState<string>("all");
@@ -194,11 +212,16 @@ function VaultPage() {
     [state.users, me?.id],
   );
 
-  // Accessible vaults: created by me OR sent to me
+  // Accessible vaults: created by me OR sent to me OR open visibility
   const accessibleVaults = React.useMemo(() => {
     if (!me) return [];
     return allVaults
-      .filter((v) => v.creatorId === me.id || v.recipientId === me.id)
+      .filter(
+        (v) =>
+          v.creatorId === me.id ||
+          v.recipientId === me.id ||
+          (v.visibility === "open" && !v.recipientId),
+      )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }, [allVaults, me]);
 

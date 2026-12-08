@@ -44,6 +44,7 @@ import type {
   Message,
   MessageAttachment,
   OfficeGeofenceConfig,
+  PendingPreviousEod,
   Perm,
   PortalBrandingConfig,
   RecognitionAward,
@@ -105,10 +106,27 @@ export interface PunchInLocationResult {
   requiredLogoutAt?: string | null;
 }
 
+export type PreviousEodTriggerReason = "login" | "punch_in" | "logout" | "manual";
+
 interface Ctx {
   state: AppState;
   me: User | null;
   activePunchIn: ActivePunchIn | null;
+  pendingPreviousEod: PendingPreviousEod;
+  previousEodModalOpen: boolean;
+  setPreviousEodModalOpen: (open: boolean) => void;
+  previousEodTriggerReason: PreviousEodTriggerReason;
+  openPreviousEodModal: (reason?: PreviousEodTriggerReason) => void;
+  submitEodReport: (input: {
+    id?: string;
+    date: string;
+    worked: string;
+    completed: string;
+    tasksStatus?: string;
+    blockers?: string;
+    hours?: number;
+    taskIds?: string[];
+  }) => Promise<Result & { eodReport?: EodReport; pendingPreviousEod?: PendingPreviousEod }>;
   ready: boolean;
   dbConnected: boolean;
   syncToCloud: () => Promise<void>;
@@ -121,11 +139,31 @@ interface Ctx {
   logout: () => Promise<void>;
   update: (fn: (draft: AppState) => void) => void;
   createTask: (task: Task) => Promise<Result & { task?: Task }>;
+  updateTaskStatus: (
+    taskId: string,
+    input: {
+      status: Task["status"];
+      action?: "approve" | "request_changes" | "reject" | "submit_proof";
+      weeklyAction?: Task["weeklyAction"] | null;
+      completedAt?: string | null;
+      dueDate?: string;
+      plannedDate?: string;
+      comment?: string;
+    },
+  ) => Promise<Result & { task?: Task }>;
   refreshTasks: (explicitToken?: string) => Promise<Task[] | null>;
+  refreshVaultItems: (explicitToken?: string) => Promise<VaultItem[] | null>;
   saveVaultItem: (item: VaultItem) => Promise<Result & { item?: VaultItem }>;
   deleteVaultItem: (id: string) => Promise<Result>;
+  refreshLeads: (explicitToken?: string) => Promise<LeadDataset[] | null>;
   saveLead: (lead: LeadDataset) => Promise<Result & { lead?: LeadDataset }>;
+  deleteLead: (id: string) => Promise<Result>;
+  refreshSupportTickets: (explicitToken?: string) => Promise<Ticket[] | null>;
   saveTicket: (ticket: Ticket) => Promise<Result & { ticket?: Ticket }>;
+  deleteTicket: (id: string) => Promise<Result>;
+  refreshMessages: (
+    explicitToken?: string,
+  ) => Promise<{ conversations: Conversation[]; messages: Message[] } | null>;
   punchInWithLocation: (
     source?: "dashboard" | "header" | "attendance",
   ) => Promise<PunchInLocationResult>;
@@ -251,6 +289,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = React.useState(false);
   const [dbConnected, setDbConnected] = React.useState(true);
   const [bootActivePunchIn, setBootActivePunchIn] = React.useState<ActivePunchIn | null>(null);
+  const [bootPendingPreviousEod, setBootPendingPreviousEod] =
+    React.useState<PendingPreviousEod | null>(null);
+  const [previousEodModalOpen, setPreviousEodModalOpen] = React.useState(false);
+  const [previousEodTriggerReason, setPreviousEodTriggerReason] =
+    React.useState<PreviousEodTriggerReason>("login");
+  const openPreviousEodModal = React.useCallback((reason: PreviousEodTriggerReason = "manual") => {
+    setPreviousEodTriggerReason(reason);
+    setPreviousEodModalOpen(true);
+  }, []);
   const loadedFromServerRef = React.useRef(false);
   const pendingSaveRef = React.useRef<Promise<unknown>>(Promise.resolve());
   const clientMutationSeqRef = React.useRef(0);
@@ -276,11 +323,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ok?: boolean;
         user?: User;
         permissions?: ModulePermissionsMap;
+        pendingPreviousEod?: PendingPreviousEod | null;
       };
       if (payload.ok && payload.user && payload.permissions) {
         setModulePermissions(
           resolveEffectivePermissions(payload.user.role, payload.permissions, null),
         );
+      }
+      if (payload.ok && payload.pendingPreviousEod) {
+        setBootPendingPreviousEod(payload.pendingPreviousEod);
       }
     } catch {
       /* ignore transient permission refresh errors */
@@ -648,6 +699,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           permissions?: ModulePermissionsMap;
           activePunchIn?: ActivePunchIn | null;
           todayRecord?: AttendanceRecord | null;
+          pendingPreviousEod?: PendingPreviousEod | null;
         };
 
         if (payload.ok && payload.user) {
@@ -671,6 +723,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
           const seedRecord = payload.activePunchIn?.record ?? payload.todayRecord ?? null;
           setBootActivePunchIn(payload.activePunchIn ?? null);
+          if (payload.pendingPreviousEod) {
+            setBootPendingPreviousEod(payload.pendingPreviousEod);
+            if (payload.pendingPreviousEod.required) {
+              setPreviousEodTriggerReason("login");
+              setPreviousEodModalOpen(true);
+            }
+          }
           if (seedRecord) {
             setState((prev) => ({
               ...prev,
@@ -696,6 +755,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     })();
     return () => {
       alive = false;
+    };
+  }, [loadScopedState]);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleRefreshState = () => {
+      if (sessionUserIdRef.current) {
+        void loadScopedState();
+      }
+    };
+    window.addEventListener("workpulse:refresh-state", handleRefreshState);
+    return () => {
+      window.removeEventListener("workpulse:refresh-state", handleRefreshState);
     };
   }, [loadScopedState]);
 
@@ -1020,7 +1092,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   ]);
 
   // Persist scoped updates back to server whenever client-initiated state mutations occur.
-  // Keep conversations & messages empty in portal_state save because they persist atomically in PG tables.
+  // Vault, Messages, Leads, and Support Tickets are persisted directly to their dedicated PostgreSQL tables via REST endpoints.
   React.useEffect(() => {
     if (!sessionUserId || !loadedFromServerRef.current) return;
     if (clientMutationSeqRef.current <= lastSavedSeqRef.current) return;
@@ -1041,17 +1113,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               attendance: state.attendance,
               tasks: state.tasks,
               leaves: state.leaves,
-              leads: state.leads,
+              leads: [],
               conversations: [],
               messages: [],
-              tickets: state.tickets,
+              tickets: [],
               awards: state.awards,
               notifications: state.notifications,
               audit: state.audit,
               eodReports: state.eodReports,
               holidays: state.holidays,
               monthlyReviews: state.monthlyReviews,
-              vaultItems: state.vaultItems,
+              vaultItems: [],
               ticketSeq: state.ticketSeq,
             },
           }),
@@ -1081,15 +1153,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     state.attendance,
     state.tasks,
     state.leaves,
-    state.leads,
-    state.tickets,
     state.awards,
     state.notifications,
     state.audit,
     state.eodReports,
     state.holidays,
     state.monthlyReviews,
-    state.vaultItems,
     state.ticketSeq,
     sessionUserId,
   ]);
@@ -1201,6 +1270,209 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const updateTaskStatusOnServer = React.useCallback(
+    async (
+      taskId: string,
+      input: {
+        status: Task["status"];
+        action?: "approve" | "request_changes" | "reject" | "submit_proof";
+        weeklyAction?: Task["weeklyAction"] | null;
+        completedAt?: string | null;
+        dueDate?: string;
+        plannedDate?: string;
+        comment?: string;
+      },
+    ): Promise<Result & { task?: Task }> => {
+      const token = (getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/status`, {
+          method: "PATCH",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify(input),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          success?: boolean;
+          task?: Task;
+          error?: string;
+        } | null;
+        if (response.ok && res?.ok && res.task) {
+          const confirmedTask = res.task;
+          setDbConnected(true);
+          setState((prev) => {
+            const exists = prev.tasks.some((t) => t.id === confirmedTask.id);
+            const nextTasks = exists
+              ? prev.tasks.map((t) => (t.id === confirmedTask.id ? confirmedTask : t))
+              : [confirmedTask, ...prev.tasks];
+            return { ...prev, tasks: nextTasks };
+          });
+          return { ok: true, task: confirmedTask };
+        }
+        console.error("[Workpulse Tasks API] Failed to update task status:", response.status, res);
+        return {
+          ok: false,
+          error: res?.error || "Failed to update task status in database. Please try again.",
+        };
+      } catch (err) {
+        console.error("[Workpulse Tasks API] Network error updating task status:", err);
+        return {
+          ok: false,
+          error: errMessage(err, "Network error updating task status in database."),
+        };
+      }
+    },
+    [],
+  );
+
+  const refreshVaultItems = React.useCallback(
+    async (explicitToken?: string): Promise<VaultItem[] | null> => {
+      const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/vault", {
+          method: "GET",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+        });
+        if (!response.ok) return null;
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          vaultItems?: VaultItem[];
+          items?: VaultItem[];
+        } | null;
+        const items = res?.vaultItems ?? res?.items;
+        if (res?.ok && Array.isArray(items)) {
+          setDbConnected(true);
+          setState((prev) => ({
+            ...prev,
+            vaultItems: items,
+          }));
+          return items;
+        }
+        return null;
+      } catch (err) {
+        console.error("[Workpulse Vault API] Failed to refresh vault items:", err);
+        return null;
+      }
+    },
+    [],
+  );
+
+  const refreshLeads = React.useCallback(
+    async (explicitToken?: string): Promise<LeadDataset[] | null> => {
+      const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/leads", {
+          method: "GET",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+        });
+        if (!response.ok) return null;
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          leads?: LeadDataset[];
+        } | null;
+        if (res?.ok && Array.isArray(res.leads)) {
+          setDbConnected(true);
+          setState((prev) => ({
+            ...prev,
+            leads: res.leads!,
+          }));
+          return res.leads;
+        }
+        return null;
+      } catch (err) {
+        console.error("[Workpulse Leads API] Failed to refresh leads:", err);
+        return null;
+      }
+    },
+    [],
+  );
+
+  const refreshSupportTickets = React.useCallback(
+    async (explicitToken?: string): Promise<Ticket[] | null> => {
+      const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/support-tickets", {
+          method: "GET",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+        });
+        if (!response.ok) return null;
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          tickets?: Ticket[];
+          supportTickets?: Ticket[];
+        } | null;
+        const tickets = res?.supportTickets ?? res?.tickets;
+        if (res?.ok && Array.isArray(tickets)) {
+          setDbConnected(true);
+          setState((prev) => ({
+            ...prev,
+            tickets,
+          }));
+          return tickets;
+        }
+        return null;
+      } catch (err) {
+        console.error("[Workpulse Tickets API] Failed to refresh support tickets:", err);
+        return null;
+      }
+    },
+    [],
+  );
+
+  const refreshMessages = React.useCallback(
+    async (
+      explicitToken?: string,
+    ): Promise<{ conversations: Conversation[]; messages: Message[] } | null> => {
+      const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch("/api/messages", {
+          method: "GET",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+        });
+        if (!response.ok) return null;
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          conversations?: Conversation[];
+          messages?: Message[];
+        } | null;
+        if (res?.ok && Array.isArray(res.conversations) && Array.isArray(res.messages)) {
+          setDbConnected(true);
+          setState((prev) => ({
+            ...prev,
+            conversations: res.conversations!,
+            messages: res.messages!,
+          }));
+          return { conversations: res.conversations, messages: res.messages };
+        }
+        return null;
+      } catch (err) {
+        console.error("[Workpulse Messages API] Failed to refresh messages:", err);
+        return null;
+      }
+    },
+    [],
+  );
+
   const persistSingleVaultItemToServer = React.useCallback(
     async (item: VaultItem): Promise<Result & { item?: VaultItem }> => {
       const token = (getClientSessionToken() ?? "").trim();
@@ -1219,10 +1491,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ok?: boolean;
           success?: boolean;
           item?: VaultItem;
+          vaultItem?: VaultItem;
           error?: string;
         } | null;
-        if (response.ok && res?.ok && res.item) {
-          const confirmedItem = res.item;
+        const confirmedItem = res?.item ?? res?.vaultItem;
+        if (response.ok && res?.ok && confirmedItem) {
           setDbConnected(true);
           setState((prev) => {
             const list = prev.vaultItems ?? [];
@@ -1337,6 +1610,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const deleteSingleLeadFromServer = React.useCallback(async (id: string): Promise<Result> => {
+    const token = (getClientSessionToken() ?? "").trim();
+    try {
+      const response = await fetch(`/api/leads/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+        body: JSON.stringify({ id }),
+      });
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (response.ok && res?.ok) {
+        setDbConnected(true);
+        setState((prev) => ({
+          ...prev,
+          leads: (prev.leads ?? []).filter((l) => l.id !== id),
+        }));
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: res?.error || "Failed to delete lead dataset from database.",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: errMessage(err, "Network error deleting lead dataset."),
+      };
+    }
+  }, []);
+
   const persistSingleTicketToServer = React.useCallback(
     async (ticket: Ticket): Promise<Result & { ticket?: Ticket }> => {
       const token = (getClientSessionToken() ?? "").trim();
@@ -1355,10 +1666,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ok?: boolean;
           success?: boolean;
           ticket?: Ticket;
+          supportTicket?: Ticket;
           error?: string;
         } | null;
-        if (response.ok && res?.ok && res.ticket) {
-          const confirmedTicket = res.ticket;
+        const confirmedTicket = res?.ticket ?? res?.supportTicket;
+        if (response.ok && res?.ok && confirmedTicket) {
           setDbConnected(true);
           setState((prev) => {
             const list = prev.tickets ?? [];
@@ -1387,6 +1699,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [],
   );
+
+  const deleteSingleTicketFromServer = React.useCallback(async (id: string): Promise<Result> => {
+    const token = (getClientSessionToken() ?? "").trim();
+    try {
+      const response = await fetch(`/api/support-tickets/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+        body: JSON.stringify({ id }),
+      });
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (response.ok && res?.ok) {
+        setDbConnected(true);
+        setState((prev) => ({
+          ...prev,
+          tickets: (prev.tickets ?? []).filter((t) => t.id !== id),
+        }));
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: res?.error || "Failed to delete support ticket from database.",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: errMessage(err, "Network error deleting support ticket."),
+      };
+    }
+  }, []);
 
   const update = React.useCallback(
     (fn: (draft: AppState) => void) => {
@@ -1516,31 +1866,162 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!me) return null;
     const today = dateKey(new Date());
     const userAtt = merged.attendance.filter((a) => a.userId === me.id);
-    const todayOpen = userAtt.find(
-      (a) => a.date === today && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
-    );
-    const latestOpen =
-      todayOpen ??
-      userAtt
-        .filter((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off")
-        .sort((a, b) => (b.date || "").localeCompare(a.date || ""))[0];
-    if (latestOpen && latestOpen.punchIn) {
-      const punchInMs = new Date(latestOpen.punchIn).getTime();
+    const todayOpen = userAtt.find((a) => {
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      const pOut = a.punchOut ?? a.punch_out_time ?? null;
+      const pInKey = pIn ? dateKey(new Date(pIn)) : null;
+      return (
+        (a.date === today || pInKey === today) && Boolean(pIn) && !pOut && a.status !== "week_off"
+      );
+    });
+    const effectivePunchIn = todayOpen?.punchIn ?? todayOpen?.punch_in_time ?? null;
+    if (todayOpen && effectivePunchIn) {
+      const normalizedOpenRec: AttendanceRecord = {
+        ...todayOpen,
+        punchIn: effectivePunchIn,
+        punchOut: null,
+        punch_in_time: effectivePunchIn,
+        punch_out_time: null,
+      };
+      const punchInMs = new Date(effectivePunchIn).getTime();
+      const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
       return {
-        id: latestOpen.id,
-        date: latestOpen.date,
-        punchIn: latestOpen.punchIn,
-        elapsedMs: Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0,
+        id: normalizedOpenRec.id,
+        date: normalizedOpenRec.date,
+        punchIn: effectivePunchIn,
+        elapsedMs,
         workMode: me.workMode ?? "WFO",
-        matchedOfficeName: latestOpen.matchedOfficeName ?? null,
-        geofenceStatus: latestOpen.geofenceStatus ?? null,
-        lateMinutes: typeof latestOpen.lateMinutes === "number" ? latestOpen.lateMinutes : 0,
-        requiredLogoutAt: latestOpen.requiredLogoutAt ?? null,
-        record: latestOpen,
+        matchedOfficeName: normalizedOpenRec.matchedOfficeName ?? null,
+        geofenceStatus: normalizedOpenRec.geofenceStatus ?? null,
+        lateMinutes:
+          typeof normalizedOpenRec.lateMinutes === "number" ? normalizedOpenRec.lateMinutes : 0,
+        requiredLogoutAt: normalizedOpenRec.requiredLogoutAt ?? null,
+        record: normalizedOpenRec,
+        punch_in_time: effectivePunchIn,
+        elapsed_seconds: Math.floor(elapsedMs / 1000),
+        work_mode: me.workMode ?? "WFO",
+        office_name: normalizedOpenRec.matchedOfficeName ?? null,
+        late_minutes:
+          typeof normalizedOpenRec.lateMinutes === "number" ? normalizedOpenRec.lateMinutes : 0,
+        required_logout_at: normalizedOpenRec.requiredLogoutAt ?? null,
       };
     }
-    return bootActivePunchIn;
+    if (bootActivePunchIn) {
+      const bootIn =
+        bootActivePunchIn.punchIn ??
+        bootActivePunchIn.punch_in_time ??
+        bootActivePunchIn.record?.punchIn ??
+        null;
+      const bootDate = bootActivePunchIn.date || (bootIn ? dateKey(new Date(bootIn)) : null);
+      if (bootDate === today) {
+        return bootActivePunchIn;
+      }
+    }
+    return null;
   }, [me, merged.attendance, bootActivePunchIn]);
+
+  const pendingPreviousEod = React.useMemo<PendingPreviousEod>(() => {
+    const emptyEod: PendingPreviousEod = {
+      required: false,
+      missingDate: null,
+      punchInTime: null,
+      punchOutTime: null,
+      autoLoggedOut: false,
+    };
+    if (!me || me.role === "super_admin") {
+      return emptyEod;
+    }
+
+    const today = dateKey(new Date());
+    const isSubmittedEodForDate = (targetDate: string) =>
+      merged.eodReports.some(
+        (r) =>
+          r.userId === me.id &&
+          r.date === targetDate &&
+          r.autoLoggedOut !== true &&
+          r.status !== "still_working" &&
+          Boolean((r.worked && r.worked.trim()) || (r.completed && r.completed.trim())),
+      );
+
+    // Check most recent prior-day shift in state.attendance
+    const priorShifts = merged.attendance
+      .filter((a) => {
+        if (a.userId !== me.id) return false;
+        const pIn = a.punchIn ?? a.punch_in_time ?? null;
+        if (!pIn) return false;
+        if (
+          a.status === "week_off" ||
+          a.status === "leave" ||
+          a.status === "holiday" ||
+          a.status === "absent"
+        ) {
+          return false;
+        }
+        const effDate =
+          a.date && /^\d{4}-\d{2}-\d{2}$/.test(a.date) ? a.date : dateKey(new Date(pIn));
+        return Boolean(effDate && effDate < today);
+      })
+      .sort((a, b) => {
+        const aIn = a.punchIn ?? a.punch_in_time ?? "";
+        const bIn = b.punchIn ?? b.punch_in_time ?? "";
+        const aDate =
+          a.date && /^\d{4}-\d{2}-\d{2}$/.test(a.date) ? a.date : aIn ? dateKey(new Date(aIn)) : "";
+        const bDate =
+          b.date && /^\d{4}-\d{2}-\d{2}$/.test(b.date) ? b.date : bIn ? dateKey(new Date(bIn)) : "";
+        return bDate.localeCompare(aDate) || bIn.localeCompare(aIn);
+      });
+
+    if (priorShifts.length > 0) {
+      const mostRecentPrior = priorShifts[0]!;
+      const pIn = mostRecentPrior.punchIn ?? mostRecentPrior.punch_in_time ?? null;
+      const pOut = mostRecentPrior.punchOut ?? mostRecentPrior.punch_out_time ?? null;
+      const missingDate =
+        mostRecentPrior.date && /^\d{4}-\d{2}-\d{2}$/.test(mostRecentPrior.date)
+          ? mostRecentPrior.date
+          : pIn
+            ? dateKey(new Date(pIn))
+            : null;
+      if (missingDate && !isSubmittedEodForDate(missingDate)) {
+        const placeholderEod = merged.eodReports.find(
+          (r) => r.userId === me.id && r.date === missingDate,
+        );
+        return {
+          required: true,
+          missingDate,
+          punchInTime: pIn,
+          punchOutTime: pOut,
+          autoLoggedOut: Boolean(
+            mostRecentPrior.autoLoggedOut ||
+            !pOut ||
+            placeholderEod?.autoLoggedOut === true ||
+            placeholderEod?.status === "still_working",
+          ),
+          hours: typeof mostRecentPrior.hours === "number" ? mostRecentPrior.hours : 0,
+        };
+      }
+      if (missingDate && isSubmittedEodForDate(missingDate)) {
+        return emptyEod;
+      }
+    }
+
+    if (
+      bootPendingPreviousEod?.required &&
+      bootPendingPreviousEod.missingDate &&
+      !isSubmittedEodForDate(bootPendingPreviousEod.missingDate)
+    ) {
+      return bootPendingPreviousEod;
+    }
+
+    return emptyEod;
+  }, [me, merged.attendance, merged.eodReports, bootPendingPreviousEod]);
+
+  React.useEffect(() => {
+    if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+      setPreviousEodModalOpen(true);
+    } else {
+      setPreviousEodModalOpen(false);
+    }
+  }, [pendingPreviousEod.required, pendingPreviousEod.missingDate]);
 
   const effectiveModulePermissions = React.useMemo<ModulePermissionsMap>(() => {
     if (!me) return DEFAULT_MEMBER_MODULE_PERMISSIONS;
@@ -1741,11 +2222,107 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     adminPerms,
     me,
     activePunchIn,
+    pendingPreviousEod,
+    previousEodModalOpen,
+    setPreviousEodModalOpen,
+    previousEodTriggerReason,
+    openPreviousEodModal,
+    submitEodReport: async (input) => {
+      try {
+        const token = (getClientSessionToken() ?? "").trim();
+        const response = await fetch("/api/eod", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify(input),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          success?: boolean;
+          eodReport?: EodReport;
+          pendingPreviousEod?: PendingPreviousEod;
+          error?: string;
+        } | null;
+
+        if (!response.ok || (!res?.ok && !res?.success) || !res?.eodReport) {
+          console.error("[Workpulse EOD API] Failed to submit EOD:", response.status, res);
+          return {
+            ok: false,
+            error: res?.error || "Failed to save EOD report to database. Please try again.",
+          };
+        }
+
+        const confirmedEod: EodReport = {
+          ...res.eodReport,
+          status: "submitted",
+          autoLoggedOut: false,
+        };
+        setDbConnected(true);
+        setState((prev) => {
+          const existingIdx = prev.eodReports.findIndex(
+            (r) =>
+              r.id === confirmedEod.id ||
+              (r.userId === confirmedEod.userId && r.date === confirmedEod.date),
+          );
+          const nextEods =
+            existingIdx >= 0
+              ? prev.eodReports.map((r, idx) => (idx === existingIdx ? confirmedEod : r))
+              : [confirmedEod, ...prev.eodReports];
+          return {
+            ...prev,
+            eodReports: nextEods,
+          };
+        });
+
+        if (res.pendingPreviousEod) {
+          setBootPendingPreviousEod(res.pendingPreviousEod);
+          if (!res.pendingPreviousEod.required) {
+            setPreviousEodModalOpen(false);
+          }
+        } else {
+          setBootPendingPreviousEod({
+            required: false,
+            missingDate: null,
+            punchInTime: null,
+            punchOutTime: null,
+            autoLoggedOut: false,
+          });
+          setPreviousEodModalOpen(false);
+        }
+
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("workpulse:portal-updated", {
+              detail: { actorId: me?.id, areas: ["eod", "attendance", "leaderboard"] },
+            }),
+          );
+        }
+
+        return {
+          ok: true,
+          eodReport: confirmedEod,
+          pendingPreviousEod: res.pendingPreviousEod,
+        };
+      } catch (err) {
+        console.error("[Workpulse EOD API] Network error submitting EOD:", err);
+        return {
+          ok: false,
+          error: errMessage(err, "Network error while saving EOD report."),
+        };
+      }
+    },
     ready,
     dbConnected,
     syncToCloud,
     update,
     refreshTasks,
+    refreshVaultItems,
+    refreshLeads,
+    refreshSupportTickets,
+    refreshMessages,
     createTask: async (task: Task) => {
       const savePromise = persistSingleTaskToServer(task);
       pendingSaveRef.current = pendingSaveRef.current
@@ -1756,6 +2333,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const result = await savePromise;
       if (result.ok) {
         void refreshTasks();
+        window.dispatchEvent(new CustomEvent("workpulse:portal-updated"));
+      }
+      return result;
+    },
+    updateTaskStatus: async (taskId, input) => {
+      const savePromise = updateTaskStatusOnServer(taskId, input);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => savePromise);
+      const result = await savePromise;
+      if (result.ok) {
+        void refreshTasks();
+        window.dispatchEvent(new CustomEvent("workpulse:portal-updated"));
       }
       return result;
     },
@@ -1766,7 +2358,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           /* ignore prior error */
         })
         .then(() => savePromise);
-      return await savePromise;
+      const result = await savePromise;
+      if (result.ok) {
+        void refreshVaultItems();
+      }
+      return result;
     },
     deleteVaultItem: async (id: string) => {
       const delPromise = deleteSingleVaultItemFromServer(id);
@@ -1775,7 +2371,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           /* ignore prior error */
         })
         .then(() => delPromise);
-      return await delPromise;
+      const result = await delPromise;
+      if (result.ok) {
+        void refreshVaultItems();
+      }
+      return result;
     },
     saveLead: async (lead: LeadDataset) => {
       const savePromise = persistSingleLeadToServer(lead);
@@ -1784,7 +2384,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           /* ignore prior error */
         })
         .then(() => savePromise);
-      return await savePromise;
+      const result = await savePromise;
+      if (result.ok) {
+        void refreshLeads();
+      }
+      return result;
+    },
+    deleteLead: async (id: string) => {
+      const delPromise = deleteSingleLeadFromServer(id);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => delPromise);
+      const result = await delPromise;
+      if (result.ok) {
+        void refreshLeads();
+      }
+      return result;
     },
     saveTicket: async (ticket: Ticket) => {
       const savePromise = persistSingleTicketToServer(ticket);
@@ -1793,7 +2410,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           /* ignore prior error */
         })
         .then(() => savePromise);
-      return await savePromise;
+      const result = await savePromise;
+      if (result.ok) {
+        void refreshSupportTickets();
+      }
+      return result;
+    },
+    deleteTicket: async (id: string) => {
+      const delPromise = deleteSingleTicketFromServer(id);
+      pendingSaveRef.current = pendingSaveRef.current
+        .catch(() => {
+          /* ignore prior error */
+        })
+        .then(() => delPromise);
+      const result = await delPromise;
+      if (result.ok) {
+        void refreshSupportTickets();
+      }
+      return result;
     },
 
     login: async (identifier, password) => {
@@ -1815,6 +2449,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           user?: User;
           permissions?: ModulePermissionsMap;
           sessionToken?: string;
+          pendingPreviousEod?: PendingPreviousEod | null;
           error?: string;
         } | null = null;
         try {
@@ -1823,6 +2458,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             user?: User;
             permissions?: ModulePermissionsMap;
             sessionToken?: string;
+            pendingPreviousEod?: PendingPreviousEod | null;
             error?: string;
           };
         } catch {
@@ -1860,6 +2496,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setModulePermissions(resolveEffectivePermissions(authUser.role, res.permissions, null));
         } else {
           setModulePermissions(resolveEffectivePermissions(authUser.role, null, null));
+        }
+        if (res.pendingPreviousEod) {
+          setBootPendingPreviousEod(res.pendingPreviousEod);
+          if (res.pendingPreviousEod.required) {
+            setPreviousEodTriggerReason("login");
+            setPreviousEodModalOpen(true);
+          }
         }
         sessionUserIdRef.current = authUser.id;
         setSessionUserId(authUser.id);
@@ -1970,6 +2613,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       knownUnreadNotifIdsRef.current.clear();
       hasSeededNotifDiffRef.current = false;
       setBootActivePunchIn(null);
+      setBootPendingPreviousEod(null);
+      setPreviousEodModalOpen(false);
       setSessionUserId(null);
       setUsers([]);
       setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
@@ -1977,6 +2622,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
 
     punchInWithLocation: async (source = "dashboard") => {
+      if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+        openPreviousEodModal("punch_in");
+        return {
+          ok: false,
+          error: `Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`,
+        };
+      }
+
       const activeConfig = state.officeGeofence ?? DEFAULT_OFFICE_GEOFENCE;
       const userBypassesGeofence =
         !activeConfig.enabled || me?.workMode === "WFH" || me?.geoFenceMandatory === false;
@@ -2025,18 +2678,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ok?: boolean;
           success?: boolean;
           allowed?: boolean;
-          status?: "verified" | "outside" | "bypassed";
+          status?: GeofenceStatus;
           distanceMeters?: number;
           radiusMeters?: number;
           officeName?: string;
           lateMinutes?: number;
           requiredLogoutAt?: string | null;
           record?: AttendanceRecord;
+          attendance?: AttendanceRecord;
           activePunchIn?: ActivePunchIn;
+          missingDate?: string;
+          pendingPreviousEod?: PendingPreviousEod;
           error?: string;
         } | null;
 
-        if (!httpRes.ok || !serverRes?.ok || !serverRes.allowed) {
+        if (
+          !httpRes.ok ||
+          (!serverRes?.ok && !serverRes?.success) ||
+          serverRes?.allowed === false
+        ) {
+          if (httpRes.status === 403 && (serverRes?.pendingPreviousEod || serverRes?.missingDate)) {
+            if (serverRes.pendingPreviousEod) {
+              setBootPendingPreviousEod(serverRes.pendingPreviousEod);
+            }
+            openPreviousEodModal("punch_in");
+            return {
+              ok: false,
+              error:
+                serverRes?.error ??
+                `Please submit your EOD report for ${serverRes?.missingDate ?? "your previous shift"} before punching in for today.`,
+            };
+          }
           console.error(
             "[Workpulse Punch-In] /api/attendance/punch-in error:",
             httpRes.status,
@@ -2056,27 +2728,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
+        const rawConfirmedRecord =
+          serverRes.record ?? serverRes.attendance ?? serverRes.activePunchIn?.record ?? null;
+        const confirmedRecord: AttendanceRecord | null = rawConfirmedRecord
+          ? {
+              ...rawConfirmedRecord,
+              punchIn:
+                rawConfirmedRecord.punchIn ??
+                rawConfirmedRecord.punch_in_time ??
+                serverRes.activePunchIn?.punchIn ??
+                serverRes.activePunchIn?.punch_in_time ??
+                new Date().toISOString(),
+              punchOut: rawConfirmedRecord.punchOut ?? rawConfirmedRecord.punch_out_time ?? null,
+              punch_in_time:
+                rawConfirmedRecord.punchIn ??
+                rawConfirmedRecord.punch_in_time ??
+                serverRes.activePunchIn?.punchIn ??
+                serverRes.activePunchIn?.punch_in_time ??
+                new Date().toISOString(),
+              punch_out_time:
+                rawConfirmedRecord.punchOut ?? rawConfirmedRecord.punch_out_time ?? null,
+            }
+          : null;
+
         // Immediately synchronize React state with the confirmed PostgreSQL record and activePunchIn
         // before any background refresh so the header button and dashboard timer update immediately.
         if (serverRes.activePunchIn) {
-          setBootActivePunchIn(serverRes.activePunchIn);
-        } else if (serverRes.record?.punchIn) {
+          const effectivePunchIn =
+            serverRes.activePunchIn.punchIn ??
+            serverRes.activePunchIn.punch_in_time ??
+            confirmedRecord?.punchIn ??
+            new Date().toISOString();
           setBootActivePunchIn({
-            id: serverRes.record.id,
-            date: serverRes.record.date,
-            punch_in_time: serverRes.record.punchIn,
+            ...serverRes.activePunchIn,
+            punchIn: effectivePunchIn,
+            punch_in_time: effectivePunchIn,
+            record: confirmedRecord ?? serverRes.activePunchIn.record,
+          });
+        } else if (confirmedRecord?.punchIn) {
+          setBootActivePunchIn({
+            id: confirmedRecord.id,
+            date: confirmedRecord.date,
+            punchIn: confirmedRecord.punchIn,
+            elapsedMs: 0,
+            workMode: me?.workMode === "WFH" ? "WFH" : "WFO",
+            matchedOfficeName:
+              confirmedRecord.matchedOfficeName ?? serverRes.officeName ?? activeConfig.officeName,
+            geofenceStatus: confirmedRecord.geofenceStatus ?? serverRes.status ?? null,
+            lateMinutes: confirmedRecord.lateMinutes ?? serverRes.lateMinutes ?? 0,
+            requiredLogoutAt:
+              confirmedRecord.requiredLogoutAt ?? serverRes.requiredLogoutAt ?? null,
+            record: confirmedRecord,
+            punch_in_time: confirmedRecord.punchIn,
             elapsed_seconds: 0,
             work_mode: me?.workMode === "WFH" ? "WFH" : "WFO",
             office_name:
-              serverRes.record.matchedOfficeName ?? serverRes.officeName ?? activeConfig.officeName,
-            late_minutes: serverRes.record.lateMinutes ?? serverRes.lateMinutes ?? 0,
+              confirmedRecord.matchedOfficeName ?? serverRes.officeName ?? activeConfig.officeName,
+            late_minutes: confirmedRecord.lateMinutes ?? serverRes.lateMinutes ?? 0,
             required_logout_at:
-              serverRes.record.requiredLogoutAt ?? serverRes.requiredLogoutAt ?? null,
+              confirmedRecord.requiredLogoutAt ?? serverRes.requiredLogoutAt ?? null,
           });
         }
 
-        if (serverRes.record) {
-          const confirmedRecord = serverRes.record;
+        if (confirmedRecord) {
           setState((prev) => {
             const existingIdx = prev.attendance.findIndex(
               (a) =>
@@ -2086,12 +2800,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             const nextAttendance =
               existingIdx >= 0
                 ? prev.attendance.map((a, idx) => (idx === existingIdx ? confirmedRecord : a))
-                : [...prev.attendance, confirmedRecord];
+                : [confirmedRecord, ...prev.attendance];
             return {
               ...prev,
               attendance: nextAttendance,
             };
           });
+        }
+
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("workpulse:portal-updated", {
+              detail: { actorId: me?.id, areas: ["attendance", "leaderboard"] },
+            }),
+          );
         }
 
         return {
@@ -2155,7 +2877,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setState((prev) => {
           let nextAttendance = prev.attendance;
           if (res.record) {
-            const confirmedRecord = res.record;
+            const confirmedRecord: AttendanceRecord = {
+              ...res.record,
+              punchIn: res.record.punchIn ?? res.record.punch_in_time ?? null,
+              punchOut: res.record.punchOut ?? res.record.punch_out_time ?? null,
+              punch_in_time: res.record.punchIn ?? res.record.punch_in_time ?? null,
+              punch_out_time: res.record.punchOut ?? res.record.punch_out_time ?? null,
+            };
             const idx = nextAttendance.findIndex(
               (a) =>
                 a.id === confirmedRecord.id ||
@@ -2185,6 +2913,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             eodReports: nextEods,
           };
         });
+
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("workpulse:portal-updated", {
+              detail: { actorId: me?.id, areas: ["attendance", "eod", "leaderboard"] },
+            }),
+          );
+        }
 
         return {
           ok: true,
@@ -2409,7 +3145,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     visibleUsers: () => {
       if (!me) return [];
-      if (me.role === "super_admin" || me.role === "admin") return allUsers;
+      const isHiddenSuperAdmin = (u: User) =>
+        u.id === "u-superadmin" ||
+        u.email?.trim().toLowerCase() === "superadmin@sace.com" ||
+        u.username?.trim().toLowerCase() === "superadmin@sace.com";
+      if (me.role === "super_admin" || me.role === "admin") {
+        return allUsers.filter((u) => !isHiddenSuperAdmin(u));
+      }
       return [me];
     },
 
@@ -2424,9 +3166,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         "Friday",
         "Saturday",
       ];
-      const key = dateKey(date);
+      // For calendar tile dates (created via new Date(year, month, day)), format YYYY-MM-DD from the date's calendar year/month/day
+      const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
       const todayStr = dateKey(new Date());
-      const targetUser = users.find((u) => u.id === userId);
+      const targetUser = allUsers.find((u) => u.id === userId);
       const wd = date.getDay();
       const dayName = DAY_NAMES[wd] ?? "";
       const isUserWeekOff =
@@ -2445,61 +3188,130 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       if (leave) return leave.type === "casual" ? "casual_leave" : "sick_leave";
 
-      // Prioritize an active open shift record (!a.punchOut) on this date before falling back to any record
-      const matchingRecords = merged.attendance.filter(
-        (a) => a.userId === userId && a.date === key,
-      );
+      // Match attendance records for (userId, key) normalized to Asia/Kolkata (IST)
+      const matchingRecords = merged.attendance.filter((a) => {
+        if (a.userId !== userId) return false;
+        const pIn = a.punchIn ?? a.punch_in_time ?? null;
+        const pOut = a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt ?? null;
+        if (pIn && pIn.includes("T") && !Number.isNaN(Date.parse(pIn))) {
+          const pInDate = dateKey(new Date(pIn));
+          if (pInDate === key) return true;
+          if (key === todayStr && !pOut && a.status !== "week_off") return true;
+        }
+        if (a.date === key) return true;
+        if (
+          pOut &&
+          pOut.includes("T") &&
+          !Number.isNaN(Date.parse(pOut)) &&
+          dateKey(new Date(pOut)) === key
+        ) {
+          return true;
+        }
+        return false;
+      });
+
       const rec =
-        matchingRecords.find((a) => Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off") ??
-        matchingRecords.find((a) => Boolean(a.punchIn)) ??
+        matchingRecords.find(
+          (a) =>
+            Boolean(a.punchIn ?? a.punch_in_time) &&
+            !(a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt) &&
+            a.status !== "week_off",
+        ) ??
+        matchingRecords.find(
+          (a) =>
+            Boolean(a.punchIn ?? a.punch_in_time) ||
+            Boolean(a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt) ||
+            Boolean(a.autoLoggedOut) ||
+            (a.hours ?? 0) > 0 ||
+            a.status === "present" ||
+            a.status === "late",
+        ) ??
         matchingRecords[0];
 
-      if (rec) {
-        if (rec.status === "week_off") return "week_off";
-        if (rec.status === "casual_leave" || rec.status === "sick_leave") return rec.status;
-        if (rec.status === "absent" && !rec.punchIn && !(rec.hours && rec.hours > 0)) {
-          return "absent";
-        }
+      const matchingEod = (merged.eodReports || []).find((r) => {
+        if (r.userId !== userId) return false;
+        if (r.date === key) return true;
         if (
-          rec.punchIn ||
-          (rec.hours ?? 0) > 0 ||
-          rec.status === "present" ||
-          rec.status === "late"
+          r.autoLoggedOut &&
+          r.submittedAt &&
+          !Number.isNaN(Date.parse(r.submittedAt)) &&
+          dateKey(new Date(r.submittedAt)) === key
         ) {
-          let actualHours = typeof rec.hours === "number" ? rec.hours : 0;
-          if (rec.punchIn && !rec.punchOut) {
-            const inMs = new Date(rec.punchIn).getTime();
+          return true;
+        }
+        return false;
+      });
+
+      if (rec || matchingEod) {
+        const pIn = rec ? (rec.punchIn ?? rec.punch_in_time ?? null) : null;
+        const pOut = rec ? (rec.punchOut ?? rec.punch_out_time ?? rec.autoLogoutAt ?? null) : null;
+        const hasActivity =
+          Boolean(pIn) ||
+          Boolean(pOut) ||
+          Boolean(rec?.autoLoggedOut) ||
+          (rec?.hours ?? 0) > 0 ||
+          rec?.status === "present" ||
+          rec?.status === "late" ||
+          Boolean(matchingEod);
+
+        if (!hasActivity && rec) {
+          if (rec.status === "week_off") return "week_off";
+          if (rec.status === "casual_leave" || rec.status === "sick_leave") return rec.status;
+          if (rec.status === "absent") return "absent";
+        }
+
+        if (hasActivity) {
+          let actualHours = Math.max(
+            typeof rec?.hours === "number" ? rec.hours : 0,
+            typeof matchingEod?.hours === "number" ? matchingEod.hours : 0,
+          );
+          if (pIn && !pOut) {
+            const inMs = new Date(pIn).getTime();
             if (Number.isFinite(inMs)) {
               const liveHours = Math.max(0, (Date.now() - inMs) / 3_600_000);
               actualHours = Math.max(actualHours, liveHours);
             }
-          } else if (rec.punchIn && rec.punchOut) {
-            const inMs = new Date(rec.punchIn).getTime();
-            const outMs = new Date(rec.punchOut).getTime();
+          } else if (pIn && pOut) {
+            const inMs = new Date(pIn).getTime();
+            const outMs = new Date(pOut).getTime();
             if (Number.isFinite(inMs) && Number.isFinite(outMs) && outMs >= inMs) {
               const spanHours = (outMs - inMs) / 3_600_000;
               actualHours = Math.max(actualHours, spanHours);
             }
           }
-          // 9-hour shift rule: Present once >= 9h worked, Late (< 9h) while in progress or under 9 hours
-          return actualHours >= REQUIRED_SHIFT_HOURS ? "present" : "late";
+          if (matchingEod && actualHours <= 0) {
+            actualHours = REQUIRED_SHIFT_HOURS;
+          }
+
+          const lateMins = typeof rec?.lateMinutes === "number" ? rec.lateMinutes : 0;
+          const isOnTimePunchIn = Boolean(pIn) && lateMins <= 0;
+
+          // Present (Green): when the employee punched in on time OR completed their >= 9h shift (or has a completed EOD/present record)
+          if (
+            actualHours >= REQUIRED_SHIFT_HOURS ||
+            isOnTimePunchIn ||
+            (!pIn && (rec?.status === "present" || Boolean(matchingEod)))
+          ) {
+            return "present";
+          }
+          // Late / In-Progress (Yellow): when they punched in past the grace period and have < 9 hours — never mark a day with attendance/EOD activity as Absent
+          return "late";
         }
       }
 
       if (isUserWeekOff) return "week_off";
 
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const d0 = new Date(date);
-      d0.setHours(0, 0, 0, 0);
-      if (d0.getTime() > today.getTime()) return "week_off";
+      if (key > todayStr) return "week_off";
 
-      // If today is an active workday and the user has logged in today (before completing 9h), mark as Late / In-Progress rather than Absent
+      // If today is an active workday and the user has logged in today (before punching in), mark as Late / In-Progress rather than Absent
       if (key === todayStr && targetUser) {
-        const loggedInToday =
-          (targetUser.lastLoginAt && targetUser.lastLoginAt.slice(0, 10) === todayStr) ||
-          (targetUser.lastActiveAt && targetUser.lastActiveAt.slice(0, 10) === todayStr);
-        if (loggedInToday) {
+        const lastLoginKey = targetUser.lastLoginAt
+          ? dateKey(new Date(targetUser.lastLoginAt))
+          : null;
+        const lastActiveKey = targetUser.lastActiveAt
+          ? dateKey(new Date(targetUser.lastActiveAt))
+          : null;
+        if (lastLoginKey === todayStr || lastActiveKey === todayStr) {
           return "late";
         }
       }

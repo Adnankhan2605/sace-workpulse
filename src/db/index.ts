@@ -4,6 +4,8 @@ import * as schema from "./schema.ts";
 
 declare global {
   var _postgresPool: Pool | undefined;
+  var _postgresPoolPatched: boolean | undefined;
+  var _postgresPoolCleanupRegistered: boolean | undefined;
 }
 
 export const MISSING_DATABASE_URL_ERROR =
@@ -24,6 +26,75 @@ function resolveSslConfig(databaseUrl: string): false | { rejectUnauthorized: bo
   return { rejectUnauthorized: false };
 }
 
+function isTransientPoolError(err: unknown): boolean {
+  if (!err) return false;
+  const msg =
+    err instanceof Error
+      ? `${err.message} ${(err as { code?: string }).code ?? ""} ${String((err as { cause?: unknown }).cause ?? "")}`
+      : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("emaxconnsession") ||
+    lower.includes("max clients reached") ||
+    lower.includes("too many clients") ||
+    lower.includes("remaining connection slots") ||
+    lower.includes("connection terminated unexpectedly") ||
+    lower.includes("timeout expired")
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function patchPoolWithTransientRetry(poolInstance: Pool): void {
+  const rawQuery = poolInstance.query.bind(poolInstance) as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
+  const rawConnect = poolInstance.connect.bind(poolInstance) as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
+
+  (poolInstance as unknown as { query: (...args: unknown[]) => Promise<unknown> }).query = async (
+    ...args: unknown[]
+  ) => {
+    if (typeof args[args.length - 1] === "function") {
+      return rawQuery(...args);
+    }
+    const delays = [200, 450, 900, 1500];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await rawQuery(...args);
+      } catch (err) {
+        if (attempt < delays.length && isTransientPoolError(err)) {
+          await sleepMs(delays[attempt]!);
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+
+  (poolInstance as unknown as { connect: (...args: unknown[]) => Promise<unknown> }).connect =
+    async (...args: unknown[]) => {
+      if (typeof args[0] === "function") {
+        return rawConnect(...args);
+      }
+      const delays = [200, 450, 900, 1500];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await rawConnect(...args);
+        } catch (err) {
+          if (attempt < delays.length && isTransientPoolError(err)) {
+            await sleepMs(delays[attempt]!);
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+}
+
 export const createPool = (): Pool | undefined => {
   const databaseUrl = getDatabaseUrl();
   if (!databaseUrl) {
@@ -33,15 +104,38 @@ export const createPool = (): Pool | undefined => {
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
       connectionString: databaseUrl,
-      max: 10,
-      connectionTimeoutMillis: 15000,
+      max: 3,
+      idleTimeoutMillis: 3000,
+      connectionTimeoutMillis: 25000,
+      allowExitOnIdle: true,
       ssl: resolveSslConfig(databaseUrl),
     });
 
     global._postgresPool.on("error", (err) => {
       console.error("[SACE DB] Unexpected error on idle PostgreSQL pool client:", err);
     });
+
+    patchPoolWithTransientRetry(global._postgresPool);
+    global._postgresPoolPatched = true;
+  } else if (!global._postgresPoolPatched) {
+    patchPoolWithTransientRetry(global._postgresPool);
+    global._postgresPoolPatched = true;
   }
+
+  if (!global._postgresPoolCleanupRegistered) {
+    global._postgresPoolCleanupRegistered = true;
+    const cleanup = () => {
+      const p = global._postgresPool;
+      if (p) {
+        global._postgresPool = undefined;
+        global._postgresPoolPatched = false;
+        p.end().catch(() => {});
+      }
+    };
+    process.once("SIGTERM", cleanup);
+    process.once("SIGINT", cleanup);
+  }
+
   return global._postgresPool;
 };
 

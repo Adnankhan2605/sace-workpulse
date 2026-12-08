@@ -17,6 +17,7 @@ import type {
   ActivePunchIn,
   AppState,
   AttendanceRecord,
+  PendingPreviousEod,
   Perm,
   ReportingAdminAuthority,
   Role,
@@ -37,6 +38,7 @@ declare global {
   var _portalSessionSecretPromise: Promise<string> | undefined;
   var _portalInitPromise: Promise<void> | undefined;
   var _workpulseLastActiveTouchMap: Map<string, { atMs: number; iso: string }> | undefined;
+  var _workpulseSessionUserCache: Map<string, { atMs: number; user: User; role: Role }> | undefined;
 }
 
 function getSessionSecret(): string {
@@ -435,15 +437,40 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "messages" (
       "id" text PRIMARY KEY NOT NULL,
-      "conversation_id" text NOT NULL,
+      "company_id" text DEFAULT 'sace' NOT NULL,
+      "conversation_id" text DEFAULT '' NOT NULL,
       "sender_id" text NOT NULL,
+      "recipient_id" text DEFAULT '' NOT NULL,
+      "channel_id" text,
       "body" text NOT NULL,
       "at" text NOT NULL,
       "read_by" jsonb DEFAULT '[]'::jsonb NOT NULL,
-      "attachment" jsonb
+      "attachment" jsonb,
+      "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "is_read" boolean DEFAULT false NOT NULL,
+      "created_at" timestamp with time zone DEFAULT now()
     )
   `);
+  await db.execute(
+    sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "company_id" text DEFAULT 'sace' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "conversation_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "recipient_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "channel_id" text`);
   await db.execute(sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "attachment" jsonb`);
+  await db.execute(
+    sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "is_read" boolean DEFAULT false NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "messages" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now()`,
+  );
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "user_smtp_configs" (
       "user_id" text PRIMARY KEY NOT NULL,
@@ -620,6 +647,8 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "comments" jsonb DEFAULT '[]'::jsonb NOT NULL,
       "created_at" timestamp with time zone DEFAULT now(),
       "completed_at" text,
+      "approved_by" text,
+      "approved_at" text,
       "weekly_action" text,
       "planned_date" text
     )
@@ -661,6 +690,8 @@ async function ensurePostgresTablesExist(): Promise<void> {
     sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now()`,
   );
   await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "completed_at" text`);
+  await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "approved_by" text`);
+  await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "approved_at" text`);
   await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "weekly_action" text`);
   await db.execute(sql`ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "planned_date" text`);
   await db.execute(sql`
@@ -695,48 +726,282 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "vault_items" (
       "id" text PRIMARY KEY NOT NULL,
+      "company_id" text DEFAULT 'sace' NOT NULL,
       "title" text NOT NULL,
       "category" text DEFAULT 'Passwords' NOT NULL,
-      "creator_id" text NOT NULL,
+      "username" text,
+      "secret_value" text,
+      "url" text,
+      "notes" text,
+      "creator_id" text DEFAULT '' NOT NULL,
+      "created_by" text DEFAULT '' NOT NULL,
       "recipient_id" text,
       "visibility" text DEFAULT 'close' NOT NULL,
       "password_protected" boolean DEFAULT true NOT NULL,
-      "encrypted_payload" text NOT NULL,
-      "iv" text NOT NULL,
-      "salt" text NOT NULL,
+      "encrypted_payload" text DEFAULT '' NOT NULL,
+      "iv" text DEFAULT '' NOT NULL,
+      "salt" text DEFAULT '' NOT NULL,
       "checked_by_recipient" boolean DEFAULT false NOT NULL,
       "created_at" text NOT NULL,
       "unlocked_at" text
     )
   `);
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "company_id" text DEFAULT 'sace' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "username" text`);
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "secret_value" text`);
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "url" text`);
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "notes" text`);
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "creator_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "created_by" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "recipient_id" text`);
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "visibility" text DEFAULT 'close' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "password_protected" boolean DEFAULT true NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "encrypted_payload" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "iv" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "salt" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "checked_by_recipient" boolean DEFAULT false NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "unlocked_at" text`);
+  await db.execute(sql`
+    UPDATE "vault_items"
+    SET "created_by" = "creator_id"
+    WHERE ("created_by" IS NULL OR btrim("created_by") = '')
+      AND "creator_id" IS NOT NULL
+      AND btrim("creator_id") <> ''
+  `);
+  await db.execute(sql`
+    UPDATE "vault_items"
+    SET "creator_id" = "created_by"
+    WHERE ("creator_id" IS NULL OR btrim("creator_id") = '')
+      AND "created_by" IS NOT NULL
+      AND btrim("created_by") <> ''
+  `);
+
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "leads" (
       "id" text PRIMARY KEY NOT NULL,
+      "company_id" text DEFAULT 'sace' NOT NULL,
       "name" text NOT NULL,
       "description" text DEFAULT '' NOT NULL,
+      "email" text,
+      "phone" text,
+      "company_name" text,
       "source" text DEFAULT '' NOT NULL,
-      "uploaded_by_id" text NOT NULL,
+      "status" text DEFAULT 'New' NOT NULL,
+      "value" numeric DEFAULT '0' NOT NULL,
+      "assigned_to" text,
+      "notes" text,
+      "created_by" text DEFAULT '' NOT NULL,
+      "uploaded_by_id" text DEFAULT '' NOT NULL,
       "uploaded_at" text NOT NULL,
       "visibility" text DEFAULT 'public' NOT NULL,
       "locked" boolean DEFAULT false NOT NULL,
       "records" integer DEFAULT 0 NOT NULL,
-      "tags" jsonb DEFAULT '[]'::jsonb NOT NULL
+      "tags" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "created_at" timestamp with time zone DEFAULT now()
     )
   `);
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "company_id" text DEFAULT 'sace' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "description" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "email" text`);
+  await db.execute(sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "phone" text`);
+  await db.execute(sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "company_name" text`);
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "source" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'New' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "value" numeric DEFAULT '0' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "assigned_to" text`);
+  await db.execute(sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "notes" text`);
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "created_by" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "uploaded_by_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "uploaded_at" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "visibility" text DEFAULT 'public' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "locked" boolean DEFAULT false NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "records" integer DEFAULT 0 NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "tags" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now()`,
+  );
+  await db.execute(sql`
+    UPDATE "leads"
+    SET "created_by" = "uploaded_by_id"
+    WHERE ("created_by" IS NULL OR btrim("created_by") = '')
+      AND "uploaded_by_id" IS NOT NULL
+      AND btrim("uploaded_by_id") <> ''
+  `);
+
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "tickets" (
       "id" text PRIMARY KEY NOT NULL,
-      "code" text NOT NULL,
+      "company_id" text DEFAULT 'sace' NOT NULL,
+      "code" text DEFAULT '' NOT NULL,
       "subject" text NOT NULL,
       "category" text DEFAULT 'platform' NOT NULL,
-      "description" text NOT NULL,
+      "description" text DEFAULT '' NOT NULL,
       "priority" text DEFAULT 'medium' NOT NULL,
       "status" text DEFAULT 'open' NOT NULL,
-      "created_by_id" text NOT NULL,
+      "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "created_by" text DEFAULT '' NOT NULL,
+      "created_by_id" text DEFAULT '' NOT NULL,
+      "assigned_to" text,
       "owner_id" text,
       "created_at" text NOT NULL,
+      "updated_at" timestamp with time zone DEFAULT now(),
       "comments" jsonb DEFAULT '[]'::jsonb NOT NULL
     )
+  `);
+  await db.execute(
+    sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "company_id" text DEFAULT 'sace' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "created_by" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "created_by_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "assigned_to" text`);
+  await db.execute(sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "owner_id" text`);
+  await db.execute(
+    sql`ALTER TABLE "tickets" ADD COLUMN IF NOT EXISTS "updated_at" timestamp with time zone DEFAULT now()`,
+  );
+
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "support_tickets" (
+      "id" text PRIMARY KEY NOT NULL,
+      "company_id" text DEFAULT 'sace' NOT NULL,
+      "code" text DEFAULT '' NOT NULL,
+      "subject" text NOT NULL,
+      "category" text DEFAULT 'platform' NOT NULL,
+      "description" text DEFAULT '' NOT NULL,
+      "priority" text DEFAULT 'Medium' NOT NULL,
+      "status" text DEFAULT 'Open' NOT NULL,
+      "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "created_by" text DEFAULT '' NOT NULL,
+      "created_by_id" text DEFAULT '' NOT NULL,
+      "assigned_to" text,
+      "owner_id" text,
+      "created_at" text NOT NULL,
+      "updated_at" timestamp with time zone DEFAULT now(),
+      "comments" jsonb DEFAULT '[]'::jsonb NOT NULL
+    )
+  `);
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "company_id" text DEFAULT 'sace' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "code" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "category" text DEFAULT 'platform' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "description" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "priority" text DEFAULT 'Medium' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'Open' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "created_by" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "created_by_id" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "assigned_to" text`);
+  await db.execute(sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "owner_id" text`);
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "created_at" text DEFAULT '' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "updated_at" timestamp with time zone DEFAULT now()`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "support_tickets" ADD COLUMN IF NOT EXISTS "comments" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
+  await db.execute(sql`
+    INSERT INTO "support_tickets" (
+      "id",
+      "company_id",
+      "code",
+      "subject",
+      "category",
+      "description",
+      "priority",
+      "status",
+      "attachments",
+      "created_by",
+      "created_by_id",
+      "assigned_to",
+      "owner_id",
+      "created_at",
+      "comments"
+    )
+    SELECT
+      "id",
+      COALESCE(NULLIF("company_id", ''), 'sace'),
+      "code",
+      "subject",
+      "category",
+      "description",
+      "priority",
+      "status",
+      COALESCE("attachments", '[]'::jsonb),
+      COALESCE(NULLIF("created_by", ''), "created_by_id"),
+      "created_by_id",
+      COALESCE("assigned_to", "owner_id"),
+      "owner_id",
+      "created_at",
+      COALESCE("comments", '[]'::jsonb)
+    FROM "tickets"
+    ON CONFLICT ("id") DO NOTHING
   `);
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "attendance" (
@@ -782,6 +1047,27 @@ async function ensurePostgresTablesExist(): Promise<void> {
     sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "auto_logged_out" boolean`,
   );
   await db.execute(sql`ALTER TABLE "attendance" ADD COLUMN IF NOT EXISTS "auto_logout_at" text`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "eod_reports" (
+      "id" text PRIMARY KEY NOT NULL,
+      "user_id" text NOT NULL,
+      "date" text NOT NULL,
+      "worked" text DEFAULT '' NOT NULL,
+      "completed" text DEFAULT '' NOT NULL,
+      "blockers" text DEFAULT '' NOT NULL,
+      "hours" numeric(5, 2) DEFAULT '0' NOT NULL,
+      "task_ids" jsonb DEFAULT '[]'::jsonb NOT NULL,
+      "submitted_at" text NOT NULL,
+      "status" text DEFAULT 'submitted' NOT NULL,
+      "auto_logged_out" boolean DEFAULT false NOT NULL
+    )
+  `);
+  await db.execute(
+    sql`ALTER TABLE "eod_reports" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'submitted' NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "eod_reports" ADD COLUMN IF NOT EXISTS "auto_logged_out" boolean DEFAULT false NOT NULL`,
+  );
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS "awards" (
       "id" text PRIMARY KEY NOT NULL,
@@ -1055,7 +1341,7 @@ export async function loadAuthoritativeUsersFromPostgres(
     userRows = await db.select().from(schema.users);
   }
 
-  return userRows.map(toPublicUser);
+  return userRows.filter((u) => !isHiddenSystemAccount(u)).map(toPublicUser);
 }
 
 export async function initializeDatabaseOnStartup(): Promise<void> {
@@ -1157,15 +1443,32 @@ export async function touchUserLastActive(userId: string, force = false): Promis
   return nowIso;
 }
 
+const EMPTY_PENDING_PREVIOUS_EOD: PendingPreviousEod = {
+  required: false,
+  missingDate: null,
+  punchInTime: null,
+  punchOutTime: null,
+  autoLoggedOut: false,
+  hours: 0,
+};
+
 export async function getAttendanceStatusForUser(
   userId: string,
   workModeHint?: WorkMode,
+  roleHint?: Role,
 ): Promise<{
   activePunchIn: ActivePunchIn | null;
   todayRecord: AttendanceRecord | null;
+  attendance: AttendanceRecord | null;
+  pendingPreviousEod: PendingPreviousEod;
 }> {
   if (!hasPostgresConfig() || !userId) {
-    return { activePunchIn: null, todayRecord: null };
+    return {
+      activePunchIn: null,
+      todayRecord: null,
+      attendance: null,
+      pendingPreviousEod: EMPTY_PENDING_PREVIOUS_EOD,
+    };
   }
   try {
     const rows = await db
@@ -1174,69 +1477,176 @@ export async function getAttendanceStatusForUser(
       .where(eq(schema.portalState.id, PORTAL_STATE_ID))
       .limit(1);
     const state = rows[0]?.data as Partial<AppState> | undefined;
-    const attendance = Array.isArray(state?.attendance) ? state.attendance : [];
+    const {
+      loadAuthoritativeAttendanceFromPostgres,
+      loadAuthoritativeEodReportsFromPostgres,
+      computePendingPreviousEodForUser,
+      upsertAttendanceToPostgresTable,
+    } = await import("./portal-state.server.ts");
+    const [attendance, eodReports] = await Promise.all([
+      loadAuthoritativeAttendanceFromPostgres(state?.attendance),
+      loadAuthoritativeEodReportsFromPostgres(state?.eodReports),
+    ]);
     const portalTz = resolvePortalTimeZone(state?.officeGeofence?.portalTimeZone);
     const todayInPortalTz = formatDateKeyInZone(new Date(), portalTz);
-    const todayLocal = dateKey(new Date());
-
-    const userRecords = attendance.filter((rec) => rec && rec.userId === userId);
-    const todayOpenRecord =
-      userRecords.find(
-        (rec) =>
-          (rec.date === todayLocal || rec.date === todayInPortalTz) &&
-          Boolean(rec.punchIn) &&
-          !rec.punchOut &&
-          rec.status !== "week_off",
-      ) ?? null;
-    const todayAnyRecord =
-      todayOpenRecord ??
-      userRecords.find((rec) => rec.date === todayLocal || rec.date === todayInPortalTz) ??
-      null;
-
-    let openRec: AttendanceRecord | null = todayOpenRecord;
-
-    if (!openRec) {
-      const openCandidates = userRecords
-        .filter((rec) => Boolean(rec.punchIn) && !rec.punchOut && rec.status !== "week_off")
-        .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-      openRec = openCandidates[0] ?? null;
-    }
-
-    if (!openRec || !openRec.punchIn) {
-      return { activePunchIn: null, todayRecord: todayAnyRecord };
-    }
-
-    const punchInMs = new Date(openRec.punchIn).getTime();
-    const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
+    const todayIst = formatDateKeyInZone(new Date(), "Asia/Kolkata");
 
     let resolvedWorkMode: WorkMode = workModeHint ?? "WFO";
-    if (!workModeHint) {
+    let resolvedRole: Role = roleHint ?? "member";
+    if (!workModeHint || !roleHint) {
       const userRows = await db
-        .select({ workMode: schema.users.workMode })
+        .select({ workMode: schema.users.workMode, role: schema.users.role })
         .from(schema.users)
         .where(eq(schema.users.id, userId))
         .limit(1);
       const rawMode = (userRows[0]?.workMode ?? "WFO").trim();
       resolvedWorkMode = rawMode === "WFH" || rawMode === "Hybrid" ? rawMode : "WFO";
+      const rawRole = userRows[0]?.role;
+      resolvedRole = rawRole === "super_admin" || rawRole === "admin" ? rawRole : "member";
     }
 
+    const userRecords = attendance.filter((rec) => rec && rec.userId === userId);
+
+    // Auto-close any open shift from a prior day (date < todayIst) so it is properly
+    // flagged as an auto-logged-out prior shift rather than masquerading as today's active shift.
+    const priorOpenToClose: AttendanceRecord[] = [];
+    for (let i = 0; i < userRecords.length; i += 1) {
+      const rec = userRecords[i]!;
+      const pIn = rec.punchIn ?? rec.punch_in_time ?? null;
+      const pOut = rec.punchOut ?? rec.punch_out_time ?? null;
+      if (!pIn || pOut || rec.status === "week_off") continue;
+      const pInIstKey = formatDateKeyInZone(new Date(pIn), "Asia/Kolkata");
+      const effDate = rec.date && /^\d{4}-\d{2}-\d{2}$/.test(rec.date) ? rec.date : pInIstKey;
+      if (effDate && effDate < todayIst && pInIstKey < todayIst) {
+        const fallbackOut = rec.requiredLogoutAt || rec.autoLogoutAt || new Date().toISOString();
+        const inMs = Date.parse(pIn);
+        const outMs = Date.parse(fallbackOut);
+        const calcHours =
+          Number.isFinite(inMs) && Number.isFinite(outMs) && outMs > inMs
+            ? Math.min(14, Math.max(0.5, Math.round(((outMs - inMs) / 3_600_000) * 100) / 100))
+            : rec.hours || 9;
+        const closedPrior: AttendanceRecord = {
+          ...rec,
+          date: effDate,
+          punchIn: pIn,
+          punchOut: fallbackOut,
+          punch_in_time: pIn,
+          punch_out_time: fallbackOut,
+          hours: calcHours,
+          status: "present",
+          autoLoggedOut: true,
+          autoLogoutAt: fallbackOut,
+        };
+        userRecords[i] = closedPrior;
+        priorOpenToClose.push(closedPrior);
+      }
+    }
+    if (priorOpenToClose.length > 0) {
+      await upsertAttendanceToPostgresTable(priorOpenToClose).catch(() => {});
+    }
+
+    const pendingPreviousEod = computePendingPreviousEodForUser({
+      userId,
+      role: resolvedRole,
+      attendance: userRecords,
+      eodReports,
+      todayIst,
+    });
+
+    const todayOpenRecord =
+      userRecords.find((rec) => {
+        const pIn = rec.punchIn ?? rec.punch_in_time ?? null;
+        const pOut = rec.punchOut ?? rec.punch_out_time ?? null;
+        const pInIstKey = pIn ? formatDateKeyInZone(new Date(pIn), "Asia/Kolkata") : null;
+        return (
+          (rec.date === todayIst || rec.date === todayInPortalTz || pInIstKey === todayIst) &&
+          Boolean(pIn) &&
+          !pOut &&
+          rec.status !== "week_off"
+        );
+      }) ?? null;
+
+    const openRec: AttendanceRecord | null = todayOpenRecord;
+
+    const todayAnyRecord =
+      openRec ??
+      userRecords.find((rec) => {
+        const pIn = rec.punchIn ?? rec.punch_in_time ?? null;
+        const pInIstKey = pIn ? formatDateKeyInZone(new Date(pIn), "Asia/Kolkata") : null;
+        return rec.date === todayIst || rec.date === todayInPortalTz || pInIstKey === todayIst;
+      }) ??
+      null;
+
+    const normalizedTodayRecord = todayAnyRecord
+      ? {
+          ...todayAnyRecord,
+          punchIn: todayAnyRecord.punchIn ?? todayAnyRecord.punch_in_time ?? null,
+          punchOut: todayAnyRecord.punchOut ?? todayAnyRecord.punch_out_time ?? null,
+          punch_in_time: todayAnyRecord.punchIn ?? todayAnyRecord.punch_in_time ?? null,
+          punch_out_time: todayAnyRecord.punchOut ?? todayAnyRecord.punch_out_time ?? null,
+          punch_in_at: todayAnyRecord.punchIn ?? todayAnyRecord.punch_in_time ?? null,
+          punch_out_at: todayAnyRecord.punchOut ?? todayAnyRecord.punch_out_time ?? null,
+        }
+      : null;
+
+    if (!openRec || !(openRec.punchIn ?? openRec.punch_in_time)) {
+      return {
+        activePunchIn: null,
+        todayRecord: normalizedTodayRecord,
+        attendance: normalizedTodayRecord,
+        pendingPreviousEod,
+      };
+    }
+
+    const effectivePunchIn = (openRec.punchIn ?? openRec.punch_in_time)!;
+    const normalizedOpenRec: AttendanceRecord = {
+      ...openRec,
+      punchIn: effectivePunchIn,
+      punchOut: null,
+      punch_in_time: effectivePunchIn,
+      punch_out_time: null,
+      punch_in_at: effectivePunchIn,
+      punch_out_at: null,
+    };
+    const punchInMs = new Date(effectivePunchIn).getTime();
+    const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
+
     const activePunchIn: ActivePunchIn = {
-      id: openRec.id,
-      date: openRec.date,
-      punchIn: openRec.punchIn,
+      id: normalizedOpenRec.id,
+      date: normalizedOpenRec.date,
+      punchIn: effectivePunchIn,
       elapsedMs,
       workMode: resolvedWorkMode,
-      matchedOfficeName: openRec.matchedOfficeName ?? null,
-      geofenceStatus: openRec.geofenceStatus ?? null,
-      lateMinutes: typeof openRec.lateMinutes === "number" ? openRec.lateMinutes : 0,
-      requiredLogoutAt: openRec.requiredLogoutAt ?? null,
-      record: openRec,
+      matchedOfficeName: normalizedOpenRec.matchedOfficeName ?? null,
+      geofenceStatus: normalizedOpenRec.geofenceStatus ?? null,
+      lateMinutes:
+        typeof normalizedOpenRec.lateMinutes === "number" ? normalizedOpenRec.lateMinutes : 0,
+      requiredLogoutAt: normalizedOpenRec.requiredLogoutAt ?? null,
+      record: normalizedOpenRec,
+      punch_in_time: effectivePunchIn,
+      punch_in_at: effectivePunchIn,
+      elapsed_seconds: Math.floor(elapsedMs / 1000),
+      work_mode: resolvedWorkMode,
+      office_name: normalizedOpenRec.matchedOfficeName ?? null,
+      late_minutes:
+        typeof normalizedOpenRec.lateMinutes === "number" ? normalizedOpenRec.lateMinutes : 0,
+      required_logout_at: normalizedOpenRec.requiredLogoutAt ?? null,
     };
 
-    return { activePunchIn, todayRecord: todayAnyRecord ?? openRec };
+    return {
+      activePunchIn,
+      todayRecord: normalizedOpenRec,
+      attendance: normalizedOpenRec,
+      pendingPreviousEod,
+    };
   } catch (err) {
     console.warn("[SACE Auth] getAttendanceStatusForUser failed:", err);
-    return { activePunchIn: null, todayRecord: null };
+    return {
+      activePunchIn: null,
+      todayRecord: null,
+      attendance: null,
+      pendingPreviousEod: EMPTY_PENDING_PREVIOUS_EOD,
+    };
   }
 }
 
@@ -1287,21 +1697,45 @@ export async function resolveAuthenticatedUserFromRequest(req?: Request | null):
   );
   if (candidateTokens.length > 0) {
     await ensureSessionSecretLoaded();
+    if (!global._workpulseSessionUserCache) {
+      global._workpulseSessionUserCache = new Map();
+    }
+    const cache = global._workpulseSessionUserCache;
     for (const token of candidateTokens) {
       const sub = verifySignedToken(token);
       if (!sub) continue;
+      const nowMs = Date.now();
+      const cached = cache.get(sub);
+      if (cached && nowMs - cached.atMs < 3_000) {
+        return {
+          userId: sub,
+          role: cached.role,
+          user: cached.user,
+        };
+      }
       try {
         const rows = await db.select().from(schema.users).where(eq(schema.users.id, sub)).limit(1);
         const userRow = rows[0];
         if (userRow && userRow.active) {
+          const publicUser = toPublicUser(userRow);
+          const role = (userRow.role as Role) || "member";
+          cache.set(sub, { atMs: Date.now(), user: publicUser, role });
           return {
             userId: userRow.id,
-            role: (userRow.role as Role) || "member",
-            user: toPublicUser(userRow),
+            role,
+            user: publicUser,
           };
         }
+        cache.delete(sub);
       } catch (err) {
         console.error("[SACE Auth] Session user lookup failed:", err);
+        if (cached && nowMs - cached.atMs < 60_000) {
+          return {
+            userId: sub,
+            role: cached.role,
+            user: cached.user,
+          };
+        }
         return null;
       }
     }

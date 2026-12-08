@@ -15,7 +15,7 @@ export default function ProofReviewSection({
   // State for the proof status ('Pending', 'Accepted', 'Rejected', 'Re-upload')
   const [proofStatus, setProofStatus] = useState(
     task.proofStatus ||
-      (task.status === "approved"
+      (task.status === "approved" || task.status === "completed"
         ? "Accepted"
         : task.status === "rejected"
           ? "Rejected"
@@ -72,14 +72,14 @@ export default function ProofReviewSection({
               Submitted Completion Proof ({proofCount})
             </span>
             <p className="text-xs text-gray-500 dark:text-gray-400">
-              Review and update status for team member submission
+              Approve to mark Completed or request changes to return to In Progress
             </p>
           </div>
         </div>
 
         {/* Right: Status Dropdown Selector */}
         <div className="flex items-center space-x-2">
-          <span className="text-xs font-semibold text-gray-600 dark:text-gray-300">Status:</span>
+          <span className="text-xs font-semibold text-gray-600 dark:text-gray-300">Review:</span>
           <div className="relative">
             <select
               value={proofStatus}
@@ -88,25 +88,25 @@ export default function ProofReviewSection({
               className={`text-xs font-bold px-3 py-1.5 rounded-xl border appearance-none pr-8 focus:outline-none focus:ring-2 focus:ring-purple-500 transition-colors ${disabled ? "cursor-not-allowed opacity-70" : "cursor-pointer"} ${getStatusBadgeStyle(proofStatus)}`}
             >
               <option value="Pending" disabled>
-                Pending Review
+                Waiting for Approval
               </option>
               <option
                 value="Accepted"
                 className="bg-white dark:bg-purple-950 text-emerald-600 font-medium"
               >
-                Accept
-              </option>
-              <option
-                value="Rejected"
-                className="bg-white dark:bg-purple-950 text-rose-600 font-medium"
-              >
-                Reject
+                Approve (Completed)
               </option>
               <option
                 value="Re-upload"
                 className="bg-white dark:bg-purple-950 text-amber-600 font-medium"
               >
-                Re-upload
+                Request Changes (In Progress)
+              </option>
+              <option
+                value="Rejected"
+                className="bg-white dark:bg-purple-950 text-rose-600 font-medium"
+              >
+                Reject (In Progress)
               </option>
             </select>
             {/* Custom Arrow Icon */}

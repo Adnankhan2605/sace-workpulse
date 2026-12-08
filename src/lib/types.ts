@@ -114,6 +114,10 @@ export interface AttendanceRecord {
   date: string; // yyyy-MM-dd
   punchIn: string | null; // ISO
   punchOut: string | null;
+  punch_in_time?: string | null;
+  punch_out_time?: string | null;
+  punch_in_at?: string | null;
+  punch_out_at?: string | null;
   hours: number;
   status?: AttendanceStatus;
   punchInLatitude?: number | null;
@@ -140,6 +144,7 @@ export interface ActivePunchIn {
   requiredLogoutAt: string | null;
   record: AttendanceRecord;
   punch_in_time?: string;
+  punch_in_at?: string;
   elapsed_seconds?: number;
   work_mode?: WorkMode;
   office_name?: string | null;
@@ -148,8 +153,10 @@ export interface ActivePunchIn {
 }
 
 export type TaskStatus =
+  | "pending"
   | "assigned"
   | "in_progress"
+  | "waiting_for_approval"
   | "submitted"
   | "revision_requested"
   | "rejected"
@@ -198,8 +205,61 @@ export interface Task {
   proofs: TaskProof[];
   comments: TaskComment[];
   completedAt?: string | null;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
   weeklyAction?: TaskWeeklyAction | null;
   plannedDate?: string | null;
+}
+
+export function normalizeTaskStatusKey(status?: string | null): string {
+  return String(status ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+export function isTaskCompletedStatus(status?: string | null): boolean {
+  const norm = normalizeTaskStatusKey(status);
+  return norm === "completed" || norm === "approved";
+}
+
+export function isTaskWaitingForApprovalStatus(status?: string | null): boolean {
+  const norm = normalizeTaskStatusKey(status);
+  return norm === "waiting_for_approval" || norm === "waiting_approval" || norm === "submitted";
+}
+
+export function isTaskPendingStatus(status?: string | null): boolean {
+  const norm = normalizeTaskStatusKey(status);
+  return norm === "pending" || norm === "assigned";
+}
+
+export function hasValidTaskProof(proofs?: ReadonlyArray<Partial<TaskProof>> | null): boolean {
+  if (!Array.isArray(proofs) || proofs.length === 0) return false;
+  return proofs.some((p) => {
+    if (!p || typeof p !== "object") return false;
+    const val = typeof p.value === "string" ? p.value.trim() : "";
+    const url = typeof p.url === "string" ? p.url.trim() : "";
+    const note = typeof p.note === "string" ? p.note.trim() : "";
+    return Boolean(val || url || note);
+  });
+}
+
+export function formatTaskStatusLabel(status?: string | null): string {
+  const norm = normalizeTaskStatusKey(status);
+  if (norm === "completed" || norm === "approved") return "Completed";
+  if (norm === "waiting_for_approval" || norm === "waiting_approval" || norm === "submitted") {
+    return "Waiting for Approval";
+  }
+  if (norm === "pending" || norm === "assigned") return "Pending";
+  if (norm === "in_progress") return "In Progress";
+  if (norm === "revision_requested") return "Changes Requested";
+  if (norm === "rejected") return "Rejected";
+  if (norm === "overdue") return "Overdue";
+  return norm
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
 }
 
 export interface EodReport {
@@ -214,6 +274,15 @@ export interface EodReport {
   submittedAt: string;
   status?: "submitted" | "still_working";
   autoLoggedOut?: boolean;
+}
+
+export interface PendingPreviousEod {
+  required: boolean;
+  missingDate: string | null;
+  punchInTime: string | null;
+  punchOutTime?: string | null;
+  autoLoggedOut: boolean;
+  hours?: number;
 }
 
 export type LeaveType = "casual" | "sick";

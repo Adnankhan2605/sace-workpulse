@@ -49,10 +49,22 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, can, canEditModule, saveLead, log, notify } = useApp();
+  const { state, me, can, canEditModule, refreshLeads, saveLead, log, notify } = useApp();
   const canUpload = can("upload_leads");
   const canEditLeads = canUpload && canEditModule("dashboard");
-  const visible = canUpload ? state.leads : state.leads.filter((l) => l.visibility === "public");
+
+  React.useEffect(() => {
+    void refreshLeads();
+    const onPortalUpdated = () => {
+      void refreshLeads();
+    };
+    window.addEventListener("workpulse:portal-updated", onPortalUpdated);
+    return () => window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
+  }, [refreshLeads]);
+
+  const visible = canUpload
+    ? state.leads
+    : state.leads.filter((l) => l.visibility === "public" || l.uploadedById === me?.id);
 
   return (
     <>
@@ -178,7 +190,7 @@ function UploadDialog() {
     name: "",
     description: "",
     source: "",
-    visibility: "private",
+    visibility: "public",
     locked: "locked",
     records: "0",
     tags: "",
@@ -223,10 +235,11 @@ function UploadDialog() {
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="ld-link">Or external link</Label>
+            <Label htmlFor="ld-link">Or external link / source</Label>
             <Input
               id="ld-link"
-              placeholder="https://"
+              placeholder="https:// or source name"
+              value={form.source}
               onChange={(e) => setForm({ ...form, source: e.target.value })}
             />
           </div>
@@ -279,16 +292,20 @@ function UploadDialog() {
           </div>
           <Button
             className="w-full"
-            disabled={submitting || !form.name.trim() || !form.source.trim()}
+            disabled={submitting || !form.name.trim()}
             onClick={async () => {
               if (!me || submitting) return;
+              if (!form.name.trim()) {
+                toast.error("Please enter a dataset name.");
+                return;
+              }
               setSubmitting(true);
               try {
                 const res = await saveLead({
                   id: newId(),
                   name: form.name.trim(),
                   description: form.description.trim(),
-                  source: form.source.trim(),
+                  source: form.source.trim() || "Manual entry",
                   uploadedById: me.id,
                   uploadedAt: isoNow(),
                   visibility: form.visibility as "public" | "private",
@@ -305,6 +322,15 @@ function UploadDialog() {
                 }
                 log("Lead dataset uploaded", `${form.name} (${form.visibility})`);
                 toast.success("Dataset uploaded");
+                setForm({
+                  name: "",
+                  description: "",
+                  source: "",
+                  visibility: "public",
+                  locked: "locked",
+                  records: "0",
+                  tags: "",
+                });
                 setOpen(false);
               } finally {
                 setSubmitting(false);

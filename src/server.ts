@@ -3,12 +3,35 @@ import "./lib/error-capture";
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
 
+type ServerEntry = {
+  fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
+};
+
+let serverEntryPromise: Promise<ServerEntry> | undefined;
+
+async function getServerEntry(): Promise<ServerEntry> {
+  if (!serverEntryPromise) {
+    serverEntryPromise = import("@tanstack/react-start/server-entry").then(
+      (m) => (m.default ?? m) as ServerEntry,
+    );
+  }
+  return serverEntryPromise;
+}
+
 if (typeof process !== "undefined" && process.env["TSS_PRERENDERING"] !== "true") {
-  void import("./lib/auth.server.ts")
-    .then((m) => m.initializeDatabaseOnStartup())
-    .catch((err) => {
-      console.error("[SACE Startup] PostgreSQL startup check failed:", err);
-    });
+  // Pre-warm the SSR server entry immediately so the first HTTP request doesn't wait on cold import
+  void getServerEntry().catch(() => {
+    /* handled on request */
+  });
+
+  const startupDbTimer = setTimeout(() => {
+    void import("./lib/auth.server.ts")
+      .then((m) => m.initializeDatabaseOnStartup())
+      .catch((err) => {
+        console.error("[SACE Startup] PostgreSQL startup check failed:", err);
+      });
+  }, 1500);
+  startupDbTimer.unref?.();
 
   const g = globalThis as {
     _workpulseAutoLogoutIntervalStarted?: boolean;
@@ -36,21 +59,6 @@ if (typeof process !== "undefined" && process.env["TSS_PRERENDERING"] !== "true"
     }, 15_000);
     meetingReminderTimer.unref?.();
   }
-}
-
-type ServerEntry = {
-  fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
-};
-
-let serverEntryPromise: Promise<ServerEntry> | undefined;
-
-async function getServerEntry(): Promise<ServerEntry> {
-  if (!serverEntryPromise) {
-    serverEntryPromise = import("@tanstack/react-start/server-entry").then(
-      (m) => (m.default ?? m) as ServerEntry,
-    );
-  }
-  return serverEntryPromise;
 }
 
 function isJsonOrRpcRequest(request: Request): boolean {
@@ -398,10 +406,17 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
   const path = url.pathname;
   const isMessagesRoot = path === "/api/messages";
   const isMessagesRead = path === "/api/messages/read";
+  const singleMessageReadMatch = path.match(/^\/api\/messages\/([^/]+)\/read$/);
   const isConvsRoot = path === "/api/conversations";
   const convMemberMatch = path.match(/^\/api\/conversations\/([^/]+)\/members$/);
 
-  if (!isMessagesRoot && !isMessagesRead && !isConvsRoot && !convMemberMatch) {
+  if (
+    !isMessagesRoot &&
+    !isMessagesRead &&
+    !singleMessageReadMatch &&
+    !isConvsRoot &&
+    !convMemberMatch
+  ) {
     return null;
   }
 
@@ -464,10 +479,17 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
       return json(result, 201);
     }
 
-    if (isMessagesRead && request.method === "POST") {
-      const payload = await request.json();
+    if (isMessagesRead && (request.method === "POST" || request.method === "PUT")) {
+      const payload = await request.json().catch(() => ({}));
       const { markMessagesReadRecord } = await import("./lib/messages.server.ts");
       const result = await markMessagesReadRecord(caller, payload);
+      return json(result, 200);
+    }
+
+    if (singleMessageReadMatch && (request.method === "PUT" || request.method === "POST")) {
+      const messageId = decodeURIComponent(singleMessageReadMatch[1] ?? "").trim();
+      const { markSingleMessageReadRecord } = await import("./lib/messages.server.ts");
+      const result = await markSingleMessageReadRecord(caller, messageId);
       return json(result, 200);
     }
 
@@ -1005,7 +1027,9 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
   if (
     url.pathname !== "/api/attendance/status" &&
     url.pathname !== "/api/attendance/punch-in" &&
-    url.pathname !== "/api/attendance/punch-out"
+    url.pathname !== "/api/attendance/punch-out" &&
+    url.pathname !== "/api/attendance/live" &&
+    url.pathname !== "/api/eod"
   ) {
     return null;
   }
@@ -1041,6 +1065,42 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
     );
   }
 
+  if (url.pathname === "/api/eod") {
+    if (request.method === "POST" || request.method === "PUT") {
+      try {
+        const payload = await request.json().catch(() => ({}));
+        const { submitEodReportForAuth } = await import("./lib/portal-state.server.ts");
+        const result = await submitEodReportForAuth(
+          { userId: auth.userId, role: auth.role },
+          payload,
+        );
+        return json(result, 200);
+      } catch (err) {
+        console.error("[EOD API Error]", err);
+        const message = err instanceof Error ? err.message : "Failed to submit EOD report.";
+        const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+        return json({ ok: false, success: false, error: message }, status);
+      }
+    }
+    if (request.method === "GET") {
+      const { loadScopedPortalStateForAuth } = await import("./lib/portal-state.server.ts");
+      const [scoped, attendanceStatus] = await Promise.all([
+        loadScopedPortalStateForAuth({ userId: auth.userId, role: auth.role }),
+        getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
+      ]);
+      return json(
+        {
+          ok: true,
+          success: true,
+          eodReports: scoped.data.eodReports,
+          pendingPreviousEod: attendanceStatus.pendingPreviousEod,
+        },
+        200,
+      );
+    }
+    return json({ ok: false, success: false, error: "Method not allowed." }, 405);
+  }
+
   if (url.pathname === "/api/attendance/punch-in") {
     if (request.method !== "POST") {
       return json({ ok: false, success: false, error: "Method not allowed." }, 405);
@@ -1055,9 +1115,32 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
       return json(result, 200);
     } catch (err) {
       console.error("[Attendance Punch-In API Error]", err);
+      const typedErr = err as Error & {
+        statusCode?: number;
+        missingDate?: string;
+        pendingPreviousEod?: unknown;
+      };
       const message = err instanceof Error ? err.message : "Failed to record punch-in.";
-      const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
-      return json({ ok: false, success: false, allowed: false, error: message }, status);
+      const status =
+        typedErr?.statusCode === 403 ||
+        Boolean(typedErr?.missingDate) ||
+        message.toLowerCase().includes("forbidden") ||
+        message.toLowerCase().includes("before punching in for today")
+          ? 403
+          : 400;
+      return json(
+        {
+          ok: false,
+          success: false,
+          allowed: false,
+          error: message,
+          ...(typedErr?.missingDate ? { missingDate: typedErr.missingDate } : {}),
+          ...(typedErr?.pendingPreviousEod
+            ? { pendingPreviousEod: typedErr.pendingPreviousEod }
+            : {}),
+        },
+        status,
+      );
     }
   }
 
@@ -1082,9 +1165,25 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
     return json({ ok: false, error: "Method not allowed." }, 405);
   }
 
+  if (url.pathname === "/api/attendance/live") {
+    const { loadScopedPortalStateForAuth } = await import("./lib/portal-state.server.ts");
+    const scoped = await loadScopedPortalStateForAuth({ userId: auth.userId, role: auth.role });
+    return json(
+      {
+        ok: true,
+        success: true,
+        users: scoped.data.users,
+        attendance: scoped.data.attendance,
+        tasks: scoped.data.tasks,
+        eodReports: scoped.data.eodReports,
+      },
+      200,
+    );
+  }
+
   const [, attendanceStatus] = await Promise.all([
     touchUserLastActive(auth.userId),
-    getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+    getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
   ]);
 
   return json(
@@ -1093,6 +1192,8 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
       success: true,
       activePunchIn: attendanceStatus.activePunchIn,
       todayRecord: attendanceStatus.todayRecord,
+      attendance: attendanceStatus.attendance,
+      pendingPreviousEod: attendanceStatus.pendingPreviousEod,
     },
     200,
   );
@@ -1723,7 +1824,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
         return json({ ok: false, error: "Invalid sign-in request." }, 400);
       }
 
-      const { authenticatePortalLogin, buildSessionSetCookieHeader } =
+      const { authenticatePortalLogin, buildSessionSetCookieHeader, getAttendanceStatusForUser } =
         await import("./lib/auth.server.ts");
       const result = await authenticatePortalLogin(payload, request);
       if (!result.ok) {
@@ -1731,10 +1832,21 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       }
 
       const { getEffectivePermissionsForUser } = await import("./lib/permissions.server.ts");
-      const permissions = await getEffectivePermissionsForUser(result.user.id, result.user.role);
+      const [permissions, attendanceStatus] = await Promise.all([
+        getEffectivePermissionsForUser(result.user.id, result.user.role),
+        getAttendanceStatusForUser(result.user.id, result.user.workMode, result.user.role),
+      ]);
 
       return json(
-        { ok: true, user: result.user, permissions, sessionToken: result.sessionToken },
+        {
+          ok: true,
+          user: result.user,
+          permissions,
+          sessionToken: result.sessionToken,
+          activePunchIn: attendanceStatus.activePunchIn,
+          todayRecord: attendanceStatus.todayRecord,
+          pendingPreviousEod: attendanceStatus.pendingPreviousEod,
+        },
         200,
         {
           "set-cookie": buildSessionSetCookieHeader(result.sessionToken, request),
@@ -1768,6 +1880,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
             permissions: null,
             activePunchIn: null,
             todayRecord: null,
+            pendingPreviousEod: null,
           },
           200,
         );
@@ -1776,7 +1889,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
         touchUserLastActive(auth.userId),
         getEffectivePermissionsForUser(auth.userId, auth.role),
-        getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+        getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
       ]);
       return json(
         {
@@ -1785,6 +1898,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
           permissions,
           activePunchIn: attendanceStatus.activePunchIn,
           todayRecord: attendanceStatus.todayRecord,
+          pendingPreviousEod: attendanceStatus.pendingPreviousEod,
         },
         200,
       );
@@ -1807,7 +1921,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
         touchUserLastActive(auth.userId),
         getEffectivePermissionsForUser(auth.userId, auth.role),
-        getAttendanceStatusForUser(auth.userId, auth.user.workMode),
+        getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
       ]);
       return json(
         {
@@ -1816,6 +1930,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
           permissions,
           activePunchIn: attendanceStatus.activePunchIn,
           todayRecord: attendanceStatus.todayRecord,
+          pendingPreviousEod: attendanceStatus.pendingPreviousEod,
         },
         200,
       );
@@ -1976,7 +2091,11 @@ async function handlePortalStateApi(request: Request): Promise<Response | null> 
 
 async function handleTasksApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/tasks") {
+  const isBaseRoute = url.pathname === "/api/tasks";
+  const statusMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/status$/);
+  const itemMatch = !statusMatch ? url.pathname.match(/^\/api\/tasks\/([^/]+)$/) : null;
+
+  if (!isBaseRoute && !statusMatch && !itemMatch) {
     return null;
   }
 
@@ -1989,7 +2108,12 @@ async function handleTasksApi(request: Request): Promise<Response | null> {
       },
     });
 
-  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+  if (
+    request.method !== "GET" &&
+    request.method !== "POST" &&
+    request.method !== "PUT" &&
+    request.method !== "PATCH"
+  ) {
     return json({ ok: false, success: false, error: "Method not allowed." }, 405);
   }
 
@@ -2015,13 +2139,41 @@ async function handleTasksApi(request: Request): Promise<Response | null> {
   }
 
   try {
-    const { listTasksForAuth, upsertTaskForAuth } = await import("./lib/portal-state.server.ts");
+    const { listTasksForAuth, upsertTaskForAuth, updateTaskStatusForAuth } =
+      await import("./lib/portal-state.server.ts");
+    const caller = { userId: auth.userId, role: auth.role };
+
     if (request.method === "GET") {
-      const result = await listTasksForAuth({ userId: auth.userId, role: auth.role });
+      const result = await listTasksForAuth(caller);
       return json(result, 200);
     }
-    const payload = await request.json();
-    const result = await upsertTaskForAuth({ userId: auth.userId, role: auth.role }, payload);
+
+    const payload = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+
+    if (statusMatch) {
+      const taskId = decodeURIComponent(statusMatch[1] ?? "");
+      const result = await updateTaskStatusForAuth(caller, taskId, payload);
+      return json(result, 200);
+    }
+
+    if (itemMatch) {
+      const taskId = decodeURIComponent(itemMatch[1] ?? "");
+      const hasFullTask =
+        (typeof payload.title === "string" && payload.title.trim().length > 0) ||
+        (typeof payload.task === "object" && payload.task !== null);
+      if (hasFullTask) {
+        const taskPayload =
+          typeof payload.task === "object" && payload.task !== null
+            ? { ...(payload.task as Record<string, unknown>), id: taskId }
+            : { ...payload, id: taskId };
+        const result = await upsertTaskForAuth(caller, taskPayload);
+        return json(result, 200);
+      }
+      const result = await updateTaskStatusForAuth(caller, taskId, payload);
+      return json(result, 200);
+    }
+
+    const result = await upsertTaskForAuth(caller, payload);
     return json(result, 200);
   } catch (err) {
     console.error("[Tasks API Error]", err);
@@ -2086,17 +2238,20 @@ async function handleVaultApi(request: Request): Promise<Response | null> {
       return json(result, 200);
     }
 
+    const pathId = url.pathname.startsWith("/api/vault/")
+      ? decodeURIComponent(url.pathname.slice("/api/vault/".length)).trim()
+      : "";
+
     if (request.method === "DELETE") {
-      const pathId = url.pathname.startsWith("/api/vault/")
-        ? decodeURIComponent(url.pathname.slice("/api/vault/".length)).trim()
-        : "";
       const bodyPayload = await request.json().catch(() => ({}));
-      const result = await deleteVaultItemForAuth(caller, pathId ? { id: pathId } : bodyPayload);
+      const result = await deleteVaultItemForAuth(caller, pathId || bodyPayload);
       return json(result, 200);
     }
 
-    const payload = await request.json();
-    const result = await upsertVaultItemForAuth(caller, payload);
+    const payload = (await request.json()) as Record<string, unknown>;
+    const mergedPayload =
+      pathId && payload && typeof payload === "object" ? { ...payload, id: pathId } : payload;
+    const result = await upsertVaultItemForAuth(caller, mergedPayload);
     return json(result, 200);
   } catch (err) {
     console.error("[Vault API Error]", err);
@@ -2108,7 +2263,7 @@ async function handleVaultApi(request: Request): Promise<Response | null> {
 
 async function handleLeadsApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/leads") {
+  if (url.pathname !== "/api/leads" && !url.pathname.startsWith("/api/leads/")) {
     return null;
   }
 
@@ -2121,7 +2276,12 @@ async function handleLeadsApi(request: Request): Promise<Response | null> {
       },
     });
 
-  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+  if (
+    request.method !== "GET" &&
+    request.method !== "POST" &&
+    request.method !== "PUT" &&
+    request.method !== "DELETE"
+  ) {
     return json({ ok: false, success: false, error: "Method not allowed." }, 405);
   }
 
@@ -2147,16 +2307,29 @@ async function handleLeadsApi(request: Request): Promise<Response | null> {
   }
 
   try {
-    const { listLeadsForAuth, upsertLeadForAuth } = await import("./lib/portal-state.server.ts");
+    const { listLeadsForAuth, upsertLeadForAuth, deleteLeadForAuth } =
+      await import("./lib/portal-state.server.ts");
     const caller = { userId: auth.userId, role: auth.role };
 
-    if (request.method === "GET") {
+    if (request.method === "GET" && url.pathname === "/api/leads") {
       const result = await listLeadsForAuth(caller);
       return json(result, 200);
     }
 
-    const payload = await request.json();
-    const result = await upsertLeadForAuth(caller, payload);
+    const pathId = url.pathname.startsWith("/api/leads/")
+      ? decodeURIComponent(url.pathname.slice("/api/leads/".length)).trim()
+      : "";
+
+    if (request.method === "DELETE") {
+      const bodyPayload = await request.json().catch(() => ({}));
+      const result = await deleteLeadForAuth(caller, pathId || bodyPayload);
+      return json(result, 200);
+    }
+
+    const payload = (await request.json()) as Record<string, unknown>;
+    const mergedPayload =
+      pathId && payload && typeof payload === "object" ? { ...payload, id: pathId } : payload;
+    const result = await upsertLeadForAuth(caller, mergedPayload);
     return json(result, 200);
   } catch (err) {
     console.error("[Leads API Error]", err);
@@ -2168,7 +2341,11 @@ async function handleLeadsApi(request: Request): Promise<Response | null> {
 
 async function handleSupportTicketsApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/support-tickets" && url.pathname !== "/api/tickets") {
+  const isSupportTicketsPath =
+    url.pathname === "/api/support-tickets" || url.pathname.startsWith("/api/support-tickets/");
+  const isTicketsAliasPath =
+    url.pathname === "/api/tickets" || url.pathname.startsWith("/api/tickets/");
+  if (!isSupportTicketsPath && !isTicketsAliasPath) {
     return null;
   }
 
@@ -2181,7 +2358,12 @@ async function handleSupportTicketsApi(request: Request): Promise<Response | nul
       },
     });
 
-  if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
+  if (
+    request.method !== "GET" &&
+    request.method !== "POST" &&
+    request.method !== "PUT" &&
+    request.method !== "DELETE"
+  ) {
     return json({ ok: false, success: false, error: "Method not allowed." }, 405);
   }
 
@@ -2207,17 +2389,34 @@ async function handleSupportTicketsApi(request: Request): Promise<Response | nul
   }
 
   try {
-    const { listTicketsForAuth, upsertTicketForAuth } =
+    const { listTicketsForAuth, upsertTicketForAuth, deleteTicketForAuth } =
       await import("./lib/portal-state.server.ts");
     const caller = { userId: auth.userId, role: auth.role };
 
-    if (request.method === "GET") {
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/api/support-tickets" || url.pathname === "/api/tickets")
+    ) {
       const result = await listTicketsForAuth(caller);
       return json(result, 200);
     }
 
-    const payload = await request.json();
-    const result = await upsertTicketForAuth(caller, payload);
+    const pathId = url.pathname.startsWith("/api/support-tickets/")
+      ? decodeURIComponent(url.pathname.slice("/api/support-tickets/".length)).trim()
+      : url.pathname.startsWith("/api/tickets/")
+        ? decodeURIComponent(url.pathname.slice("/api/tickets/".length)).trim()
+        : "";
+
+    if (request.method === "DELETE") {
+      const bodyPayload = await request.json().catch(() => ({}));
+      const result = await deleteTicketForAuth(caller, pathId || bodyPayload);
+      return json(result, 200);
+    }
+
+    const payload = (await request.json()) as Record<string, unknown>;
+    const mergedPayload =
+      pathId && payload && typeof payload === "object" ? { ...payload, id: pathId } : payload;
+    const result = await upsertTicketForAuth(caller, mergedPayload);
     return json(result, 200);
   } catch (err) {
     console.error("[Support Tickets API Error]", err);

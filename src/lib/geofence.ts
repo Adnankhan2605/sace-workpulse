@@ -316,17 +316,20 @@ export interface ShiftScheduleResult {
 }
 
 /**
- * Computes lateness relative to standard shift login time in the portal's configured timezone
- * and shifts the required logout time forward by +lateMinutes when late carry-over is active.
+ * Computes lateness relative to the employee's assigned shift login time (falling back to the portal default)
+ * in the portal's configured timezone. Late timing is informational and never blocks manual punch-out.
  */
 export function calculateShiftScheduleForPunchIn(
   punchInDate: Date,
   config?: OfficeGeofenceConfig | null,
+  userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null } | null,
 ): ShiftScheduleResult {
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
   const tz = resolvePortalTimeZone(cfg.portalTimeZone);
-  const startParts = parseShiftTimeHHMM(cfg.shiftStartTime, { hours: 9, minutes: 30 });
-  const endParts = parseShiftTimeHHMM(cfg.shiftEndTime, { hours: 18, minutes: 30 });
+  const effectiveStartTime = userShift?.shiftStartTime || cfg.shiftStartTime;
+  const effectiveEndTime = userShift?.shiftEndTime || cfg.shiftEndTime;
+  const startParts = parseShiftTimeHHMM(effectiveStartTime, { hours: 9, minutes: 30 });
+  const endParts = parseShiftTimeHHMM(effectiveEndTime, { hours: 18, minutes: 30 });
   const punchParts = getZonedDateParts(punchInDate, tz);
 
   const shiftStart = zonedWallTimeToUtcDate(
@@ -354,7 +357,7 @@ export function calculateShiftScheduleForPunchIn(
   const lateMinutes = diffMs > 60_000 ? Math.floor(diffMs / 60_000) : 0;
   const carryoverActive = cfg.lateCarryoverEnabled !== false;
 
-  const shiftDurationMs = getShiftDurationMinutes(cfg.shiftStartTime, cfg.shiftEndTime) * 60_000;
+  const shiftDurationMs = getShiftDurationMinutes(effectiveStartTime, effectiveEndTime) * 60_000;
   const fullShiftFromPunchMs = punchInDate.getTime() + shiftDurationMs;
 
   const requiredLogoutMs =
@@ -417,6 +420,7 @@ export function computeAutoLogoutSchedule(
 
 export interface LogoutConstraint {
   lateMinutes: number;
+  shiftStartAt: string | null;
   standardLogoutAt: string | null;
   requiredLogoutAt: string | null;
   remainingMs: number;
@@ -427,11 +431,14 @@ export function getEffectiveLogoutConstraint(
   record: AttendanceRecord | undefined,
   config?: OfficeGeofenceConfig | null,
   nowMs = Date.now(),
+  userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null } | null,
 ): LogoutConstraint {
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
-  if (!record?.punchIn || record.punchOut) {
+  const rawPunchIn = record?.punchIn ?? record?.punch_in_time ?? record?.punch_in_at ?? null;
+  if (!rawPunchIn) {
     return {
       lateMinutes: 0,
+      shiftStartAt: null,
       standardLogoutAt: null,
       requiredLogoutAt: null,
       remainingMs: 0,
@@ -439,10 +446,11 @@ export function getEffectiveLogoutConstraint(
     };
   }
 
-  const punchDate = new Date(record.punchIn);
+  const punchDate = new Date(rawPunchIn);
   if (Number.isNaN(punchDate.getTime())) {
     return {
       lateMinutes: 0,
+      shiftStartAt: null,
       standardLogoutAt: null,
       requiredLogoutAt: null,
       remainingMs: 0,
@@ -450,26 +458,29 @@ export function getEffectiveLogoutConstraint(
     };
   }
 
-  const schedule = calculateShiftScheduleForPunchIn(punchDate, cfg);
+  const schedule = calculateShiftScheduleForPunchIn(punchDate, cfg, userShift);
   const carryoverActive = cfg.lateCarryoverEnabled !== false;
   const lateMinutes =
-    typeof record.lateMinutes === "number" ? record.lateMinutes : schedule.lateMinutes;
+    typeof record?.lateMinutes === "number" && Number.isFinite(record.lateMinutes)
+      ? Math.max(0, record.lateMinutes)
+      : schedule.lateMinutes;
   const requiredIso =
-    record.requiredLogoutAt ??
+    record?.requiredLogoutAt ??
     (carryoverActive && lateMinutes > 0
       ? new Date(new Date(schedule.standardLogoutAt).getTime() + lateMinutes * 60_000).toISOString()
       : schedule.standardLogoutAt);
 
   const requiredMs = new Date(requiredIso).getTime();
   const remainingMs = Math.max(0, requiredMs - nowMs);
-  const blocked = carryoverActive && lateMinutes > 0 && remainingMs > 0;
 
   return {
     lateMinutes,
+    shiftStartAt: schedule.shiftStartAt,
     standardLogoutAt: schedule.standardLogoutAt,
     requiredLogoutAt: requiredIso,
     remainingMs,
-    blocked,
+    // Manual punch-out is strictly never blocked by late arrival or shift target timers
+    blocked: false,
   };
 }
 

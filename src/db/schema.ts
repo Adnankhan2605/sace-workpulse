@@ -67,6 +67,8 @@ export const tasks = pgTable("tasks", {
   comments: jsonb("comments").notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
   completedAt: text("completed_at"),
+  approvedBy: text("approved_by"),
+  approvedAt: text("approved_at"),
   weeklyAction: text("weekly_action"),
   plannedDate: text("planned_date"),
 });
@@ -93,15 +95,21 @@ export const attendance = pgTable("attendance", {
 
 export const vaultItems = pgTable("vault_items", {
   id: text("id").primaryKey(),
+  companyId: text("company_id").notNull().default("sace"),
   title: text("title").notNull(),
   category: text("category").notNull().default("Passwords"),
-  creatorId: text("creator_id").notNull(),
+  username: text("username"),
+  secretValue: text("secret_value"),
+  url: text("url"),
+  notes: text("notes"),
+  creatorId: text("creator_id").notNull().default(""),
+  createdBy: text("created_by").notNull().default(""),
   recipientId: text("recipient_id"),
   visibility: text("visibility").notNull().default("close"),
   passwordProtected: boolean("password_protected").notNull().default(true),
-  encryptedPayload: text("encrypted_payload").notNull(),
-  iv: text("iv").notNull(),
-  salt: text("salt").notNull(),
+  encryptedPayload: text("encrypted_payload").notNull().default(""),
+  iv: text("iv").notNull().default(""),
+  salt: text("salt").notNull().default(""),
   checkedByRecipient: boolean("checked_by_recipient").notNull().default(false),
   createdAt: text("created_at").notNull(),
   unlockedAt: text("unlocked_at"),
@@ -117,6 +125,8 @@ export const eodReports = pgTable("eod_reports", {
   hours: numeric("hours", { precision: 5, scale: 2 }).notNull().default("0"),
   taskIds: jsonb("task_ids").notNull().default([]),
   submittedAt: text("submitted_at").notNull(),
+  status: text("status").notNull().default("submitted"),
+  autoLoggedOut: boolean("auto_logged_out").notNull().default(false),
 });
 
 export const leaves = pgTable("leaves", {
@@ -135,15 +145,39 @@ export const leaves = pgTable("leaves", {
 
 export const tickets = pgTable("tickets", {
   id: text("id").primaryKey(),
-  code: text("code").notNull(),
+  companyId: text("company_id").notNull().default("sace"),
+  code: text("code").notNull().default(""),
   subject: text("subject").notNull(),
   category: text("category").notNull().default("platform"),
-  description: text("description").notNull(),
+  description: text("description").notNull().default(""),
   priority: text("priority").notNull().default("medium"),
   status: text("status").notNull().default("open"),
-  createdById: text("created_by_id").notNull(),
+  attachments: jsonb("attachments").notNull().default([]),
+  createdBy: text("created_by").notNull().default(""),
+  createdById: text("created_by_id").notNull().default(""),
+  assignedTo: text("assigned_to"),
   ownerId: text("owner_id"),
   createdAt: text("created_at").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
+  comments: jsonb("comments").notNull().default([]),
+});
+
+export const supportTickets = pgTable("support_tickets", {
+  id: text("id").primaryKey(),
+  companyId: text("company_id").notNull().default("sace"),
+  code: text("code").notNull().default(""),
+  subject: text("subject").notNull(),
+  category: text("category").notNull().default("platform"),
+  description: text("description").notNull().default(""),
+  priority: text("priority").notNull().default("Medium"),
+  status: text("status").notNull().default("Open"),
+  attachments: jsonb("attachments").notNull().default([]),
+  createdBy: text("created_by").notNull().default(""),
+  createdById: text("created_by_id").notNull().default(""),
+  assignedTo: text("assigned_to"),
+  ownerId: text("owner_id"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
   comments: jsonb("comments").notNull().default([]),
 });
 
@@ -160,25 +194,41 @@ export const conversations = pgTable("conversations", {
 
 export const messages = pgTable("messages", {
   id: text("id").primaryKey(),
-  conversationId: text("conversation_id").notNull(),
+  companyId: text("company_id").notNull().default("sace"),
+  conversationId: text("conversation_id").notNull().default(""),
   senderId: text("sender_id").notNull(),
+  recipientId: text("recipient_id").notNull().default(""),
+  channelId: text("channel_id"),
   body: text("body").notNull(),
   at: text("at").notNull(),
   readBy: jsonb("read_by").$type<string[]>().notNull().default([]),
   attachment: jsonb("attachment"),
+  attachments: jsonb("attachments").notNull().default([]),
+  isRead: boolean("is_read").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
 });
 
 export const leads = pgTable("leads", {
   id: text("id").primaryKey(),
+  companyId: text("company_id").notNull().default("sace"),
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
+  email: text("email"),
+  phone: text("phone"),
+  companyName: text("company_name"),
   source: text("source").notNull().default(""),
-  uploadedById: text("uploaded_by_id").notNull(),
+  status: text("status").notNull().default("New"),
+  value: numeric("value").notNull().default("0"),
+  assignedTo: text("assigned_to"),
+  notes: text("notes"),
+  createdBy: text("created_by").notNull().default(""),
+  uploadedById: text("uploaded_by_id").notNull().default(""),
   uploadedAt: text("uploaded_at").notNull(),
   visibility: text("visibility").notNull().default("public"),
   locked: boolean("locked").notNull().default(false),
   records: integer("records").notNull().default(0),
   tags: jsonb("tags").notNull().default([]),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
 });
 
 export const notifications = pgTable("notifications", {

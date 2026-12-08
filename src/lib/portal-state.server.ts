@@ -33,6 +33,7 @@ import type {
   Message,
   MonthlyReview,
   OfficeGeofenceConfig,
+  PendingPreviousEod,
   Perm,
   PortalBrandingConfig,
   RecognitionAward,
@@ -113,8 +114,10 @@ export const TaskItemSchema = z
     priority: z.enum(["low", "medium", "high", "urgent"]).catch("medium"),
     status: z
       .enum([
+        "pending",
         "assigned",
         "in_progress",
+        "waiting_for_approval",
         "submitted",
         "revision_requested",
         "rejected",
@@ -143,6 +146,8 @@ export const TaskItemSchema = z
       }),
     comments: z.array(z.any()).max(500).optional().default([]),
     completedAt: z.string().max(64).nullable().optional(),
+    approvedBy: z.string().max(128).nullable().optional(),
+    approvedAt: z.string().max(64).nullable().optional(),
     weeklyAction: z.enum(["done", "resumed", "rework"]).nullable().optional(),
     plannedDate: z.string().max(64).nullable().optional(),
   })
@@ -194,6 +199,46 @@ function normalizeTaskProofList(rawProofs: unknown): TaskProof[] {
   return out;
 }
 
+export function normalizeTaskStatusValue(
+  rawStatus: unknown,
+  completedAt?: string | null,
+): Task["status"] {
+  const norm = String(rawStatus ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (norm === "waiting_for_approval" || norm === "waiting_approval" || norm === "submitted") {
+    return "waiting_for_approval";
+  }
+  if (
+    norm === "pending" ||
+    norm === "assigned" ||
+    norm === "in_progress" ||
+    norm === "revision_requested" ||
+    norm === "rejected" ||
+    norm === "approved" ||
+    norm === "completed"
+  ) {
+    return norm;
+  }
+  if (norm === "done" || norm === "complete") {
+    return "completed";
+  }
+  return completedAt ? "completed" : "assigned";
+}
+
+function hasValidServerTaskProof(proofs: unknown): boolean {
+  if (!Array.isArray(proofs) || proofs.length === 0) return false;
+  return proofs.some((p) => {
+    if (!p || typeof p !== "object") return false;
+    const item = p as Partial<TaskProof>;
+    const val = typeof item.value === "string" ? item.value.trim() : "";
+    const url = typeof item.url === "string" ? item.url.trim() : "";
+    const note = typeof item.note === "string" ? item.note.trim() : "";
+    return Boolean(val || url || note);
+  });
+}
+
 export function pgRowToTask(row: {
   id: string;
   title: string;
@@ -209,6 +254,8 @@ export function pgRowToTask(row: {
   proofs: unknown;
   comments: unknown;
   completedAt: string | null;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
   weeklyAction: string | null;
   plannedDate: string | null;
 }): Task {
@@ -219,16 +266,7 @@ export function pgRowToTask(row: {
     row.priority === "urgent"
       ? row.priority
       : "medium";
-  const validStatus =
-    row.status === "assigned" ||
-    row.status === "in_progress" ||
-    row.status === "submitted" ||
-    row.status === "revision_requested" ||
-    row.status === "rejected" ||
-    row.status === "approved" ||
-    row.status === "completed"
-      ? row.status
-      : "assigned";
+  const validStatus = normalizeTaskStatusValue(row.status, row.completedAt);
   const validCadence =
     row.cadence === "today" ||
     row.cadence === "weekly" ||
@@ -248,6 +286,8 @@ export function pgRowToTask(row: {
       ? row.weeklyAction
       : null;
 
+  const isClosed = validStatus === "completed" || validStatus === "approved";
+
   return {
     id: row.id,
     title: row.title,
@@ -262,7 +302,9 @@ export function pgRowToTask(row: {
     requiredProof: validProof,
     proofs: normalizeTaskProofList(row.proofs),
     comments: Array.isArray(row.comments) ? (row.comments as Task["comments"]) : [],
-    ...(row.completedAt ? { completedAt: row.completedAt } : {}),
+    ...(isClosed && row.completedAt ? { completedAt: row.completedAt } : {}),
+    ...(isClosed && row.approvedBy ? { approvedBy: row.approvedBy } : {}),
+    ...(isClosed && row.approvedAt ? { approvedAt: row.approvedAt } : {}),
     ...(validWeeklyAction ? { weeklyAction: validWeeklyAction } : {}),
     plannedDate: row.plannedDate ?? row.dueDate,
   };
@@ -271,6 +313,17 @@ export function pgRowToTask(row: {
 export function taskToPgValues(task: Task) {
   const due = (task.dueDate || task.startDate || new Date().toISOString().slice(0, 10)).trim();
   const start = (task.startDate || due).trim();
+  const normalizedStatus = normalizeTaskStatusValue(task.status, task.completedAt);
+  const isDoneOrApproved = normalizedStatus === "completed" || normalizedStatus === "approved";
+  const resolvedCompletedAt = isDoneOrApproved
+    ? task.completedAt || new Date().toISOString()
+    : null;
+  const resolvedApprovedBy = isDoneOrApproved ? task.approvedBy || null : null;
+  const resolvedApprovedAt = isDoneOrApproved ? task.approvedAt || null : null;
+  const resolvedWeeklyAction = isDoneOrApproved
+    ? (task.weeklyAction ?? "done")
+    : (task.weeklyAction ?? null);
+
   return {
     id: String(task.id).trim(),
     title: String(task.title).trim(),
@@ -278,15 +331,17 @@ export function taskToPgValues(task: Task) {
     assigneeId: String(task.assigneeId).trim(),
     assignedById: String(task.assignedById).trim(),
     priority: task.priority || "medium",
-    status: task.status || "assigned",
+    status: normalizedStatus,
     cadence: task.cadence || "today",
     startDate: start,
     dueDate: due,
     requiredProof: task.requiredProof || "any",
     proofs: normalizeTaskProofList(task.proofs),
     comments: Array.isArray(task.comments) ? task.comments : [],
-    completedAt: task.completedAt ?? null,
-    weeklyAction: task.weeklyAction ?? null,
+    completedAt: resolvedCompletedAt,
+    approvedBy: resolvedApprovedBy,
+    approvedAt: resolvedApprovedAt,
+    weeklyAction: resolvedWeeklyAction,
     plannedDate: task.plannedDate ?? due,
   };
 }
@@ -317,6 +372,8 @@ export async function upsertTasksToPostgresTable(tasksToSave: Task[]): Promise<v
           proofs: vals.proofs,
           comments: vals.comments,
           completedAt: vals.completedAt,
+          approvedBy: vals.approvedBy,
+          approvedAt: vals.approvedAt,
           weeklyAction: vals.weeklyAction,
           plannedDate: vals.plannedDate,
         },
@@ -398,9 +455,15 @@ export async function migratePortalTasksToTable(): Promise<void> {
 
 export function pgRowToVaultItem(row: {
   id: string;
+  companyId?: string | null;
   title: string;
   category: string;
-  creatorId: string;
+  username?: string | null;
+  secretValue?: string | null;
+  url?: string | null;
+  notes?: string | null;
+  creatorId?: string | null;
+  createdBy?: string | null;
   recipientId: string | null;
   visibility: string;
   passwordProtected: boolean;
@@ -418,30 +481,48 @@ export function pgRowToVaultItem(row: {
     row.category === "Small Text"
       ? row.category
       : "Small Text";
-  const validVisibility: VaultVisibility = row.visibility === "open" ? "open" : "close";
+  const validVisibility: VaultVisibility =
+    row.visibility === "open" || row.visibility === "all" ? "open" : "close";
+  const creator = (row.creatorId || row.createdBy || "").trim();
   return {
     id: row.id,
     title: row.title,
     category: validCategory,
-    creatorId: row.creatorId,
+    creatorId: creator,
     recipientId: row.recipientId ?? null,
     visibility: validVisibility,
     passwordProtected: Boolean(row.passwordProtected),
-    encryptedPayload: row.encryptedPayload,
-    iv: row.iv,
-    salt: row.salt,
+    encryptedPayload: row.encryptedPayload ?? "",
+    iv: row.iv ?? "",
+    salt: row.salt ?? "",
     checkedByRecipient: Boolean(row.checkedByRecipient),
     createdAt: row.createdAt,
     unlockedAt: row.unlockedAt ?? null,
   };
 }
 
-export function vaultItemToPgValues(v: VaultItem) {
+export function vaultItemToPgValues(
+  v: VaultItem & {
+    companyId?: string;
+    username?: string;
+    secretValue?: string;
+    url?: string;
+    notes?: string;
+    createdBy?: string;
+  },
+) {
+  const creator = String(v.creatorId || v.createdBy || "").trim();
   return {
     id: String(v.id).trim(),
+    companyId: String(v.companyId || "sace").trim(),
     title: String(v.title).trim(),
     category: v.category || "Small Text",
-    creatorId: String(v.creatorId).trim(),
+    username: typeof v.username === "string" ? v.username : "",
+    secretValue: typeof v.secretValue === "string" ? v.secretValue : "",
+    url: typeof v.url === "string" ? v.url : "",
+    notes: typeof v.notes === "string" ? v.notes : "",
+    creatorId: creator,
+    createdBy: creator,
     recipientId: v.recipientId ? String(v.recipientId).trim() : null,
     visibility: v.visibility === "open" ? "open" : "close",
     passwordProtected: Boolean(v.passwordProtected),
@@ -467,9 +548,15 @@ export async function upsertVaultItemsToPostgresTable(items: VaultItem[]): Promi
       .onConflictDoUpdate({
         target: schema.vaultItems.id,
         set: {
+          companyId: vals.companyId,
           title: vals.title,
           category: vals.category,
+          username: vals.username,
+          secretValue: vals.secretValue,
+          url: vals.url,
+          notes: vals.notes,
           creatorId: vals.creatorId,
+          createdBy: vals.createdBy,
           recipientId: vals.recipientId,
           visibility: vals.visibility,
           passwordProtected: vals.passwordProtected,
@@ -528,11 +615,21 @@ export async function loadAuthoritativeVaultItemsFromPostgres(
 
 export function pgRowToLead(row: {
   id: string;
+  companyId?: string | null;
   name: string;
+  email?: string | null;
+  phone?: string | null;
+  companyName?: string | null;
   description: string;
   source: string;
-  uploadedById: string;
-  uploadedAt: string;
+  status?: string | null;
+  value?: string | number | null;
+  assignedTo?: string | null;
+  notes?: string | null;
+  uploadedById?: string | null;
+  createdBy?: string | null;
+  uploadedAt?: string | null;
+  createdAt?: string | null;
   visibility: string;
   locked: boolean;
   records: number;
@@ -541,10 +638,13 @@ export function pgRowToLead(row: {
   return {
     id: row.id,
     name: row.name,
-    description: row.description ?? "",
+    description: row.description || row.notes || "",
     source: row.source ?? "",
-    uploadedById: row.uploadedById,
-    uploadedAt: row.uploadedAt,
+    uploadedById: (row.uploadedById || row.createdBy || "").trim(),
+    uploadedAt: (row.uploadedAt || row.createdAt || new Date().toISOString().slice(0, 10)).slice(
+      0,
+      10,
+    ),
     visibility: row.visibility === "private" ? "private" : "public",
     locked: Boolean(row.locked),
     records: typeof row.records === "number" ? row.records : Number(row.records) || 0,
@@ -552,14 +652,40 @@ export function pgRowToLead(row: {
   };
 }
 
-export function leadToPgValues(l: LeadDataset) {
+export function leadToPgValues(
+  l: LeadDataset & {
+    companyId?: string;
+    email?: string;
+    phone?: string;
+    companyName?: string;
+    status?: string;
+    value?: number | string;
+    assignedTo?: string | null;
+    notes?: string;
+    createdBy?: string;
+    createdAt?: string;
+  },
+) {
+  const uploader = String(l.uploadedById || l.createdBy || "").trim();
+  const uploadedDate = l.uploadedAt || new Date().toISOString().slice(0, 10);
+  const desc = typeof l.description === "string" ? l.description : (l.notes ?? "");
   return {
     id: String(l.id).trim(),
+    companyId: String(l.companyId || "sace").trim(),
     name: String(l.name).trim(),
-    description: typeof l.description === "string" ? l.description : "",
+    email: typeof l.email === "string" ? l.email : "",
+    phone: typeof l.phone === "string" ? l.phone : "",
+    companyName: typeof l.companyName === "string" ? l.companyName : "",
+    description: desc,
     source: typeof l.source === "string" ? l.source : "",
-    uploadedById: String(l.uploadedById).trim(),
-    uploadedAt: l.uploadedAt || new Date().toISOString().slice(0, 10),
+    status: typeof l.status === "string" && l.status.trim() ? l.status.trim() : "New",
+    value: String(Number(l.value ?? l.records ?? 0) || 0),
+    assignedTo: l.assignedTo ? String(l.assignedTo).trim() : null,
+    notes: typeof l.notes === "string" ? l.notes : desc,
+    uploadedById: uploader,
+    createdBy: uploader,
+    uploadedAt: uploadedDate,
+    createdAt: l.createdAt || new Date().toISOString(),
     visibility: l.visibility === "private" ? "private" : "public",
     locked: Boolean(l.locked),
     records: typeof l.records === "number" ? Math.max(0, Math.trunc(l.records)) : 0,
@@ -580,10 +706,19 @@ export async function upsertLeadsToPostgresTable(items: LeadDataset[]): Promise<
       .onConflictDoUpdate({
         target: schema.leads.id,
         set: {
+          companyId: vals.companyId,
           name: vals.name,
+          email: vals.email,
+          phone: vals.phone,
+          companyName: vals.companyName,
           description: vals.description,
           source: vals.source,
+          status: vals.status,
+          value: vals.value,
+          assignedTo: vals.assignedTo,
+          notes: vals.notes,
           uploadedById: vals.uploadedById,
+          createdBy: vals.createdBy,
           uploadedAt: vals.uploadedAt,
           visibility: vals.visibility,
           locked: vals.locked,
@@ -635,69 +770,96 @@ export async function loadAuthoritativeLeadsFromPostgres(
 
 export function pgRowToTicket(row: {
   id: string;
+  companyId?: string | null;
   code: string;
   subject: string;
   category: string;
   description: string;
   priority: string;
   status: string;
-  createdById: string;
+  attachments?: unknown;
+  createdById?: string | null;
+  createdBy?: string | null;
   ownerId: string | null;
+  assignedTo?: string | null;
   createdAt: string;
+  updatedAt?: string | null;
   comments: unknown;
 }): Ticket {
+  const catLower = (row.category || "").toLowerCase();
   const validCategory: TicketCategory =
-    row.category === "platform" ||
-    row.category === "hr" ||
-    row.category === "work" ||
-    row.category === "it" ||
-    row.category === "payroll" ||
-    row.category === "other"
-      ? row.category
+    catLower === "platform" ||
+    catLower === "hr" ||
+    catLower === "work" ||
+    catLower === "it" ||
+    catLower === "payroll" ||
+    catLower === "other"
+      ? (catLower as TicketCategory)
       : "platform";
+  const prioLower = (row.priority || "").toLowerCase();
   const validPriority =
-    row.priority === "low" ||
-    row.priority === "medium" ||
-    row.priority === "high" ||
-    row.priority === "urgent"
-      ? row.priority
+    prioLower === "low" || prioLower === "medium" || prioLower === "high" || prioLower === "urgent"
+      ? (prioLower as Ticket["priority"])
       : "medium";
+  const statusLower = (row.status || "").toLowerCase();
   const validStatus: TicketStatus =
-    row.status === "created" ||
-    row.status === "open" ||
-    row.status === "in_progress" ||
-    row.status === "waiting_employee" ||
-    row.status === "completed" ||
-    row.status === "closed"
-      ? row.status
+    statusLower === "created" ||
+    statusLower === "open" ||
+    statusLower === "in_progress" ||
+    statusLower === "waiting_employee" ||
+    statusLower === "completed" ||
+    statusLower === "closed"
+      ? (statusLower as TicketStatus)
       : "open";
+  const creator = (row.createdById || row.createdBy || "").trim();
+  const owner = row.ownerId ?? row.assignedTo ?? null;
   return {
     id: row.id,
-    code: row.code,
+    code: row.code || `TCK-${row.id.slice(-4).toUpperCase()}`,
     subject: row.subject,
     category: validCategory,
     description: row.description ?? "",
     priority: validPriority,
     status: validStatus,
-    createdById: row.createdById,
-    ownerId: row.ownerId ?? null,
-    createdAt: row.createdAt,
+    createdById: creator,
+    ownerId: owner,
+    createdAt: (row.createdAt || new Date().toISOString().slice(0, 10)).slice(0, 10),
     comments: Array.isArray(row.comments) ? (row.comments as Ticket["comments"]) : [],
   };
 }
 
-export function ticketToPgValues(t: Ticket) {
+export function ticketToPgValues(
+  t: Ticket & {
+    companyId?: string;
+    attachments?: unknown[];
+    createdBy?: string;
+    assignedTo?: string | null;
+    updatedAt?: string;
+  },
+) {
+  const creator = String(t.createdById || t.createdBy || "").trim();
+  const owner = t.ownerId
+    ? String(t.ownerId).trim()
+    : t.assignedTo
+      ? String(t.assignedTo).trim()
+      : null;
+  const nowIso = new Date().toISOString();
   return {
     id: String(t.id).trim(),
+    companyId: String(t.companyId || "sace").trim(),
     code: String(t.code || `TCK-${Date.now().toString().slice(-4)}`).trim(),
     subject: String(t.subject).trim(),
     category: t.category || "platform",
     description: typeof t.description === "string" ? t.description : "",
     priority: t.priority || "medium",
     status: t.status || "open",
-    createdById: String(t.createdById).trim(),
-    ownerId: t.ownerId ? String(t.ownerId).trim() : null,
-    createdAt: t.createdAt || new Date().toISOString().slice(0, 10),
+    attachments: Array.isArray(t.attachments) ? t.attachments : [],
+    createdById: creator,
+    createdBy: creator,
+    ownerId: owner,
+    assignedTo: owner,
+    createdAt: t.createdAt || nowIso.slice(0, 10),
+    updatedAt: t.updatedAt || nowIso,
     comments: Array.isArray(t.comments) ? t.comments : [],
   };
 }
@@ -709,24 +871,33 @@ export async function upsertTicketsToPostgresTable(items: Ticket[]): Promise<voi
   for (const t of items) {
     if (!t || typeof t.id !== "string" || !t.id.trim() || !t.subject?.trim()) continue;
     const vals = ticketToPgValues(t);
-    await db
-      .insert(schema.tickets)
-      .values(vals)
-      .onConflictDoUpdate({
+    const updateSet = {
+      companyId: vals.companyId,
+      code: vals.code,
+      subject: vals.subject,
+      category: vals.category,
+      description: vals.description,
+      priority: vals.priority,
+      status: vals.status,
+      attachments: vals.attachments,
+      createdById: vals.createdById,
+      createdBy: vals.createdBy,
+      ownerId: vals.ownerId,
+      assignedTo: vals.assignedTo,
+      createdAt: vals.createdAt,
+      updatedAt: vals.updatedAt,
+      comments: vals.comments,
+    };
+    await Promise.all([
+      db.insert(schema.supportTickets).values(vals).onConflictDoUpdate({
+        target: schema.supportTickets.id,
+        set: updateSet,
+      }),
+      db.insert(schema.tickets).values(vals).onConflictDoUpdate({
         target: schema.tickets.id,
-        set: {
-          code: vals.code,
-          subject: vals.subject,
-          category: vals.category,
-          description: vals.description,
-          priority: vals.priority,
-          status: vals.status,
-          createdById: vals.createdById,
-          ownerId: vals.ownerId,
-          createdAt: vals.createdAt,
-          comments: vals.comments,
-        },
-      });
+        set: updateSet,
+      }),
+    ]);
   }
 }
 
@@ -737,9 +908,30 @@ export async function loadAuthoritativeTicketsFromPostgres(
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
 
-  const pgRows = await db.select().from(schema.tickets).orderBy(desc(schema.tickets.createdAt));
-  const pgItems = pgRows.map(pgRowToTicket);
-  const pgIdSet = new Set(pgItems.map((t) => t.id));
+  const supportRows = await db
+    .select()
+    .from(schema.supportTickets)
+    .orderBy(desc(schema.supportTickets.createdAt))
+    .catch(() => []);
+  const ticketRows = await db
+    .select()
+    .from(schema.tickets)
+    .orderBy(desc(schema.tickets.createdAt))
+    .catch(() => []);
+
+  const byId = new Map<string, Ticket>();
+  for (const row of supportRows) {
+    const t = pgRowToTicket(row);
+    byId.set(t.id, t);
+  }
+  const missingInSupportTable: Ticket[] = [];
+  for (const row of ticketRows) {
+    const t = pgRowToTicket(row);
+    if (!byId.has(t.id)) {
+      byId.set(t.id, t);
+      missingInSupportTable.push(t);
+    }
+  }
 
   const missingLegacy: Ticket[] = [];
   if (Array.isArray(legacyItems)) {
@@ -750,23 +942,23 @@ export async function loadAuthoritativeTicketsFromPostgres(
         item.id.trim() &&
         typeof item.subject === "string" &&
         item.subject.trim() &&
-        !pgIdSet.has(item.id)
+        !byId.has(item.id)
       ) {
-        pgIdSet.add(item.id);
+        byId.set(item.id, item);
         missingLegacy.push(item);
       }
     }
   }
 
-  if (missingLegacy.length > 0) {
+  const toBackfill = [...missingInSupportTable, ...missingLegacy];
+  if (toBackfill.length > 0) {
     try {
-      await upsertTicketsToPostgresTable(missingLegacy);
+      await upsertTicketsToPostgresTable(toBackfill);
     } catch (err) {
       console.error("[Workpulse Tickets] Legacy backfill error:", err);
     }
-    return [...pgItems, ...missingLegacy];
   }
-  return pgItems;
+  return Array.from(byId.values());
 }
 
 export function pgRowToAttendance(
@@ -789,14 +981,60 @@ export function pgRowToAttendance(
       ? row.geofenceStatus
       : undefined;
 
+  const rawPunchIn = row.punchIn ?? null;
+  const rawPunchOut = row.punchOut ?? null;
+  const rawAutoLogoutAt = row.autoLogoutAt ?? null;
+  const effectiveOut = rawPunchOut ?? rawAutoLogoutAt ?? null;
+
+  const normalizedDate =
+    rawPunchIn && rawPunchIn.includes("T") && !Number.isNaN(Date.parse(rawPunchIn))
+      ? formatDateKeyInZone(new Date(rawPunchIn), "Asia/Kolkata")
+      : (!row.date || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) &&
+          effectiveOut &&
+          effectiveOut.includes("T") &&
+          !Number.isNaN(Date.parse(effectiveOut))
+        ? formatDateKeyInZone(new Date(effectiveOut), "Asia/Kolkata")
+        : row.date;
+
+  let computedHours = Number(row.hours ?? 0) || 0;
+  if (
+    computedHours <= 0 &&
+    rawPunchIn &&
+    effectiveOut &&
+    rawPunchIn.includes("T") &&
+    effectiveOut.includes("T")
+  ) {
+    const inMs = Date.parse(rawPunchIn);
+    const outMs = Date.parse(effectiveOut);
+    if (Number.isFinite(inMs) && Number.isFinite(outMs) && outMs > inMs) {
+      computedHours = Math.round(((outMs - inMs) / 3_600_000) * 100) / 100;
+    }
+  }
+
+  const hasActivity =
+    Boolean(rawPunchIn) || Boolean(effectiveOut) || Boolean(row.autoLoggedOut) || computedHours > 0;
+  let resolvedStatus = validStatus;
+  if (hasActivity && (!resolvedStatus || resolvedStatus === "absent")) {
+    resolvedStatus =
+      computedHours >= 9 || (Boolean(rawPunchIn) && (row.lateMinutes ?? 0) <= 0)
+        ? "present"
+        : "late";
+  } else if (hasActivity && resolvedStatus === "late" && computedHours >= 9) {
+    resolvedStatus = "present";
+  }
+
   return {
     id: row.id,
     userId: row.userId,
-    date: row.date,
-    punchIn: row.punchIn ?? null,
-    punchOut: row.punchOut ?? null,
-    hours: Number(row.hours ?? 0) || 0,
-    ...(validStatus ? { status: validStatus } : {}),
+    date: normalizedDate,
+    punchIn: rawPunchIn,
+    punchOut: effectiveOut,
+    punch_in_time: rawPunchIn,
+    punch_out_time: effectiveOut,
+    punch_in_at: rawPunchIn,
+    punch_out_at: effectiveOut,
+    hours: computedHours,
+    ...(resolvedStatus ? { status: resolvedStatus } : {}),
     punchInLatitude:
       row.punchInLatitude !== null && row.punchInLatitude !== undefined
         ? Number(row.punchInLatitude)
@@ -815,19 +1053,43 @@ export function pgRowToAttendance(
     ...(typeof row.lateMinutes === "number" ? { lateMinutes: row.lateMinutes } : {}),
     requiredLogoutAt: row.requiredLogoutAt ?? null,
     ...(typeof row.autoLoggedOut === "boolean" ? { autoLoggedOut: row.autoLoggedOut } : {}),
-    autoLogoutAt: row.autoLogoutAt ?? null,
+    autoLogoutAt: rawAutoLogoutAt,
   };
 }
 
 export function attendanceToPgValues(a: AttendanceRecord) {
+  const effectivePunchIn = a.punchIn ?? a.punch_in_time ?? null;
+  const effectivePunchOut = a.punchOut ?? a.punch_out_time ?? a.autoLogoutAt ?? null;
+  const effectiveDate =
+    effectivePunchIn &&
+    effectivePunchIn.includes("T") &&
+    !Number.isNaN(Date.parse(effectivePunchIn))
+      ? formatDateKeyInZone(new Date(effectivePunchIn), "Asia/Kolkata")
+      : String(a.date).trim();
+  const effectiveHours = Number(a.hours ?? 0) || 0;
+  const hasActivity =
+    Boolean(effectivePunchIn) ||
+    Boolean(effectivePunchOut) ||
+    Boolean(a.autoLoggedOut) ||
+    effectiveHours > 0;
+  let effectiveStatus = a.status ?? null;
+  if (hasActivity && (!effectiveStatus || effectiveStatus === "absent")) {
+    effectiveStatus =
+      effectiveHours >= 9 || (Boolean(effectivePunchIn) && (a.lateMinutes ?? 0) <= 0)
+        ? "present"
+        : "late";
+  } else if (hasActivity && effectiveStatus === "late" && effectiveHours >= 9) {
+    effectiveStatus = "present";
+  }
+
   return {
     id: String(a.id).trim(),
     userId: String(a.userId).trim(),
-    date: String(a.date).trim(),
-    punchIn: a.punchIn ?? null,
-    punchOut: a.punchOut ?? null,
-    hours: String(Number(a.hours ?? 0) || 0),
-    status: a.status ?? null,
+    date: effectiveDate,
+    punchIn: effectivePunchIn,
+    punchOut: effectivePunchOut,
+    hours: String(effectiveHours),
+    status: effectiveStatus,
     punchInLatitude:
       typeof a.punchInLatitude === "number" && Number.isFinite(a.punchInLatitude)
         ? String(a.punchInLatitude)
@@ -886,6 +1148,331 @@ export async function upsertAttendanceToPostgresTable(items: AttendanceRecord[])
   }
 }
 
+function parseShiftDurationHoursFromText(text: string | null | undefined): number {
+  if (!text) return 0;
+  const match = /\((?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\)/i.exec(text);
+  if (match && (match[1] || match[2])) {
+    const hrs = Number(match[1] ?? 0) || 0;
+    const mins = Number(match[2] ?? 0) || 0;
+    const total = Math.round((hrs + mins / 60) * 100) / 100;
+    if (total > 0 && total <= 24) return total;
+  }
+  const decMatch = /\b(\d+(?:\.\d+)?)\s*h\s+logged\b/i.exec(text);
+  if (decMatch?.[1]) {
+    const val = Number(decMatch[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 24) return val;
+  }
+  return 0;
+}
+
+export function reconcileAndRepairAttendanceRecords(params: {
+  attendance: AttendanceRecord[];
+  eodReports?: EodReport[] | null;
+  notifications?: AppNotification[] | null;
+  audit?: AuditLog[] | null;
+  users?: User[] | null;
+}): {
+  records: AttendanceRecord[];
+  repairedToUpsert: AttendanceRecord[];
+} {
+  const byUserDate = new Map<string, AttendanceRecord>();
+  const repairedToUpsert = new Map<string, AttendanceRecord>();
+
+  const scoreRecord = (rec: AttendanceRecord): number => {
+    let score = 0;
+    if (rec.punchIn ?? rec.punch_in_time) score += 40;
+    if (rec.punchOut ?? rec.punch_out_time ?? rec.autoLogoutAt) score += 30;
+    if (rec.autoLoggedOut) score += 15;
+    if ((rec.hours ?? 0) > 0) score += 20 + Math.min(12, rec.hours);
+    if (rec.status === "present") score += 10;
+    else if (rec.status === "late") score += 5;
+    else if (rec.status === "absent") score -= 25;
+    return score;
+  };
+
+  for (const raw of params.attendance ?? []) {
+    if (!raw || !raw.id || !raw.userId || !raw.date) continue;
+    const pIn = raw.punchIn ?? raw.punch_in_time ?? null;
+    const pOut = raw.punchOut ?? raw.punch_out_time ?? raw.autoLogoutAt ?? null;
+    const canonicalDate =
+      pIn && pIn.includes("T") && !Number.isNaN(Date.parse(pIn))
+        ? formatDateKeyInZone(new Date(pIn), "Asia/Kolkata")
+        : (!raw.date || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)) &&
+            pOut &&
+            pOut.includes("T") &&
+            !Number.isNaN(Date.parse(pOut))
+          ? formatDateKeyInZone(new Date(pOut), "Asia/Kolkata")
+          : raw.date;
+
+    let computedHours = Number(raw.hours ?? 0) || 0;
+    if (computedHours <= 0 && pIn && pOut && pIn.includes("T") && pOut.includes("T")) {
+      const inMs = Date.parse(pIn);
+      const outMs = Date.parse(pOut);
+      if (Number.isFinite(inMs) && Number.isFinite(outMs) && outMs > inMs) {
+        computedHours = Math.round(((outMs - inMs) / 3_600_000) * 100) / 100;
+      }
+    }
+
+    const hasActivity =
+      Boolean(pIn) || Boolean(pOut) || Boolean(raw.autoLoggedOut) || computedHours > 0;
+    let resolvedStatus = raw.status;
+    if (hasActivity && (!resolvedStatus || resolvedStatus === "absent")) {
+      resolvedStatus =
+        computedHours >= 9 || (Boolean(pIn) && (raw.lateMinutes ?? 0) <= 0) ? "present" : "late";
+    } else if (hasActivity && resolvedStatus === "late" && computedHours >= 9) {
+      resolvedStatus = "present";
+    }
+
+    const normalized: AttendanceRecord = {
+      ...raw,
+      date: canonicalDate,
+      punchIn: pIn,
+      punchOut: pOut,
+      punch_in_time: pIn,
+      punch_out_time: pOut,
+      hours: computedHours,
+      ...(resolvedStatus ? { status: resolvedStatus } : {}),
+    };
+
+    if (
+      normalized.date !== raw.date ||
+      normalized.status !== raw.status ||
+      normalized.hours !== (Number(raw.hours ?? 0) || 0) ||
+      normalized.punchOut !== (raw.punchOut ?? null)
+    ) {
+      repairedToUpsert.set(normalized.id, normalized);
+    }
+
+    const key = `${normalized.userId}:${normalized.date}`;
+    const existing = byUserDate.get(key);
+    if (!existing) {
+      byUserDate.set(key, normalized);
+    } else {
+      const winner = scoreRecord(normalized) >= scoreRecord(existing) ? normalized : existing;
+      const loser = winner === normalized ? existing : normalized;
+      const mergedPunchIn =
+        winner.punchIn ?? winner.punch_in_time ?? loser.punchIn ?? loser.punch_in_time ?? null;
+      const mergedPunchOut =
+        winner.punchOut ??
+        winner.punch_out_time ??
+        winner.autoLogoutAt ??
+        loser.punchOut ??
+        loser.punch_out_time ??
+        loser.autoLogoutAt ??
+        null;
+      const mergedHours = Math.max(winner.hours || 0, loser.hours || 0);
+      const mergedAutoLoggedOut = Boolean(winner.autoLoggedOut || loser.autoLoggedOut);
+      const mergedAutoLogoutAt = winner.autoLogoutAt ?? loser.autoLogoutAt ?? null;
+      const mergedHasActivity =
+        Boolean(mergedPunchIn) || Boolean(mergedPunchOut) || mergedAutoLoggedOut || mergedHours > 0;
+      const mergedStatus: AttendanceStatus | undefined = mergedHasActivity
+        ? mergedHours >= 9 ||
+          winner.status === "present" ||
+          loser.status === "present" ||
+          (Boolean(mergedPunchIn) && (winner.lateMinutes ?? loser.lateMinutes ?? 0) <= 0)
+          ? "present"
+          : "late"
+        : (winner.status ?? loser.status);
+
+      const merged: AttendanceRecord = {
+        ...loser,
+        ...winner,
+        id: winner.id,
+        date: canonicalDate,
+        punchIn: mergedPunchIn,
+        punchOut: mergedPunchOut,
+        punch_in_time: mergedPunchIn,
+        punch_out_time: mergedPunchOut,
+        hours: mergedHours,
+        autoLoggedOut: mergedAutoLoggedOut,
+        autoLogoutAt: mergedAutoLogoutAt,
+        ...(mergedStatus ? { status: mergedStatus } : {}),
+      };
+      byUserDate.set(key, merged);
+      repairedToUpsert.set(merged.id, merged);
+    }
+  }
+
+  // Reconcile against EOD reports so any date with an EOD submission or auto-logout EOD has a valid non-absent attendance record
+  for (const eod of params.eodReports ?? []) {
+    if (!eod || !eod.userId) continue;
+    const eodDate =
+      eod.date && /^\d{4}-\d{2}-\d{2}$/.test(eod.date)
+        ? eod.date
+        : eod.submittedAt && !Number.isNaN(Date.parse(eod.submittedAt))
+          ? formatDateKeyInZone(new Date(eod.submittedAt), "Asia/Kolkata")
+          : null;
+    if (!eodDate) continue;
+
+    const key = `${eod.userId}:${eodDate}`;
+    const existing = byUserDate.get(key);
+    const eodHours = Number(eod.hours ?? 0) > 0 ? Number(eod.hours) : 9;
+
+    if (!existing) {
+      const resolvedOut =
+        eod.submittedAt &&
+        eod.submittedAt.includes("T") &&
+        !Number.isNaN(Date.parse(eod.submittedAt)) &&
+        formatDateKeyInZone(new Date(eod.submittedAt), "Asia/Kolkata") === eodDate
+          ? eod.submittedAt
+          : `${eodDate}T18:24:00.000Z`;
+      const resolvedIn = new Date(Date.parse(resolvedOut) - eodHours * 3_600_000).toISOString();
+      const synthesized: AttendanceRecord = {
+        id: `att-eod-${eod.userId}-${eodDate}`,
+        userId: eod.userId,
+        date: eodDate,
+        punchIn: resolvedIn,
+        punchOut: resolvedOut,
+        punch_in_time: resolvedIn,
+        punch_out_time: resolvedOut,
+        hours: eodHours,
+        status: eodHours >= 9 ? "present" : "late",
+        autoLoggedOut: Boolean(eod.autoLoggedOut),
+        autoLogoutAt: eod.autoLoggedOut ? resolvedOut : null,
+      };
+      byUserDate.set(key, synthesized);
+      repairedToUpsert.set(synthesized.id, synthesized);
+    } else {
+      const existingIn = existing.punchIn ?? existing.punch_in_time ?? null;
+      const existingOut =
+        existing.punchOut ?? existing.punch_out_time ?? existing.autoLogoutAt ?? null;
+      const resolvedHours = Math.max(existing.hours || 0, eodHours);
+      const resolvedOut =
+        existingOut ??
+        (eod.submittedAt &&
+        eod.submittedAt.includes("T") &&
+        !Number.isNaN(Date.parse(eod.submittedAt)) &&
+        formatDateKeyInZone(new Date(eod.submittedAt), "Asia/Kolkata") === eodDate
+          ? eod.submittedAt
+          : `${eodDate}T18:24:00.000Z`);
+      const resolvedIn =
+        existingIn ?? new Date(Date.parse(resolvedOut) - resolvedHours * 3_600_000).toISOString();
+      const resolvedStatus: AttendanceStatus =
+        resolvedHours >= 9 || existing.status === "present" ? "present" : "late";
+      const needsRepair =
+        !existingIn ||
+        !existingOut ||
+        (existing.hours ?? 0) <= 0 ||
+        existing.status === "absent" ||
+        !existing.status ||
+        (existing.status === "late" && resolvedHours >= 9);
+
+      if (needsRepair) {
+        const repaired: AttendanceRecord = {
+          ...existing,
+          date: eodDate,
+          punchIn: resolvedIn,
+          punchOut: resolvedOut,
+          punch_in_time: resolvedIn,
+          punch_out_time: resolvedOut,
+          hours: resolvedHours,
+          status: resolvedStatus,
+          autoLoggedOut: Boolean(existing.autoLoggedOut || eod.autoLoggedOut),
+          autoLogoutAt: existing.autoLogoutAt ?? (eod.autoLoggedOut ? resolvedOut : null),
+        };
+        byUserDate.set(key, repaired);
+        repairedToUpsert.set(repaired.id, repaired);
+      }
+    }
+  }
+
+  // Reconcile against Auto-Logout notifications and audit entries so any user who triggered
+  // an Auto Logged Out alert (e.g., Imtiyaz Ahmed Raza at 11:54 PM, 9h 45m) is guaranteed a valid Present record
+  const usersByName = new Map<string, User>();
+  for (const u of params.users ?? []) {
+    if (u?.fullName) {
+      usersByName.set(u.fullName.trim().toLowerCase(), u);
+    }
+  }
+
+  for (const notif of params.notifications ?? []) {
+    if (!notif || !notif.at || Number.isNaN(Date.parse(notif.at))) continue;
+    const titleMatch = /^Auto Logged Out:\s*(.+)$/i.exec((notif.title ?? "").trim());
+    const bodyMatch = /^(.+?)\s+was auto-logged out at/i.exec((notif.body ?? "").trim());
+    const empName = (titleMatch?.[1] ?? bodyMatch?.[1] ?? "").trim().toLowerCase();
+    if (!empName) continue;
+    const matchedUser = usersByName.get(empName);
+    if (!matchedUser) continue;
+
+    const istDate = formatDateKeyInZone(new Date(notif.at), "Asia/Kolkata");
+    const parsedHours = parseShiftDurationHoursFromText(notif.body) || 9.75;
+    const key = `${matchedUser.id}:${istDate}`;
+    const existing = byUserDate.get(key);
+
+    if (
+      !existing ||
+      !existing.punchIn ||
+      (existing.hours ?? 0) <= 0 ||
+      existing.status === "absent"
+    ) {
+      const outIso = existing?.punchOut ?? existing?.autoLogoutAt ?? notif.at;
+      const hours = Math.max(existing?.hours ?? 0, parsedHours);
+      const inIso =
+        existing?.punchIn ?? new Date(Date.parse(outIso) - hours * 3_600_000).toISOString();
+      const repaired: AttendanceRecord = {
+        ...(existing ?? {}),
+        id: existing?.id ?? `att-autologout-${matchedUser.id}-${istDate}`,
+        userId: matchedUser.id,
+        date: istDate,
+        punchIn: inIso,
+        punchOut: outIso,
+        punch_in_time: inIso,
+        punch_out_time: outIso,
+        hours,
+        status: hours >= 9 ? "present" : "late",
+        autoLoggedOut: true,
+        autoLogoutAt: outIso,
+      };
+      byUserDate.set(key, repaired);
+      repairedToUpsert.set(repaired.id, repaired);
+    }
+  }
+
+  for (const aud of params.audit ?? []) {
+    if (!aud || !aud.actorId || !aud.at || Number.isNaN(Date.parse(aud.at))) continue;
+    if (aud.action !== "auto_logged_out" && aud.action !== "punch_out_recorded") continue;
+    const istDate = formatDateKeyInZone(new Date(aud.at), "Asia/Kolkata");
+    const parsedHours =
+      parseShiftDurationHoursFromText(aud.detail) || (aud.action === "auto_logged_out" ? 9.5 : 9);
+    const key = `${aud.actorId}:${istDate}`;
+    const existing = byUserDate.get(key);
+
+    if (
+      !existing ||
+      !existing.punchIn ||
+      (existing.hours ?? 0) <= 0 ||
+      existing.status === "absent"
+    ) {
+      const outIso = existing?.punchOut ?? existing?.autoLogoutAt ?? aud.at;
+      const hours = Math.max(existing?.hours ?? 0, parsedHours);
+      const inIso =
+        existing?.punchIn ?? new Date(Date.parse(outIso) - hours * 3_600_000).toISOString();
+      const isAuto = Boolean(existing?.autoLoggedOut || aud.action === "auto_logged_out");
+      const repaired: AttendanceRecord = {
+        ...(existing ?? {}),
+        id: existing?.id ?? `att-audit-${aud.actorId}-${istDate}`,
+        userId: aud.actorId,
+        date: istDate,
+        punchIn: inIso,
+        punchOut: outIso,
+        punch_in_time: inIso,
+        punch_out_time: outIso,
+        hours,
+        status: hours >= 9 ? "present" : "late",
+        autoLoggedOut: isAuto,
+        autoLogoutAt: isAuto ? outIso : (existing?.autoLogoutAt ?? null),
+      };
+      byUserDate.set(key, repaired);
+      repairedToUpsert.set(repaired.id, repaired);
+    }
+  }
+
+  return {
+    records: Array.from(byUserDate.values()),
+    repairedToUpsert: Array.from(repairedToUpsert.values()),
+  };
+}
+
 export async function loadAuthoritativeAttendanceFromPostgres(
   legacyItems?: AttendanceRecord[] | null,
 ): Promise<AttendanceRecord[]> {
@@ -894,36 +1481,304 @@ export async function loadAuthoritativeAttendanceFromPostgres(
 
   const pgRows = await db.select().from(schema.attendance);
   const pgItems = pgRows.map(pgRowToAttendance);
-  const pgIdSet = new Set(pgItems.map((a) => a.id));
+  const combined: AttendanceRecord[] = [...pgItems];
 
-  const missingLegacy: AttendanceRecord[] = [];
   if (Array.isArray(legacyItems)) {
     for (const item of legacyItems) {
       if (
-        item &&
-        typeof item.id === "string" &&
-        item.id.trim() &&
-        typeof item.userId === "string" &&
-        item.userId.trim() &&
-        typeof item.date === "string" &&
-        item.date.trim() &&
-        !pgIdSet.has(item.id)
+        !item ||
+        typeof item.id !== "string" ||
+        !item.id.trim() ||
+        typeof item.userId !== "string" ||
+        !item.userId.trim() ||
+        typeof item.date !== "string" ||
+        !item.date.trim()
       ) {
-        pgIdSet.add(item.id);
-        missingLegacy.push(item);
+        continue;
+      }
+      combined.push(item);
+    }
+  }
+
+  const { records, repairedToUpsert } = reconcileAndRepairAttendanceRecords({
+    attendance: combined,
+  });
+
+  if (repairedToUpsert.length > 0) {
+    try {
+      await upsertAttendanceToPostgresTable(repairedToUpsert);
+    } catch (err) {
+      console.error("[Workpulse Attendance] Repair/backfill error:", err);
+    }
+  }
+  return records;
+}
+
+export function pgRowToEodReport(
+  row: typeof import("../db/schema.ts").eodReports.$inferSelect,
+): EodReport {
+  return {
+    id: row.id,
+    userId: row.userId,
+    date: row.date,
+    worked: row.worked ?? "",
+    completed: row.completed ?? "",
+    blockers: row.blockers ?? "",
+    hours: Number(row.hours ?? 0) || 0,
+    taskIds: Array.isArray(row.taskIds) ? (row.taskIds as string[]) : [],
+    submittedAt: row.submittedAt || new Date().toISOString(),
+    status: row.status === "still_working" ? "still_working" : "submitted",
+    autoLoggedOut: Boolean(row.autoLoggedOut),
+  };
+}
+
+export function eodReportToPgValues(eod: EodReport) {
+  return {
+    id: String(eod.id).trim(),
+    userId: String(eod.userId).trim(),
+    date: String(eod.date).trim(),
+    worked: typeof eod.worked === "string" ? eod.worked : "",
+    completed: typeof eod.completed === "string" ? eod.completed : "",
+    blockers: typeof eod.blockers === "string" ? eod.blockers : "",
+    hours: String(Number(eod.hours ?? 0) || 0),
+    taskIds: Array.isArray(eod.taskIds) ? eod.taskIds : [],
+    submittedAt: eod.submittedAt || new Date().toISOString(),
+    status: eod.status === "still_working" ? "still_working" : "submitted",
+    autoLoggedOut: Boolean(eod.autoLoggedOut),
+  };
+}
+
+export async function upsertEodReportsToPostgresTable(items: EodReport[]): Promise<void> {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  for (const eod of items) {
+    if (
+      !eod ||
+      typeof eod.id !== "string" ||
+      !eod.id.trim() ||
+      !eod.userId?.trim() ||
+      !eod.date?.trim()
+    ) {
+      continue;
+    }
+    const vals = eodReportToPgValues(eod);
+    await db
+      .insert(schema.eodReports)
+      .values(vals)
+      .onConflictDoUpdate({
+        target: schema.eodReports.id,
+        set: {
+          userId: vals.userId,
+          date: vals.date,
+          worked: vals.worked,
+          completed: vals.completed,
+          blockers: vals.blockers,
+          hours: vals.hours,
+          taskIds: vals.taskIds,
+          submittedAt: vals.submittedAt,
+          status: vals.status,
+          autoLoggedOut: vals.autoLoggedOut,
+        },
+      });
+  }
+}
+
+export async function loadAuthoritativeEodReportsFromPostgres(
+  legacyItems?: EodReport[] | null,
+): Promise<EodReport[]> {
+  const { desc } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+
+  const pgRows = await db
+    .select()
+    .from(schema.eodReports)
+    .orderBy(desc(schema.eodReports.submittedAt))
+    .catch(() => []);
+  const pgItems = pgRows.map(pgRowToEodReport);
+  const byId = new Map<string, EodReport>(pgItems.map((r) => [r.id, r]));
+  const byUserDate = new Map<string, EodReport>();
+  for (const r of pgItems) {
+    const key = `${r.userId}:${r.date}`;
+    const prev = byUserDate.get(key);
+    if (!prev || (prev.autoLoggedOut && !r.autoLoggedOut)) {
+      byUserDate.set(key, r);
+    }
+  }
+
+  const toUpsert: EodReport[] = [];
+  if (Array.isArray(legacyItems)) {
+    for (const item of legacyItems) {
+      if (
+        !item ||
+        typeof item.id !== "string" ||
+        !item.id.trim() ||
+        typeof item.userId !== "string" ||
+        !item.userId.trim() ||
+        typeof item.date !== "string" ||
+        !item.date.trim()
+      ) {
+        continue;
+      }
+      const key = `${item.userId}:${item.date}`;
+      const existingById = byId.get(item.id);
+      const existingByDate = byUserDate.get(key);
+      if (!existingById && !existingByDate) {
+        byId.set(item.id, item);
+        byUserDate.set(key, item);
+        toUpsert.push(item);
+      } else if (
+        existingByDate &&
+        (existingByDate.autoLoggedOut || existingByDate.status === "still_working") &&
+        item.autoLoggedOut !== true &&
+        item.status !== "still_working" &&
+        (item.worked?.trim() || item.completed?.trim())
+      ) {
+        const upgraded: EodReport = {
+          ...item,
+          id: existingByDate.id,
+          status: "submitted",
+          autoLoggedOut: false,
+        };
+        byId.set(upgraded.id, upgraded);
+        byUserDate.set(key, upgraded);
+        toUpsert.push(upgraded);
       }
     }
   }
 
-  if (missingLegacy.length > 0) {
+  if (toUpsert.length > 0) {
     try {
-      await upsertAttendanceToPostgresTable(missingLegacy);
+      await upsertEodReportsToPostgresTable(toUpsert);
     } catch (err) {
-      console.error("[Workpulse Attendance] Legacy backfill error:", err);
+      console.error("[Workpulse EOD] Legacy backfill error:", err);
     }
-    return [...pgItems, ...missingLegacy];
   }
-  return pgItems;
+
+  return Array.from(byUserDate.values()).sort((a, b) =>
+    (b.submittedAt || b.date).localeCompare(a.submittedAt || a.date),
+  );
+}
+
+export function computePendingPreviousEodForUser(params: {
+  userId: string;
+  role: User["role"];
+  attendance: AttendanceRecord[];
+  eodReports: EodReport[];
+  todayIst?: string;
+}): PendingPreviousEod {
+  const todayIst = params.todayIst || formatDateKeyInZone(new Date(), "Asia/Kolkata");
+  const priorByDate = new Map<string, AttendanceRecord>();
+
+  for (const rec of params.attendance ?? []) {
+    if (!rec || rec.userId !== params.userId) continue;
+    if (
+      rec.status === "week_off" ||
+      rec.status === "absent" ||
+      rec.status === "casual_leave" ||
+      rec.status === "sick_leave" ||
+      rec.status === "holiday"
+    ) {
+      continue;
+    }
+    const pIn = rec.punchIn ?? rec.punch_in_time ?? null;
+    if (!pIn) continue;
+    const pInIstKey = formatDateKeyInZone(new Date(pIn), "Asia/Kolkata");
+    const recDate = rec.date && /^\d{4}-\d{2}-\d{2}$/.test(rec.date) ? rec.date : pInIstKey;
+    if (!recDate || recDate >= todayIst) continue;
+
+    const existing = priorByDate.get(recDate);
+    if (!existing) {
+      priorByDate.set(recDate, { ...rec, date: recDate, punchIn: pIn, punch_in_time: pIn });
+    } else {
+      const existingIn = existing.punchIn ?? existing.punch_in_time ?? "";
+      if (pIn > existingIn || rec.autoLoggedOut) {
+        priorByDate.set(recDate, { ...rec, date: recDate, punchIn: pIn, punch_in_time: pIn });
+      }
+    }
+  }
+
+  const priorShifts = Array.from(priorByDate.values()).sort((a, b) => b.date.localeCompare(a.date));
+
+  if (priorShifts.length === 0) {
+    return {
+      required: false,
+      missingDate: null,
+      punchInTime: null,
+      punchOutTime: null,
+      autoLoggedOut: false,
+      hours: 0,
+    };
+  }
+
+  const hasValidSubmittedEod = (shiftDate: string): boolean => {
+    return (params.eodReports ?? []).some(
+      (r) =>
+        r &&
+        r.userId === params.userId &&
+        r.date === shiftDate &&
+        r.autoLoggedOut !== true &&
+        r.status !== "still_working" &&
+        Boolean((r.worked && r.worked.trim()) || (r.completed && r.completed.trim())),
+    );
+  };
+
+  let targetShift: AttendanceRecord | undefined;
+  const mostRecentPrior = priorShifts[0];
+  if (mostRecentPrior && !hasValidSubmittedEod(mostRecentPrior.date)) {
+    targetShift = mostRecentPrior;
+  } else {
+    targetShift = priorShifts.find((shift) => {
+      if (hasValidSubmittedEod(shift.date)) return false;
+      const matchingEod = (params.eodReports ?? []).find(
+        (r) => r && r.userId === params.userId && r.date === shift.date,
+      );
+      const pOut = shift.punchOut ?? shift.punch_out_time ?? null;
+      return Boolean(
+        shift.autoLoggedOut ||
+        !pOut ||
+        matchingEod?.autoLoggedOut ||
+        matchingEod?.status === "still_working",
+      );
+    });
+  }
+
+  if (!targetShift) {
+    return {
+      required: false,
+      missingDate: null,
+      punchInTime: null,
+      punchOutTime: null,
+      autoLoggedOut: false,
+      hours: 0,
+    };
+  }
+
+  const matchingEod = (params.eodReports ?? []).find(
+    (r) => r && r.userId === params.userId && r.date === targetShift.date,
+  );
+  const pOut = targetShift.punchOut ?? targetShift.punch_out_time ?? null;
+  const isAutoLoggedOut = Boolean(
+    targetShift.autoLoggedOut ||
+    !pOut ||
+    matchingEod?.autoLoggedOut ||
+    matchingEod?.status === "still_working",
+  );
+
+  return {
+    required: params.role !== "super_admin",
+    missingDate: targetShift.date,
+    punchInTime: targetShift.punchIn ?? targetShift.punch_in_time ?? null,
+    punchOutTime: pOut,
+    autoLoggedOut: isAutoLoggedOut,
+    hours:
+      typeof targetShift.hours === "number" && targetShift.hours > 0
+        ? targetShift.hours
+        : typeof matchingEod?.hours === "number" && matchingEod.hours > 0
+          ? matchingEod.hours
+          : 9,
+  };
 }
 
 export function pgRowToAward(
@@ -1032,6 +1887,7 @@ export async function migratePortalEntitiesToTables(): Promise<void> {
       loadAuthoritativeLeadsFromPostgres(current.leads),
       loadAuthoritativeTicketsFromPostgres(current.tickets),
       loadAuthoritativeAttendanceFromPostgres(current.attendance),
+      loadAuthoritativeEodReportsFromPostgres(current.eodReports),
       loadAuthoritativeAwardsFromPostgres(current.awards),
     ]);
   } catch (err) {
@@ -1200,7 +2056,7 @@ function scopeStateForCaller(
     (v) =>
       v.creatorId === callerId ||
       v.recipientId === callerId ||
-      (v.visibility === "open" && v.recipientId === null),
+      (v.visibility === "open" && !v.recipientId),
   );
 
   const visibleTickets = (fullState.tickets ?? [])
@@ -1266,21 +2122,21 @@ function scopeStateForCaller(
   };
 
   if (!isSuperAdmin && perms) {
-    if (!perms.attendance.view) rawResult.attendance = [];
-    if (!perms.tasks.view) {
+    if (!perms.attendance?.view) rawResult.attendance = [];
+    if (!perms.tasks?.view) {
       rawResult.tasks = [];
       rawResult.monthlyReviews = [];
     }
-    if (!perms.eod.view) rawResult.eodReports = [];
-    if (!perms.leave.view) rawResult.leaves = [];
-    if (!perms.messages_tickets.view) {
+    if (!perms.eod?.view) rawResult.eodReports = [];
+    if (!perms.leave?.view) rawResult.leaves = [];
+    if (!perms.messages_tickets?.view) {
       rawResult.conversations = [];
       rawResult.messages = [];
       rawResult.tickets = [];
     }
-    if (!perms.vault.view) rawResult.vaultItems = [];
-    if (!perms.audit_logs.view) rawResult.audit = [];
-    if (!perms.dashboard.view) rawResult.leads = [];
+    if (!perms.vault?.view) rawResult.vaultItems = [];
+    if (!perms.audit?.view) rawResult.audit = [];
+    if (!perms.dashboard?.view) rawResult.leads = [];
   }
 
   return rawResult;
@@ -1301,9 +2157,12 @@ export async function loadScopedPortalStateForAuth(context: {
 
   await initializeDatabaseOnStartup();
 
-  const [stateRows, perms, pgChat, dbNotifRows] = await Promise.all([
+  const [stateRows, perms] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
     getEffectivePermissionsForUser(context.userId, context.role),
+  ]);
+
+  const [pgChat, dbNotifRows] = await Promise.all([
     listConversationsAndMessagesForUser(context.userId).catch((err) => {
       console.error("[Workpulse Chat] Failed loading dedicated PG chat tables:", err);
       return null;
@@ -1317,23 +2176,22 @@ export async function loadScopedPortalStateForAuth(context: {
 
   const rawState: AppState =
     (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const [
-    publicUsers,
-    authoritativeTasks,
-    authoritativeVaultItems,
-    authoritativeLeads,
-    authoritativeTickets,
-    authoritativeAttendance,
-    authoritativeAwards,
-  ] = await Promise.all([
+  const [publicUsers, authoritativeTasks] = await Promise.all([
     loadAuthoritativeUsersFromPostgres(rawState.users),
     loadAuthoritativeTasksFromPostgres(rawState.tasks),
+  ]);
+  const [authoritativeVaultItems, authoritativeLeads, authoritativeTickets] = await Promise.all([
     loadAuthoritativeVaultItemsFromPostgres(rawState.vaultItems),
     loadAuthoritativeLeadsFromPostgres(rawState.leads),
     loadAuthoritativeTicketsFromPostgres(rawState.tickets),
-    loadAuthoritativeAttendanceFromPostgres(rawState.attendance),
-    loadAuthoritativeAwardsFromPostgres(rawState.awards),
   ]);
+  const [authoritativeAttendance, authoritativeEodReports, authoritativeAwards] = await Promise.all(
+    [
+      loadAuthoritativeAttendanceFromPostgres(rawState.attendance),
+      loadAuthoritativeEodReportsFromPostgres(rawState.eodReports),
+      loadAuthoritativeAwardsFromPostgres(rawState.awards),
+    ],
+  );
 
   const notifById = new Map((rawState.notifications ?? []).map((n) => [n.id, n]));
   for (const r of dbNotifRows) {
@@ -1356,13 +2214,29 @@ export async function loadScopedPortalStateForAuth(context: {
     (a, b) => new Date(b.at).getTime() - new Date(a.at).getTime(),
   );
 
+  const reconciled = reconcileAndRepairAttendanceRecords({
+    attendance: authoritativeAttendance,
+    eodReports: authoritativeEodReports,
+    notifications: combinedNotifications,
+    audit: rawState.audit,
+    users: publicUsers,
+  });
+  if (reconciled.repairedToUpsert.length > 0) {
+    try {
+      await upsertAttendanceToPostgresTable(reconciled.repairedToUpsert);
+    } catch (err) {
+      console.error("[Workpulse Attendance] Reconciliation persistence error:", err);
+    }
+  }
+
   const mergedRawState: AppState = {
     ...rawState,
     tasks: authoritativeTasks,
     vaultItems: authoritativeVaultItems,
     leads: authoritativeLeads,
     tickets: authoritativeTickets,
-    attendance: authoritativeAttendance,
+    attendance: reconciled.records,
+    eodReports: authoritativeEodReports,
     awards: authoritativeAwards,
     notifications: combinedNotifications,
     ...(pgChat
@@ -1373,9 +2247,20 @@ export async function loadScopedPortalStateForAuth(context: {
       : {}),
   };
 
+  const scopedData = scopeStateForCaller(
+    mergedRawState,
+    publicUsers,
+    context.userId,
+    context.role,
+    perms,
+  );
+
   return {
     ok: true as const,
-    data: scopeStateForCaller(mergedRawState, publicUsers, context.userId, context.role, perms),
+    data: {
+      ...scopedData,
+      supportTickets: scopedData.tickets,
+    },
     source: "postgresql",
   };
 }
@@ -1408,30 +2293,27 @@ export async function saveScopedPortalStateForAuth(
   ]);
 
   const rawExisting = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const [
-    publicUsers,
-    authoritativeExistingTasks,
-    authoritativeExistingVaults,
-    authoritativeExistingLeads,
-    authoritativeExistingTickets,
-    authoritativeExistingAttendance,
-    authoritativeExistingAwards,
-  ] = await Promise.all([
+  const [publicUsers, authoritativeExistingTasks] = await Promise.all([
     loadAuthoritativeUsersFromPostgres(rawExisting.users),
     loadAuthoritativeTasksFromPostgres(rawExisting.tasks),
-    loadAuthoritativeVaultItemsFromPostgres(rawExisting.vaultItems),
-    loadAuthoritativeLeadsFromPostgres(rawExisting.leads),
-    loadAuthoritativeTicketsFromPostgres(rawExisting.tickets),
+  ]);
+  const [
+    authoritativeExistingAttendance,
+    authoritativeExistingEodReports,
+    authoritativeExistingAwards,
+  ] = await Promise.all([
     loadAuthoritativeAttendanceFromPostgres(rawExisting.attendance),
+    loadAuthoritativeEodReportsFromPostgres(rawExisting.eodReports),
     loadAuthoritativeAwardsFromPostgres(rawExisting.awards),
   ]);
   const existing: AppState = {
     ...rawExisting,
     tasks: authoritativeExistingTasks,
-    vaultItems: authoritativeExistingVaults,
-    leads: authoritativeExistingLeads,
-    tickets: authoritativeExistingTickets,
+    vaultItems: rawExisting.vaultItems ?? [],
+    leads: rawExisting.leads ?? [],
+    tickets: rawExisting.tickets ?? [],
     attendance: authoritativeExistingAttendance,
+    eodReports: authoritativeExistingEodReports,
     awards: authoritativeExistingAwards,
   };
   const isSuperAdmin = context.role === "super_admin";
@@ -1452,34 +2334,42 @@ export async function saveScopedPortalStateForAuth(
     const changed = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
 
     if (
-      !perms.tasks.edit &&
+      !perms.tasks?.edit &&
       (changed(existingScoped.tasks, incoming.tasks) ||
         changed(existingScoped.monthlyReviews, incoming.monthlyReviews))
     ) {
       throw new Error("Forbidden: View-Only access for Tasks & Planner.");
     }
-    if (!perms.attendance.edit && changed(existingScoped.attendance, incoming.attendance)) {
+    if (!perms.attendance?.edit && changed(existingScoped.attendance, incoming.attendance)) {
       throw new Error("Forbidden: View-Only access for Attendance & Punch In/Out.");
     }
-    if (!perms.eod.edit && changed(existingScoped.eodReports, incoming.eodReports)) {
+    if (!perms.eod?.edit && changed(existingScoped.eodReports, incoming.eodReports)) {
       throw new Error("Forbidden: View-Only access for EOD Reports.");
     }
     if (
-      !perms.leave.edit &&
+      !perms.leave?.edit &&
       (changed(existingScoped.leaves, incoming.leaves) ||
         changed(existingScoped.holidays, incoming.holidays))
     ) {
       throw new Error("Forbidden: View-Only access for Leave Management.");
     }
-    if (!perms.messages_tickets.edit && changed(existingScoped.tickets, incoming.tickets)) {
+    if (
+      !perms.messages_tickets?.edit &&
+      incoming.tickets.length > 0 &&
+      changed(existingScoped.tickets, incoming.tickets)
+    ) {
       throw new Error("Forbidden: View-Only access for Messages & Support Tickets.");
     }
-    if (!perms.vault.edit && changed(existingScoped.vaultItems, incoming.vaultItems)) {
+    if (
+      !perms.vault?.edit &&
+      incoming.vaultItems.length > 0 &&
+      changed(existingScoped.vaultItems, incoming.vaultItems)
+    ) {
       throw new Error("Forbidden: View-Only access for Vault / Credentials.");
     }
     if (
-      !perms.dashboard.edit &&
-      (changed(existingScoped.leads, incoming.leads) ||
+      !perms.dashboard?.edit &&
+      ((incoming.leads.length > 0 && changed(existingScoped.leads, incoming.leads)) ||
         changed(existingScoped.awards, incoming.awards))
     ) {
       throw new Error("Forbidden: View-Only access for Dashboard & Daily Vision.");
@@ -1503,59 +2393,9 @@ export async function saveScopedPortalStateForAuth(
     }
   }
 
-  // 1. Vault items: preserve all existing items in PostgreSQL unless explicitly updated;
-  // deletion is handled via DELETE /api/vault/:id so stale background state saves never drop items.
-  const incomingVaultMap = new Map(incoming.vaultItems.map((v) => [v.id, v]));
-  const mergedVaults: VaultItem[] = [];
-  const vaultsToUpsertInPg: VaultItem[] = [];
-  const handledVaultIds = new Set<string>();
-
-  for (const prevV of existing.vaultItems ?? []) {
-    const nextV = incomingVaultMap.get(prevV.id);
-    handledVaultIds.add(prevV.id);
-    if (prevV.creatorId === callerId) {
-      if (nextV) {
-        const updatedV: VaultItem = {
-          ...prevV,
-          ...nextV,
-          creatorId: callerId,
-          unlockedAt: nextV.unlockedAt ?? prevV.unlockedAt ?? null,
-        };
-        mergedVaults.push(updatedV);
-        if (JSON.stringify(prevV) !== JSON.stringify(updatedV)) {
-          vaultsToUpsertInPg.push(updatedV);
-        }
-      } else {
-        mergedVaults.push(prevV);
-      }
-    } else if (prevV.recipientId === callerId) {
-      const updatedV: VaultItem = {
-        ...prevV,
-        checkedByRecipient: nextV?.checkedByRecipient ?? prevV.checkedByRecipient,
-        unlockedAt: nextV?.unlockedAt ?? prevV.unlockedAt ?? null,
-      };
-      mergedVaults.push(updatedV);
-      if (JSON.stringify(prevV) !== JSON.stringify(updatedV)) {
-        vaultsToUpsertInPg.push(updatedV);
-      }
-    } else {
-      mergedVaults.push(prevV);
-    }
-  }
-  for (const nextV of incoming.vaultItems) {
-    if (!handledVaultIds.has(nextV.id) && nextV.creatorId === callerId) {
-      const createdV: VaultItem = {
-        ...nextV,
-        creatorId: callerId,
-        unlockedAt: nextV.unlockedAt ?? null,
-      };
-      mergedVaults.push(createdV);
-      vaultsToUpsertInPg.push(createdV);
-    }
-  }
-  if (vaultsToUpsertInPg.length > 0) {
-    await upsertVaultItemsToPostgresTable(vaultsToUpsertInPg);
-  }
+  // 1. Vault items: authoritative in PostgreSQL schema.vaultItems table.
+  // Never overwrite or drop vault items during background portalState saves.
+  const mergedVaults: VaultItem[] = existing.vaultItems ?? [];
 
   // 2. Tasks: authoritative in PostgreSQL schema.tasks table; preserve all existing tasks
   // and upsert any modified or new tasks directly into schema.tasks via Drizzle ORM.
@@ -1567,14 +2407,73 @@ export async function saveScopedPortalStateForAuth(
   for (const prevT of existing.tasks ?? []) {
     const nextT = incomingTaskMap.get(prevT.id);
     handledTaskIds.add(prevT.id);
+    const prevWasCompletedOrApproved = prevT.status === "completed" || prevT.status === "approved";
+
+    const protectCompletedTaskFromStaleDowngrade = (candidate: Task): Task => {
+      if (!prevWasCompletedOrApproved) return candidate;
+      const incomingStatus = normalizeTaskStatusValue(candidate.status, candidate.completedAt);
+      if (incomingStatus === "completed" || incomingStatus === "approved") {
+        return {
+          ...candidate,
+          status: incomingStatus,
+          completedAt: candidate.completedAt || prevT.completedAt || new Date().toISOString(),
+          weeklyAction: candidate.weeklyAction ?? prevT.weeklyAction ?? "done",
+        };
+      }
+      // Only allow transitioning out of completed/approved during a background save if the incoming
+      // payload explicitly marks weeklyAction === 'resumed' or 'rework' AND that differs from prevT.
+      const isExplicitResumeOrRework =
+        ((incomingStatus === "in_progress" && candidate.weeklyAction === "resumed") ||
+          (incomingStatus === "revision_requested" && candidate.weeklyAction === "rework") ||
+          incomingStatus === "rejected") &&
+        prevT.weeklyAction !== candidate.weeklyAction;
+
+      if (isExplicitResumeOrRework) {
+        const { completedAt: _cleared, ...rest } = candidate;
+        return {
+          ...rest,
+          status: incomingStatus,
+        };
+      }
+
+      // Otherwise, candidate is a stale tab snapshot still holding "assigned" or "in_progress";
+      // preserve the authoritative PostgreSQL completed/approved status and completedAt timestamp.
+      return {
+        ...candidate,
+        status: prevT.status,
+        ...(prevT.completedAt ? { completedAt: prevT.completedAt } : {}),
+        weeklyAction: prevT.weeklyAction ?? "done",
+      };
+    };
+
     if (isPrivileged) {
       if (nextT) {
-        const normalizedNext: Task = {
+        const normalizedIncomingStatus = normalizeTaskStatusValue(nextT.status, nextT.completedAt);
+        const mergedProofs = normalizeTaskProofList(nextT.proofs ?? prevT.proofs);
+        const hasProofs = hasValidServerTaskProof(mergedProofs);
+        const forbiddenMemberDirectComplete =
+          !isPrivileged &&
+          (normalizedIncomingStatus === "completed" || normalizedIncomingStatus === "approved") &&
+          prevT.status !== "completed" &&
+          prevT.status !== "approved";
+        const resolvedStatus = forbiddenMemberDirectComplete
+          ? hasProofs
+            ? "waiting_for_approval"
+            : prevT.status
+          : normalizedIncomingStatus === "waiting_for_approval" && !hasProofs
+            ? prevT.status
+            : normalizedIncomingStatus;
+
+        const normalizedNext = protectCompletedTaskFromStaleDowngrade({
           ...prevT,
           ...(nextT as Task),
-          assigneeId: nextT.assigneeId || prevT.assigneeId,
-          assignedById: nextT.assignedById || prevT.assignedById,
-        };
+          proofs: mergedProofs,
+          assigneeId: isPrivileged ? nextT.assigneeId || prevT.assigneeId : prevT.assigneeId,
+          assignedById: isPrivileged
+            ? nextT.assignedById || prevT.assignedById
+            : prevT.assignedById,
+          status: resolvedStatus,
+        });
         mergedTasks.push(normalizedNext);
         if (JSON.stringify(prevT) !== JSON.stringify(normalizedNext)) {
           tasksToUpsertInPg.push(normalizedNext);
@@ -1584,16 +2483,30 @@ export async function saveScopedPortalStateForAuth(
       }
     } else if (prevT.assigneeId === callerId || prevT.assignedById === callerId) {
       if (nextT) {
+        const normalizedIncomingStatus = normalizeTaskStatusValue(nextT.status, nextT.completedAt);
+        const mergedProofs = normalizeTaskProofList(nextT.proofs ?? prevT.proofs);
+        const hasProofs = hasValidServerTaskProof(mergedProofs);
         const forbiddenSelfReview =
-          (nextT.status === "approved" || nextT.status === "rejected") &&
-          prevT.status !== nextT.status;
-        const normalizedNext: Task = {
+          (normalizedIncomingStatus === "approved" ||
+            normalizedIncomingStatus === "completed" ||
+            normalizedIncomingStatus === "rejected") &&
+          prevT.status !== normalizedIncomingStatus;
+        const resolvedStatus = forbiddenSelfReview
+          ? hasProofs && normalizedIncomingStatus === "completed"
+            ? "waiting_for_approval"
+            : prevT.status
+          : normalizedIncomingStatus === "waiting_for_approval" && !hasProofs
+            ? prevT.status
+            : normalizedIncomingStatus;
+
+        const normalizedNext = protectCompletedTaskFromStaleDowngrade({
           ...prevT,
           ...(nextT as Task),
+          proofs: mergedProofs,
           assigneeId: prevT.assigneeId,
           assignedById: prevT.assignedById,
-          status: forbiddenSelfReview ? prevT.status : nextT.status,
-        };
+          status: resolvedStatus,
+        });
         mergedTasks.push(normalizedNext);
         if (JSON.stringify(prevT) !== JSON.stringify(normalizedNext)) {
           tasksToUpsertInPg.push(normalizedNext);
@@ -1611,14 +2524,25 @@ export async function saveScopedPortalStateForAuth(
         nextT.assignedById || (nextT as { creatorId?: string }).creatorId || callerId;
       const nextAssignee = nextT.assigneeId || callerId;
       if (isPrivileged || nextAssignee === callerId || nextAssignedBy === callerId) {
+        const normalizedNewStatus = normalizeTaskStatusValue(nextT.status, nextT.completedAt);
+        const hasProofs = hasValidServerTaskProof(nextT.proofs);
+        const safeNewStatus =
+          !isPrivileged &&
+          (normalizedNewStatus === "approved" ||
+            normalizedNewStatus === "completed" ||
+            normalizedNewStatus === "rejected")
+            ? hasProofs
+              ? "waiting_for_approval"
+              : "assigned"
+            : normalizedNewStatus === "waiting_for_approval" && !hasProofs
+              ? "assigned"
+              : normalizedNewStatus;
+
         const createdTask: Task = {
           ...(nextT as Task),
           assigneeId: isPrivileged ? nextAssignee : callerId,
           assignedById: isPrivileged ? nextAssignedBy : callerId,
-          status:
-            !isPrivileged && (nextT.status === "approved" || nextT.status === "rejected")
-              ? "assigned"
-              : nextT.status,
+          status: safeNewStatus,
         };
         mergedTasks.push(createdTask);
         tasksToUpsertInPg.push(createdTask);
@@ -1682,98 +2606,12 @@ export async function saveScopedPortalStateForAuth(
     return out;
   };
 
-  // 5. Conversations & Messages are stored in dedicated PG tables
+  // 5. Conversations, Messages, Tickets, and Leads are authoritative in dedicated PG tables.
+  // Never overwrite them from debounced portalState snapshots.
   const mergedConvs: Conversation[] = existing.conversations ?? [];
   const mergedMessages: Message[] = existing.messages ?? [];
-
-  // 6. Tickets: authoritative in PostgreSQL schema.tickets table
-  const incomingTicketMap = new Map(incoming.tickets.map((t) => [t.id, t]));
-  const mergedTickets: Ticket[] = [];
-  const ticketsToUpsertInPg: Ticket[] = [];
-  const handledTicketIds = new Set<string>();
-
-  for (const prevTick of existing.tickets ?? []) {
-    const nextTick = incomingTicketMap.get(prevTick.id);
-    handledTicketIds.add(prevTick.id);
-    if (isPrivileged) {
-      if (nextTick) {
-        mergedTickets.push(nextTick);
-        if (JSON.stringify(prevTick) !== JSON.stringify(nextTick)) {
-          ticketsToUpsertInPg.push(nextTick);
-        }
-      } else {
-        mergedTickets.push(prevTick);
-      }
-    } else if (prevTick.createdById === callerId || prevTick.ownerId === callerId) {
-      if (nextTick) {
-        const existingInternals = (prevTick.comments ?? []).filter((c) => c.internal);
-        const publicComments = (nextTick.comments ?? []).filter((c) => !c.internal);
-        const updatedTick: Ticket = {
-          ...prevTick,
-          ...nextTick,
-          createdById: prevTick.createdById,
-          comments: [...publicComments, ...existingInternals],
-        };
-        mergedTickets.push(updatedTick);
-        if (JSON.stringify(prevTick) !== JSON.stringify(updatedTick)) {
-          ticketsToUpsertInPg.push(updatedTick);
-        }
-      } else {
-        mergedTickets.push(prevTick);
-      }
-    } else {
-      mergedTickets.push(prevTick);
-    }
-  }
-  for (const nextTick of incoming.tickets) {
-    if (!handledTicketIds.has(nextTick.id) && (isPrivileged || nextTick.createdById === callerId)) {
-      const createdTick: Ticket = {
-        ...nextTick,
-        createdById: isPrivileged ? nextTick.createdById || callerId : callerId,
-      };
-      mergedTickets.push(createdTick);
-      ticketsToUpsertInPg.push(createdTick);
-    }
-  }
-  if (ticketsToUpsertInPg.length > 0) {
-    await upsertTicketsToPostgresTable(ticketsToUpsertInPg);
-  }
-
-  // 6b. Leads: authoritative in PostgreSQL schema.leads table
-  const incomingLeadMap = new Map(incoming.leads.map((l) => [l.id, l]));
-  const mergedLeads: LeadDataset[] = [];
-  const leadsToUpsertInPg: LeadDataset[] = [];
-  const handledLeadIds = new Set<string>();
-
-  for (const prevLead of existing.leads ?? []) {
-    const nextLead = incomingLeadMap.get(prevLead.id);
-    handledLeadIds.add(prevLead.id);
-    if (isPrivileged || prevLead.uploadedById === callerId) {
-      if (nextLead) {
-        mergedLeads.push(nextLead);
-        if (JSON.stringify(prevLead) !== JSON.stringify(nextLead)) {
-          leadsToUpsertInPg.push(nextLead);
-        }
-      } else {
-        mergedLeads.push(prevLead);
-      }
-    } else {
-      mergedLeads.push(prevLead);
-    }
-  }
-  for (const nextLead of incoming.leads) {
-    if (!handledLeadIds.has(nextLead.id) && (isPrivileged || nextLead.uploadedById === callerId)) {
-      const createdLead: LeadDataset = {
-        ...nextLead,
-        uploadedById: isPrivileged ? nextLead.uploadedById || callerId : callerId,
-      };
-      mergedLeads.push(createdLead);
-      leadsToUpsertInPg.push(createdLead);
-    }
-  }
-  if (leadsToUpsertInPg.length > 0) {
-    await upsertLeadsToPostgresTable(leadsToUpsertInPg);
-  }
+  const mergedTickets: Ticket[] = existing.tickets ?? [];
+  const mergedLeads: LeadDataset[] = existing.leads ?? [];
 
   // 7. Notifications
   const existingNotifIds = new Set((existing.notifications ?? []).map((n) => n.id));
@@ -1879,14 +2717,53 @@ export async function saveScopedPortalStateForAuth(
             ? updated.punchOut
             : null;
 
+      const resolvedHours = adminExplicitNonPresentOverride
+        ? 0
+        : resolvedPunchOut
+          ? Math.max(Number(prev.hours ?? 0) || 0, Number(updated.hours ?? 0) || 0)
+          : Number(prev.hours ?? 0) || 0;
+      const resolvedAutoLoggedOut = adminExplicitNonPresentOverride
+        ? false
+        : Boolean(prev.autoLoggedOut || updated.autoLoggedOut);
+      const resolvedAutoLogoutAt = adminExplicitNonPresentOverride
+        ? null
+        : (prev.autoLogoutAt ?? updated.autoLogoutAt ?? null);
+      const resolvedDate =
+        resolvedPunchIn &&
+        resolvedPunchIn.includes("T") &&
+        !Number.isNaN(Date.parse(resolvedPunchIn))
+          ? formatDateKeyInZone(new Date(resolvedPunchIn), "Asia/Kolkata")
+          : prev.date || updated.date;
+      const hasAnyActivity =
+        Boolean(resolvedPunchIn) ||
+        Boolean(resolvedPunchOut) ||
+        resolvedAutoLoggedOut ||
+        resolvedHours > 0;
+      const resolvedStatus: AttendanceStatus | undefined = adminExplicitNonPresentOverride
+        ? updated.status
+        : hasAnyActivity
+          ? resolvedHours >= 9 ||
+            prev.status === "present" ||
+            updated.status === "present" ||
+            (Boolean(resolvedPunchIn) && (prev.lateMinutes ?? updated.lateMinutes ?? 0) <= 0)
+            ? "present"
+            : "late"
+          : (updated.status ?? prev.status);
+
       const nextRec: AttendanceRecord = {
         ...prev,
         ...updated,
         id: prev.id,
         userId: isPrivileged ? updated.userId : callerId,
+        date: resolvedDate,
         punchIn: resolvedPunchIn,
         punchOut: resolvedPunchOut,
-        hours: resolvedPunchOut ? updated.hours || prev.hours || 0 : 0,
+        punch_in_time: resolvedPunchIn,
+        punch_out_time: resolvedPunchOut,
+        hours: resolvedHours,
+        ...(resolvedStatus ? { status: resolvedStatus } : {}),
+        autoLoggedOut: resolvedAutoLoggedOut,
+        autoLogoutAt: resolvedAutoLogoutAt,
         punchInLatitude: prev.punchInLatitude ?? updated.punchInLatitude ?? null,
         punchInLongitude: prev.punchInLongitude ?? updated.punchInLongitude ?? null,
         punchInDistanceMeters: prev.punchInDistanceMeters ?? updated.punchInDistanceMeters ?? null,
@@ -1930,6 +2807,9 @@ export async function saveScopedPortalStateForAuth(
   }
 
   const mergedEodReports = mergeUserOwned(existing.eodReports ?? [], incoming.eodReports);
+  if (JSON.stringify(existing.eodReports ?? []) !== JSON.stringify(mergedEodReports)) {
+    await upsertEodReportsToPostgresTable(mergedEodReports);
+  }
 
   // Server-side enforcement: non-super-admin users must complete today's task proof/update
   // (or have zero tasks assigned) AND write today's daily EOD report before punching out.
@@ -2172,13 +3052,15 @@ export async function saveScopedPortalStateForAuth(
     for (const nextTask of mergedTasks) {
       const prevTask = prevTaskById.get(nextTask.id);
       const addedProof = (nextTask.proofs?.length ?? 0) > (prevTask?.proofs?.length ?? 0);
-      const movedToSubmittedOrDone =
-        prevTask?.status !== nextTask.status &&
-        (nextTask.status === "submitted" || nextTask.status === "completed");
-      if (!addedProof && !movedToSubmittedOrDone) continue;
+      const nextNorm = normalizeTaskStatusValue(nextTask.status, nextTask.completedAt);
+      const prevNorm = prevTask
+        ? normalizeTaskStatusValue(prevTask.status, prevTask.completedAt)
+        : null;
+      const movedToWaiting = prevNorm !== nextNorm && nextNorm === "waiting_for_approval";
+      if (!addedProof && !movedToWaiting) continue;
 
-      const actor = callerUser ??
-        publicUsersById.get(nextTask.assigneeId) ?? {
+      const actor = publicUsersById.get(nextTask.assigneeId) ??
+        callerUser ?? {
           id: callerId,
           fullName: callerId,
           email: "",
@@ -2186,13 +3068,14 @@ export async function saveScopedPortalStateForAuth(
           designation: "Team Member",
           role: context.role,
         };
+      const reviewLink = `/tasks?reviewTask=${encodeURIComponent(nextTask.id)}`;
       await notifyLeadership({
         actorUser: actor,
         eventType: "task_submitted",
-        title: `Task Submitted: ${nextTask.title}`,
-        message: `${actor.fullName} submitted task: ${nextTask.title}`,
-        link: "/tasks",
-        teamsText: `**${actor.fullName}** (${actor.department}) submitted task: **${nextTask.title}**`,
+        title: "Proof Submitted — Waiting for Approval",
+        message: `${actor.fullName} submitted proof for task '${nextTask.title}' — Waiting for Approval`,
+        link: reviewLink,
+        teamsText: `**${actor.fullName}** (${actor.department}) submitted proof for task **'${nextTask.title}'** — Waiting for Approval`,
       });
     }
 
@@ -2253,7 +3136,7 @@ export async function listTasksForAuth(context: { userId: string; role: User["ro
     getEffectivePermissionsForUser(context.userId, context.role),
   ]);
 
-  if (context.role !== "super_admin" && !perms.tasks.view) {
+  if (context.role !== "super_admin" && !perms.tasks?.view) {
     return {
       ok: true as const,
       success: true as const,
@@ -2330,7 +3213,7 @@ export async function upsertTaskForAuth(
   const isAdmin = context.role === "admin";
   const isPrivileged = isSuperAdmin || isAdmin;
 
-  if (!isSuperAdmin && !perms.tasks.edit) {
+  if (!isSuperAdmin && !perms.tasks?.edit) {
     throw new Error("Forbidden: View-Only access for Tasks & Planner.");
   }
 
@@ -2355,6 +3238,29 @@ export async function upsertTaskForAuth(
     }
   }
 
+  const requestedStatus = normalizeTaskStatusValue(incomingTask.status, incomingTask.completedAt);
+  const incomingProofs = normalizeTaskProofList(incomingTask.proofs);
+  const effectiveProofs =
+    incomingProofs.length > 0 ? incomingProofs : normalizeTaskProofList(prevTask?.proofs);
+  const hasValidProof = hasValidServerTaskProof(effectiveProofs);
+
+  if (
+    !isPrivileged &&
+    (requestedStatus === "completed" || requestedStatus === "approved") &&
+    (!prevTask || (prevTask.status !== "completed" && prevTask.status !== "approved"))
+  ) {
+    throw new Error(
+      "Forbidden: Regular staff cannot mark a task as Completed directly. Attach valid proof and submit it for Admin approval.",
+    );
+  }
+
+  if (!isPrivileged && requestedStatus === "waiting_for_approval" && !hasValidProof) {
+    throw new Error(
+      "Please attach at least one valid proof (screenshot, file, link, or note) before submitting this task for approval.",
+    );
+  }
+
+  const nowIso = new Date().toISOString();
   let savedTask: Task;
   if (prevTask) {
     if (!isPrivileged && prevTask.assigneeId !== callerId && prevTask.assignedById !== callerId) {
@@ -2362,29 +3268,59 @@ export async function upsertTaskForAuth(
     }
     const forbiddenSelfReview =
       !isPrivileged &&
-      (incomingTask.status === "approved" || incomingTask.status === "rejected") &&
-      prevTask.status !== incomingTask.status;
+      (requestedStatus === "approved" ||
+        requestedStatus === "completed" ||
+        requestedStatus === "rejected") &&
+      prevTask.status !== requestedStatus;
+
+    let finalStatus = forbiddenSelfReview ? prevTask.status : requestedStatus;
+    if (
+      !isPrivileged &&
+      effectiveProofs.length > (prevTask.proofs?.length ?? 0) &&
+      finalStatus !== "completed" &&
+      finalStatus !== "approved"
+    ) {
+      finalStatus = "waiting_for_approval";
+    }
+    const isNowClosed = finalStatus === "completed" || finalStatus === "approved";
 
     savedTask = {
       ...prevTask,
       ...incomingTask,
+      proofs: effectiveProofs,
       assigneeId: isPrivileged
         ? incomingTask.assigneeId || prevTask.assigneeId
         : prevTask.assigneeId,
       assignedById: isPrivileged
         ? incomingTask.assignedById || prevTask.assignedById
         : prevTask.assignedById,
-      status: forbiddenSelfReview ? prevTask.status : incomingTask.status,
+      status: isNowClosed ? "completed" : finalStatus,
+      completedAt: isNowClosed ? incomingTask.completedAt || prevTask.completedAt || nowIso : null,
+      approvedBy: isNowClosed
+        ? incomingTask.approvedBy || prevTask.approvedBy || (isPrivileged ? callerId : null)
+        : null,
+      approvedAt: isNowClosed
+        ? incomingTask.approvedAt || prevTask.approvedAt || (isPrivileged ? nowIso : null)
+        : null,
     };
   } else {
+    const safeNewStatus =
+      !isPrivileged &&
+      (requestedStatus === "approved" ||
+        requestedStatus === "completed" ||
+        requestedStatus === "rejected")
+        ? "assigned"
+        : requestedStatus;
+    const isNowClosed = safeNewStatus === "completed" || safeNewStatus === "approved";
     savedTask = {
       ...incomingTask,
+      proofs: effectiveProofs,
       assigneeId: isPrivileged ? incomingTask.assigneeId || callerId : callerId,
       assignedById: isPrivileged ? incomingTask.assignedById || callerId : callerId,
-      status:
-        !isPrivileged && (incomingTask.status === "approved" || incomingTask.status === "rejected")
-          ? "assigned"
-          : incomingTask.status,
+      status: isNowClosed ? "completed" : safeNewStatus,
+      completedAt: isNowClosed ? incomingTask.completedAt || nowIso : null,
+      approvedBy: isNowClosed && isPrivileged ? callerId : null,
+      approvedAt: isNowClosed && isPrivileged ? nowIso : null,
     };
   }
 
@@ -2409,6 +3345,8 @@ export async function upsertTaskForAuth(
         proofs: pgValues.proofs,
         comments: pgValues.comments,
         completedAt: pgValues.completedAt,
+        approvedBy: pgValues.approvedBy,
+        approvedAt: pgValues.approvedAt,
         weeklyAction: pgValues.weeklyAction,
         plannedDate: pgValues.plannedDate,
       },
@@ -2456,10 +3394,9 @@ export async function upsertTaskForAuth(
   try {
     const isNewTask = !prevTask;
     const addedProof = (savedTask.proofs?.length ?? 0) > (prevTask?.proofs?.length ?? 0);
-    const movedToSubmittedOrDone =
-      prevTask?.status !== savedTask.status &&
-      (savedTask.status === "submitted" || savedTask.status === "completed");
-    if (isNewTask || addedProof || movedToSubmittedOrDone) {
+    const movedToWaitingApproval =
+      prevTask?.status !== savedTask.status && savedTask.status === "waiting_for_approval";
+    if (isNewTask || addedProof || movedToWaitingApproval) {
       const { notifyLeadership } = await import("./portal-notifications.server.ts");
       const actor = publicUsers.find((u) => u.id === callerId) ??
         publicUsers.find((u) => u.id === savedTask.assigneeId) ?? {
@@ -2471,7 +3408,7 @@ export async function upsertTaskForAuth(
           role: context.role,
         };
       const assigneeUser = publicUsers.find((u) => u.id === savedTask.assigneeId);
-      if (isNewTask && !addedProof && !movedToSubmittedOrDone) {
+      if (isNewTask && !addedProof && !movedToWaitingApproval) {
         const assigneeLabel =
           assigneeUser && assigneeUser.id !== actor.id
             ? ` (assigned to ${assigneeUser.fullName})`
@@ -2481,17 +3418,19 @@ export async function upsertTaskForAuth(
           eventType: "task_created",
           title: `New Task Created: ${savedTask.title}`,
           message: `${actor.fullName} created task "${savedTask.title}"${assigneeLabel}`,
-          link: "/tasks",
+          link: `/tasks?reviewTask=${encodeURIComponent(savedTask.id)}`,
           teamsText: `**${actor.fullName}** (${actor.department}) created task: **${savedTask.title}**${assigneeLabel}`,
         });
-      } else {
+      } else if (addedProof || movedToWaitingApproval) {
+        const submitterName = assigneeUser?.fullName || actor.fullName;
+        const reviewLink = `/tasks?reviewTask=${encodeURIComponent(savedTask.id)}`;
         await notifyLeadership({
           actorUser: actor,
           eventType: "task_submitted",
-          title: `Task Submitted: ${savedTask.title}`,
-          message: `${actor.fullName} submitted task: ${savedTask.title}`,
-          link: "/tasks",
-          teamsText: `**${actor.fullName}** (${actor.department}) submitted task: **${savedTask.title}**`,
+          title: "Proof Submitted — Waiting for Approval",
+          message: `${submitterName} submitted proof for task '${savedTask.title}' — Waiting for Approval`,
+          link: reviewLink,
+          teamsText: `**${submitterName}** (${actor.department}) submitted proof for task **'${savedTask.title}'** — Waiting for Approval`,
         });
       }
     }
@@ -2507,6 +3446,372 @@ export async function upsertTaskForAuth(
     });
   } catch (rtErr) {
     console.error("[Workpulse Realtime] Task broadcast skipped:", rtErr);
+  }
+
+  return {
+    ok: true as const,
+    success: true as const,
+    task: savedTask,
+  };
+}
+
+const UpdateTaskStatusPayloadSchema = z.object({
+  status: z.string().min(1).max(60),
+  action: z.enum(["approve", "request_changes", "reject", "submit_proof"]).optional(),
+  weeklyAction: z.enum(["done", "resumed", "rework"]).nullable().optional(),
+  completedAt: z.string().max(64).nullable().optional(),
+  dueDate: z.string().max(32).optional(),
+  plannedDate: z.string().max(32).optional(),
+  comment: z.string().max(4000).optional(),
+});
+
+export async function updateTaskStatusForAuth(
+  context: { userId: string; role: User["role"] },
+  taskId: string,
+  rawInput: unknown,
+) {
+  const cleanTaskId = String(taskId ?? "").trim();
+  if (!cleanTaskId) {
+    throw new Error("Task ID is required.");
+  }
+  const parsed = UpdateTaskStatusPayloadSchema.parse(rawInput);
+  let targetStatus = normalizeTaskStatusValue(parsed.status, parsed.completedAt);
+
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`update-task-status:${context.userId}`, { limit: 180, windowMs: 60_000 });
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup, stripCredentialsFromUsers, toPublicUser } =
+    await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const callerId = context.userId;
+  const [stateRows, userRows, perms, existingTaskRows] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+    getEffectivePermissionsForUser(context.userId, context.role),
+    db.select().from(schema.tasks).where(eq(schema.tasks.id, cleanTaskId)).limit(1),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const publicUsers = userRows.map(toPublicUser);
+  const isSuperAdmin = context.role === "super_admin";
+  const isAdmin = context.role === "admin";
+  const isPrivileged = isSuperAdmin || isAdmin;
+
+  if (!isSuperAdmin && !perms.tasks?.edit) {
+    throw new Error("Forbidden: View-Only access for Tasks & Planner.");
+  }
+
+  const authoritativeTasks = await loadAuthoritativeTasksFromPostgres(existing.tasks);
+  const existingTasks = [...authoritativeTasks];
+  const existingIdx = existingTasks.findIndex((t) => t.id === cleanTaskId);
+  const prevTask = existingTaskRows[0]
+    ? pgRowToTask(existingTaskRows[0])
+    : existingIdx >= 0
+      ? existingTasks[existingIdx]
+      : undefined;
+
+  if (!prevTask) {
+    throw new Error("Task not found.");
+  }
+
+  if (!isPrivileged && prevTask.assigneeId !== callerId && prevTask.assignedById !== callerId) {
+    throw new Error("Forbidden: You can only update tasks assigned to or created by you.");
+  }
+
+  if (parsed.action === "approve") {
+    if (!isPrivileged) {
+      throw new Error("Forbidden: Only an Admin or Super Admin can approve tasks.");
+    }
+    targetStatus = "completed";
+  } else if (parsed.action === "request_changes" || parsed.action === "reject") {
+    if (!isPrivileged) {
+      throw new Error(
+        "Forbidden: Only an Admin or Super Admin can reject or request changes on submitted tasks.",
+      );
+    }
+    targetStatus = "in_progress";
+  }
+
+  // Regular staff proof-gating enforcement
+  if (!isPrivileged) {
+    if (
+      (targetStatus === "completed" || targetStatus === "approved") &&
+      prevTask.status !== "completed" &&
+      prevTask.status !== "approved"
+    ) {
+      throw new Error(
+        "Forbidden: Regular staff cannot mark tasks as Completed directly. Upload valid proof to submit for Admin approval.",
+      );
+    }
+    if (targetStatus === "rejected" && prevTask.status !== "rejected") {
+      throw new Error("Forbidden: Only an administrator can reject tasks.");
+    }
+    if (targetStatus === "waiting_for_approval" && !hasValidServerTaskProof(prevTask.proofs)) {
+      throw new Error(
+        "Please attach at least one valid proof (screenshot, file, link, or note) before submitting this task for approval.",
+      );
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const isCompletedOrApproved = targetStatus === "completed" || targetStatus === "approved";
+  const wasCompletedOrApproved = prevTask.status === "completed" || prevTask.status === "approved";
+  const wasWaitingForApproval = prevTask.status === "waiting_for_approval";
+  const isReviewChangesRequested =
+    parsed.action === "request_changes" ||
+    parsed.action === "reject" ||
+    targetStatus === "revision_requested" ||
+    targetStatus === "rejected" ||
+    (isPrivileged && wasWaitingForApproval && targetStatus === "in_progress");
+
+  const finalStatus: Task["status"] = isCompletedOrApproved
+    ? "completed"
+    : parsed.action === "request_changes" || parsed.action === "reject"
+      ? "in_progress"
+      : targetStatus;
+
+  const nextCompletedAt: string | null = isCompletedOrApproved
+    ? parsed.completedAt || prevTask.completedAt || nowIso
+    : null;
+  const nextApprovedBy: string | null = isCompletedOrApproved
+    ? prevTask.approvedBy || (isPrivileged ? callerId : null)
+    : null;
+  const nextApprovedAt: string | null = isCompletedOrApproved
+    ? prevTask.approvedAt || (isPrivileged ? nowIso : null)
+    : null;
+
+  let nextWeeklyAction: Task["weeklyAction"] | null = parsed.weeklyAction ?? null;
+  if (parsed.weeklyAction === undefined) {
+    if (isCompletedOrApproved) {
+      nextWeeklyAction = "done";
+    } else if (finalStatus === "in_progress" && wasCompletedOrApproved) {
+      nextWeeklyAction = "resumed";
+    } else if (isReviewChangesRequested) {
+      nextWeeklyAction = "rework";
+    } else {
+      nextWeeklyAction = prevTask.weeklyAction ?? null;
+    }
+  }
+
+  let nextProofs = normalizeTaskProofList(prevTask.proofs);
+  if (isCompletedOrApproved && isPrivileged && nextProofs.length > 0) {
+    nextProofs = nextProofs.map((p) =>
+      p.status === "pending" || !p.status ? { ...p, status: "approved" } : p,
+    );
+  } else if (isReviewChangesRequested && isPrivileged && nextProofs.length > 0) {
+    nextProofs = nextProofs.map((p) =>
+      p.status === "pending" || !p.status
+        ? {
+            ...p,
+            status: parsed.action === "reject" ? "rejected" : "revision_requested",
+          }
+        : p,
+    );
+  }
+
+  const nextComments = [...(prevTask.comments ?? [])];
+  if (parsed.comment && parsed.comment.trim()) {
+    nextComments.push({
+      id: `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      authorId: callerId,
+      body: parsed.comment.trim(),
+      at: nowIso,
+    });
+  }
+
+  const nextDueDate = parsed.dueDate?.trim() || prevTask.dueDate;
+  const nextPlannedDate =
+    parsed.plannedDate?.trim() ||
+    parsed.dueDate?.trim() ||
+    prevTask.plannedDate ||
+    prevTask.dueDate;
+
+  const updatedTaskDraft: Task = {
+    ...prevTask,
+    status: finalStatus,
+    proofs: nextProofs,
+    dueDate: nextDueDate,
+    plannedDate: nextPlannedDate,
+    comments: nextComments,
+    ...(nextCompletedAt ? { completedAt: nextCompletedAt } : {}),
+    ...(nextApprovedBy ? { approvedBy: nextApprovedBy } : {}),
+    ...(nextApprovedAt ? { approvedAt: nextApprovedAt } : {}),
+    ...(nextWeeklyAction ? { weeklyAction: nextWeeklyAction } : {}),
+  };
+  if (!nextCompletedAt) {
+    delete updatedTaskDraft.completedAt;
+  }
+  if (!nextApprovedBy) {
+    delete updatedTaskDraft.approvedBy;
+  }
+  if (!nextApprovedAt) {
+    delete updatedTaskDraft.approvedAt;
+  }
+  if (!nextWeeklyAction) {
+    delete updatedTaskDraft.weeklyAction;
+  }
+
+  const pgValues = taskToPgValues(updatedTaskDraft);
+
+  // Execute immediate PostgreSQL UPDATE with RETURNING *
+  const updatedRows = await db
+    .update(schema.tasks)
+    .set({
+      status: pgValues.status,
+      proofs: pgValues.proofs,
+      completedAt: pgValues.completedAt,
+      approvedBy: pgValues.approvedBy,
+      approvedAt: pgValues.approvedAt,
+      weeklyAction: pgValues.weeklyAction,
+      dueDate: pgValues.dueDate,
+      plannedDate: pgValues.plannedDate,
+      comments: pgValues.comments,
+    })
+    .where(eq(schema.tasks.id, cleanTaskId))
+    .returning();
+
+  let persistedRow = updatedRows[0];
+  if (!persistedRow) {
+    const insertedRows = await db
+      .insert(schema.tasks)
+      .values(pgValues)
+      .onConflictDoUpdate({
+        target: schema.tasks.id,
+        set: {
+          title: pgValues.title,
+          description: pgValues.description,
+          assigneeId: pgValues.assigneeId,
+          assignedById: pgValues.assignedById,
+          priority: pgValues.priority,
+          status: pgValues.status,
+          cadence: pgValues.cadence,
+          startDate: pgValues.startDate,
+          dueDate: pgValues.dueDate,
+          requiredProof: pgValues.requiredProof,
+          proofs: pgValues.proofs,
+          comments: pgValues.comments,
+          completedAt: pgValues.completedAt,
+          approvedBy: pgValues.approvedBy,
+          approvedAt: pgValues.approvedAt,
+          weeklyAction: pgValues.weeklyAction,
+          plannedDate: pgValues.plannedDate,
+        },
+      })
+      .returning();
+    persistedRow = insertedRows[0];
+  }
+
+  const savedTask = persistedRow ? pgRowToTask(persistedRow) : updatedTaskDraft;
+
+  if (existingIdx >= 0) {
+    existingTasks[existingIdx] = savedTask;
+  } else {
+    existingTasks.unshift(savedTask);
+  }
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(publicUsers),
+    tasks: existingTasks,
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({
+      id: PORTAL_STATE_ID,
+      data: nextState,
+    })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: {
+        data: nextState,
+        updatedAt: new Date(),
+      },
+    });
+
+  try {
+    const { touchUserLastActive } = await import("./auth.server.ts");
+    await touchUserLastActive(callerId);
+  } catch {
+    /* non-fatal */
+  }
+
+  try {
+    const { notifyLeadership, notifyUserInPostgres } =
+      await import("./portal-notifications.server.ts");
+    const callerUser = publicUsers.find((u) => u.id === callerId);
+    const assigneeUser = publicUsers.find((u) => u.id === savedTask.assigneeId);
+
+    if (prevTask.status !== savedTask.status && savedTask.status === "waiting_for_approval") {
+      const actor = assigneeUser ??
+        callerUser ?? {
+          id: callerId,
+          fullName: callerId,
+          email: "",
+          department: "Team",
+          designation: "Team Member",
+          role: context.role,
+        };
+      const reviewLink = `/tasks?reviewTask=${encodeURIComponent(savedTask.id)}`;
+      await notifyLeadership({
+        actorUser: actor,
+        eventType: "task_submitted",
+        title: "Proof Submitted — Waiting for Approval",
+        message: `${actor.fullName} submitted proof for task '${savedTask.title}' — Waiting for Approval`,
+        link: reviewLink,
+        teamsText: `**${actor.fullName}** (${actor.department}) submitted proof for task **'${savedTask.title}'** — Waiting for Approval`,
+      });
+    } else if (
+      isPrivileged &&
+      isCompletedOrApproved &&
+      !wasCompletedOrApproved &&
+      savedTask.assigneeId &&
+      savedTask.assigneeId !== callerId
+    ) {
+      const approverName = callerUser?.fullName || "Admin";
+      await notifyUserInPostgres({
+        userId: savedTask.assigneeId,
+        title: "Task Approved & Completed",
+        body: `${approverName} approved your task "${savedTask.title}" and marked it Completed.`,
+        link: `/tasks?reviewTask=${encodeURIComponent(savedTask.id)}`,
+        eventType: "task_submitted",
+      });
+    } else if (
+      isPrivileged &&
+      isReviewChangesRequested &&
+      savedTask.assigneeId &&
+      savedTask.assigneeId !== callerId
+    ) {
+      const reviewerName = callerUser?.fullName || "Admin";
+      const noteText = parsed.comment?.trim() ? `: ${parsed.comment.trim()}` : "";
+      await notifyUserInPostgres({
+        userId: savedTask.assigneeId,
+        title: "Changes Requested on Task",
+        body: `${reviewerName} requested changes on "${savedTask.title}"${noteText} — returned to In Progress.`,
+        link: `/tasks?reviewTask=${encodeURIComponent(savedTask.id)}`,
+        eventType: "task_submitted",
+      });
+    }
+  } catch (notifyErr) {
+    console.error("[SACE Notify] Task status alert dispatch failed:", notifyErr);
+  }
+
+  try {
+    const { publishBroadcast } = await import("./realtime.server.ts");
+    publishBroadcast("portal:updated", {
+      actorId: callerId,
+      areas: ["tasks", "eod", "leaderboard"],
+    });
+  } catch (rtErr) {
+    console.error("[Workpulse Realtime] Task status broadcast skipped:", rtErr);
   }
 
   return {
@@ -2659,9 +3964,10 @@ export async function punchInWithGeofenceForAuth(
   ]);
 
   const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const authoritativeAttendance = await loadAuthoritativeAttendanceFromPostgres(
-    existing.attendance,
-  );
+  const [authoritativeAttendance, authoritativeEodReports] = await Promise.all([
+    loadAuthoritativeAttendanceFromPostgres(existing.attendance),
+    loadAuthoritativeEodReportsFromPostgres(existing.eodReports),
+  ]);
   const rawConfig: OfficeGeofenceConfig = existing.officeGeofence ?? {
     ...DEFAULT_OFFICE_GEOFENCE,
   };
@@ -2690,31 +3996,85 @@ export async function punchInWithGeofenceForAuth(
 
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
+  const istDateKey = formatDateKeyInZone(nowDate, "Asia/Kolkata");
   const portalDateKey = formatDateKeyInZone(nowDate, portalTimeZone);
-  const todayKey = data.clientDateKey || portalDateKey;
+  const todayKey = istDateKey;
+
+  // Enforce Previous-Shift EOD Gate before allowing a new-day punch-in
+  const pendingPreviousEod = computePendingPreviousEodForUser({
+    userId: context.userId,
+    role: context.role,
+    attendance: authoritativeAttendance,
+    eodReports: authoritativeEodReports,
+    todayIst: todayKey,
+  });
+  if (pendingPreviousEod.required && pendingPreviousEod.missingDate) {
+    const err = new Error(
+      `Please submit your EOD report for ${pendingPreviousEod.missingDate} before punching in for today.`,
+    ) as Error & {
+      statusCode?: number;
+      missingDate?: string;
+      pendingPreviousEod?: PendingPreviousEod;
+    };
+    err.statusCode = 403;
+    err.missingDate = pendingPreviousEod.missingDate;
+    err.pendingPreviousEod = pendingPreviousEod;
+    throw err;
+  }
+
   const lat = Number(data.latitude.toFixed(6));
   const lon = Number(data.longitude.toFixed(6));
 
   const evaluation = evaluateGeofence(lat, lon, config);
 
   const existingAttendance = [...authoritativeAttendance];
-  let existingIdx = existingAttendance.findIndex(
-    (a) =>
-      a.userId === context.userId && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
-  );
+  let existingIdx = existingAttendance.findIndex((a) => {
+    const pIn = a.punchIn ?? a.punch_in_time ?? null;
+    const pOut = a.punchOut ?? a.punch_out_time ?? null;
+    const pInIstKey = pIn ? formatDateKeyInZone(new Date(pIn), "Asia/Kolkata") : null;
+    return (
+      a.userId === context.userId &&
+      (a.date === todayKey ||
+        a.date === portalDateKey ||
+        a.date === data.clientDateKey ||
+        pInIstKey === todayKey) &&
+      Boolean(pIn) &&
+      !pOut &&
+      a.status !== "week_off"
+    );
+  });
   if (existingIdx < 0) {
     existingIdx = existingAttendance.findIndex(
-      (a) => a.userId === context.userId && (a.date === todayKey || a.date === portalDateKey),
+      (a) =>
+        a.userId === context.userId &&
+        (a.date === todayKey || a.date === portalDateKey || a.date === data.clientDateKey),
     );
   }
 
   if (
     existingIdx >= 0 &&
-    existingAttendance[existingIdx]?.punchIn &&
-    !existingAttendance[existingIdx]?.punchOut
+    (existingAttendance[existingIdx]?.punchIn ?? existingAttendance[existingIdx]?.punch_in_time) &&
+    !(existingAttendance[existingIdx]?.punchOut ?? existingAttendance[existingIdx]?.punch_out_time)
   ) {
-    const existingRec = existingAttendance[existingIdx]!;
-    const punchInMs = Date.parse(existingRec.punchIn!);
+    const rawRec = existingAttendance[existingIdx]!;
+    const effectivePunchIn = (rawRec.punchIn ?? rawRec.punch_in_time)!;
+    const computedSchedule = calculateShiftScheduleForPunchIn(new Date(effectivePunchIn), config);
+    const resolvedLateMinutes =
+      typeof rawRec.lateMinutes === "number" ? rawRec.lateMinutes : computedSchedule.lateMinutes;
+    const resolvedRequiredLogoutAt = rawRec.requiredLogoutAt ?? computedSchedule.requiredLogoutAt;
+    const existingRec: AttendanceRecord = {
+      ...rawRec,
+      date: formatDateKeyInZone(new Date(effectivePunchIn), "Asia/Kolkata") || rawRec.date,
+      punchIn: effectivePunchIn,
+      punchOut: null,
+      punch_in_time: effectivePunchIn,
+      punch_out_time: null,
+      punch_in_at: effectivePunchIn,
+      punch_out_at: null,
+      lateMinutes: resolvedLateMinutes,
+      requiredLogoutAt: resolvedRequiredLogoutAt,
+    };
+    const punchInMs = Date.parse(effectivePunchIn);
     const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
     const elapsedSeconds = Math.floor(elapsedMs / 1000);
     return {
@@ -2726,26 +4086,28 @@ export async function punchInWithGeofenceForAuth(
       distanceMeters: existingRec.punchInDistanceMeters ?? evaluation.distanceMeters,
       radiusMeters: evaluation.radiusMeters,
       officeName: existingRec.matchedOfficeName ?? evaluation.officeName,
-      lateMinutes: existingRec.lateMinutes ?? 0,
-      requiredLogoutAt: existingRec.requiredLogoutAt ?? null,
+      lateMinutes: resolvedLateMinutes,
+      requiredLogoutAt: resolvedRequiredLogoutAt,
       record: existingRec,
+      attendance: existingRec,
       activePunchIn: {
         id: existingRec.id,
         date: existingRec.date,
-        punchIn: existingRec.punchIn!,
+        punchIn: effectivePunchIn,
         elapsedMs,
         workMode: userWorkMode,
         matchedOfficeName: existingRec.matchedOfficeName ?? evaluation.officeName,
         geofenceStatus: existingRec.geofenceStatus ?? evaluation.status,
-        lateMinutes: existingRec.lateMinutes ?? 0,
-        requiredLogoutAt: existingRec.requiredLogoutAt ?? null,
+        lateMinutes: resolvedLateMinutes,
+        requiredLogoutAt: resolvedRequiredLogoutAt,
         record: existingRec,
-        punch_in_time: existingRec.punchIn!,
+        punch_in_time: effectivePunchIn,
+        punch_in_at: effectivePunchIn,
         elapsed_seconds: elapsedSeconds,
         work_mode: userWorkMode,
         office_name: existingRec.matchedOfficeName ?? evaluation.officeName,
-        late_minutes: existingRec.lateMinutes ?? 0,
-        required_logout_at: existingRec.requiredLogoutAt ?? null,
+        late_minutes: resolvedLateMinutes,
+        required_logout_at: resolvedRequiredLogoutAt,
       },
     };
   }
@@ -2788,6 +4150,7 @@ export async function punchInWithGeofenceForAuth(
   }
 
   const shiftSchedule = calculateShiftScheduleForPunchIn(nowDate, config);
+  const initialPunchStatus: AttendanceStatus = shiftSchedule.lateMinutes > 0 ? "late" : "present";
 
   let savedRecord: AttendanceRecord;
   if (existingIdx >= 0) {
@@ -2797,8 +4160,12 @@ export async function punchInWithGeofenceForAuth(
       date: todayKey,
       punchIn: nowIso,
       punchOut: null,
+      punch_in_time: nowIso,
+      punch_out_time: null,
+      punch_in_at: nowIso,
+      punch_out_at: null,
       hours: 0,
-      status: "present",
+      status: initialPunchStatus,
       punchInLatitude: lat,
       punchInLongitude: lon,
       punchInDistanceMeters: evaluation.distanceMeters,
@@ -2818,8 +4185,12 @@ export async function punchInWithGeofenceForAuth(
       date: todayKey,
       punchIn: nowIso,
       punchOut: null,
+      punch_in_time: nowIso,
+      punch_out_time: null,
+      punch_in_at: nowIso,
+      punch_out_at: null,
       hours: 0,
-      status: "present",
+      status: initialPunchStatus,
       punchInLatitude: lat,
       punchInLongitude: lon,
       punchInDistanceMeters: evaluation.distanceMeters,
@@ -2841,7 +4212,7 @@ export async function punchInWithGeofenceForAuth(
     (a) =>
       a.id === savedRecord.id ||
       a.userId !== context.userId ||
-      (a.date !== todayKey && a.date !== portalDateKey),
+      (a.date !== todayKey && a.date !== portalDateKey && a.date !== data.clientDateKey),
   );
 
   const nextState: AppState = {
@@ -2896,6 +4267,7 @@ export async function punchInWithGeofenceForAuth(
     lateMinutes: shiftSchedule.lateMinutes,
     requiredLogoutAt: shiftSchedule.requiredLogoutAt,
     record: savedRecord,
+    attendance: savedRecord,
     activePunchIn: {
       id: savedRecord.id,
       date: savedRecord.date,
@@ -2908,6 +4280,7 @@ export async function punchInWithGeofenceForAuth(
       requiredLogoutAt: savedRecord.requiredLogoutAt ?? null,
       record: savedRecord,
       punch_in_time: savedRecord.punchIn!,
+      punch_in_at: savedRecord.punchIn!,
       elapsed_seconds: 0,
       work_mode: userWorkMode,
       office_name: savedRecord.matchedOfficeName ?? evaluation.officeName,
@@ -2959,54 +4332,103 @@ export async function punchOutForAuth(
   ]);
 
   const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const authoritativeAttendance = await loadAuthoritativeAttendanceFromPostgres(
-    existing.attendance,
-  );
+  const [authoritativeAttendance, authoritativeEodReports] = await Promise.all([
+    loadAuthoritativeAttendanceFromPostgres(existing.attendance),
+    loadAuthoritativeEodReportsFromPostgres(existing.eodReports),
+  ]);
   const publicUsers = userRows.map(toPublicUser);
   const portalTimeZone = resolvePortalTimeZone(existing.officeGeofence?.portalTimeZone);
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
+  const istDateKey = formatDateKeyInZone(nowDate, "Asia/Kolkata");
   const portalDateKey = formatDateKeyInZone(nowDate, portalTimeZone);
-  const todayKey = data.clientDateKey || portalDateKey;
+  const todayKey = istDateKey;
 
   const existingAttendance = [...authoritativeAttendance];
-  let openIdx = existingAttendance.findIndex(
-    (a) =>
-      a.userId === context.userId && Boolean(a.punchIn) && !a.punchOut && a.status !== "week_off",
-  );
+  let openIdx = existingAttendance.findIndex((a) => {
+    const pIn = a.punchIn ?? a.punch_in_time ?? null;
+    const pOut = a.punchOut ?? a.punch_out_time ?? null;
+    return a.userId === context.userId && Boolean(pIn) && !pOut && a.status !== "week_off";
+  });
   if (openIdx < 0) {
     openIdx = existingAttendance.findIndex(
-      (a) => a.userId === context.userId && (a.date === todayKey || a.date === portalDateKey),
+      (a) =>
+        a.userId === context.userId &&
+        (a.date === todayKey || a.date === portalDateKey || a.date === data.clientDateKey),
     );
   }
 
   let updatedRecord: AttendanceRecord | null = null;
   let computedHours = data.eodReport?.hours ?? 0;
 
-  if (openIdx >= 0 && existingAttendance[openIdx]?.punchIn) {
+  if (
+    openIdx >= 0 &&
+    (existingAttendance[openIdx]?.punchIn ?? existingAttendance[openIdx]?.punch_in_time)
+  ) {
     const prevRec = existingAttendance[openIdx]!;
-    const punchInMs = Date.parse(prevRec.punchIn!);
+    const effectivePunchIn = (prevRec.punchIn ?? prevRec.punch_in_time)!;
+    const effectivePunchOut = prevRec.punchOut ?? prevRec.punch_out_time ?? nowIso;
+    const canonicalDate =
+      effectivePunchIn.includes("T") && !Number.isNaN(Date.parse(effectivePunchIn))
+        ? formatDateKeyInZone(new Date(effectivePunchIn), "Asia/Kolkata")
+        : prevRec.date || todayKey;
+    const punchInMs = Date.parse(effectivePunchIn);
     const rawHours = Number.isFinite(punchInMs)
       ? Math.max(0.01, Math.round(((nowDate.getTime() - punchInMs) / 3_600_000) * 100) / 100)
       : prevRec.hours || 0;
     computedHours = rawHours;
+
+    const callingUserRow = userRows.find((u) => u.id === context.userId);
+    const rawConfig = existing.officeGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE };
+    const effectiveConfig: OfficeGeofenceConfig = {
+      ...DEFAULT_OFFICE_GEOFENCE,
+      ...rawConfig,
+      portalTimeZone,
+      shiftStartTime:
+        callingUserRow?.shiftStartTime ||
+        rawConfig.shiftStartTime ||
+        DEFAULT_OFFICE_GEOFENCE.shiftStartTime ||
+        "09:30",
+      shiftEndTime:
+        callingUserRow?.shiftEndTime ||
+        rawConfig.shiftEndTime ||
+        DEFAULT_OFFICE_GEOFENCE.shiftEndTime ||
+        "18:30",
+    };
+    const fallbackSchedule = Number.isFinite(punchInMs)
+      ? calculateShiftScheduleForPunchIn(new Date(punchInMs), effectiveConfig)
+      : null;
+    const resolvedLateMinutes =
+      typeof prevRec.lateMinutes === "number"
+        ? prevRec.lateMinutes
+        : (fallbackSchedule?.lateMinutes ?? 0);
+
     updatedRecord = {
       ...prevRec,
-      punchOut: prevRec.punchOut ?? nowIso,
+      date: canonicalDate,
+      punchIn: effectivePunchIn,
+      punchOut: effectivePunchOut,
+      punch_in_time: effectivePunchIn,
+      punch_out_time: effectivePunchOut,
+      punch_in_at: effectivePunchIn,
+      punch_out_at: effectivePunchOut,
       hours: rawHours,
-      status: "present",
+      lateMinutes: resolvedLateMinutes,
+      requiredLogoutAt: prevRec.requiredLogoutAt ?? fallbackSchedule?.requiredLogoutAt ?? null,
+      status: rawHours >= 9 || resolvedLateMinutes <= 0 ? "present" : "late",
     };
     existingAttendance[openIdx] = updatedRecord;
     await upsertAttendanceToPostgresTable([updatedRecord]);
   }
 
-  const existingEodReports = [...(existing.eodReports ?? [])];
+  const existingEodReports = [...authoritativeEodReports];
   let savedEod: EodReport | null = null;
   if (data.eodReport && (data.eodReport.worked.trim() || data.eodReport.completed.trim())) {
     const targetDate = data.eodReport.date || updatedRecord?.date || todayKey;
     const eodIdx = existingEodReports.findIndex(
       (r) => r.userId === context.userId && r.date === targetDate,
     );
+    const resolvedEodHours = data.eodReport.hours ?? (computedHours > 0 ? computedHours : 9);
     savedEod = {
       id:
         (eodIdx >= 0 ? existingEodReports[eodIdx]?.id : undefined) ??
@@ -3017,15 +4439,38 @@ export async function punchOutForAuth(
       worked: data.eodReport.worked.trim(),
       completed: data.eodReport.completed.trim(),
       blockers: data.eodReport.blockers.trim(),
-      hours: data.eodReport.hours ?? computedHours,
+      hours: resolvedEodHours,
       taskIds: data.eodReport.taskIds ?? [],
       submittedAt: nowIso,
       status: "submitted",
+      autoLoggedOut: false,
     };
     if (eodIdx >= 0) {
       existingEodReports[eodIdx] = savedEod;
     } else {
       existingEodReports.unshift(savedEod);
+    }
+    await upsertEodReportsToPostgresTable([savedEod]);
+
+    if (!updatedRecord) {
+      const syntheticPunchIn = new Date(
+        nowDate.getTime() - resolvedEodHours * 3_600_000,
+      ).toISOString();
+      updatedRecord = {
+        id: `att-${cryptoMod.randomUUID().slice(0, 12)}`,
+        userId: context.userId,
+        date: targetDate,
+        punchIn: syntheticPunchIn,
+        punchOut: nowIso,
+        punch_in_time: syntheticPunchIn,
+        punch_out_time: nowIso,
+        hours: resolvedEodHours,
+        status: resolvedEodHours >= 9 ? "present" : "late",
+        autoLoggedOut: false,
+        autoLogoutAt: null,
+      };
+      existingAttendance.push(updatedRecord);
+      await upsertAttendanceToPostgresTable([updatedRecord]);
     }
   }
 
@@ -3103,12 +4548,247 @@ export async function punchOutForAuth(
     /* ignore realtime errors */
   }
 
+  const pendingPreviousEod = computePendingPreviousEodForUser({
+    userId: context.userId,
+    role: context.role,
+    attendance: existingAttendance,
+    eodReports: existingEodReports,
+    todayIst: todayKey,
+  });
+
   return {
     ok: true as const,
     success: true as const,
     record: updatedRecord,
+    attendance: updatedRecord,
     eodReport: savedEod,
     activePunchIn: null,
+    pendingPreviousEod,
+  };
+}
+
+export const SubmitEodSchema = z.object({
+  id: z.string().min(1).max(128).optional(),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format.")
+    .optional(),
+  worked: z.string().max(10_000).optional().default(""),
+  completed: z.string().max(10_000).optional().default(""),
+  tasksStatus: z.string().max(10_000).optional().default(""),
+  blockers: z.string().max(10_000).optional().default(""),
+  hours: z.number().finite().min(0).max(24).optional(),
+  taskIds: z.array(z.string()).max(200).optional().default([]),
+});
+
+export async function submitEodReportForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const data = SubmitEodSchema.parse(rawInput ?? {});
+  const { assertModuleAccess } = await import("./permissions.server.ts");
+  await assertModuleAccess(context.userId, context.role, "eod", "edit");
+
+  const cleanWorked = data.worked.trim();
+  const cleanCompleted = (data.completed.trim() || data.tasksStatus.trim()).trim();
+  if (!cleanWorked && !cleanCompleted) {
+    throw new Error("Please fill in your work summary and completed tasks status.");
+  }
+
+  const cryptoMod = await import("node:crypto");
+  const { and, eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  const [stateRows, userRows] = await Promise.all([
+    db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
+    db.select().from(schema.users),
+  ]);
+
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const [authoritativeAttendance, authoritativeEodReports] = await Promise.all([
+    loadAuthoritativeAttendanceFromPostgres(existing.attendance),
+    loadAuthoritativeEodReportsFromPostgres(existing.eodReports),
+  ]);
+  const publicUsers = userRows.map(toPublicUser);
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const todayIst = formatDateKeyInZone(nowDate, "Asia/Kolkata");
+  const targetDate = data.date || todayIst;
+
+  const existingEodReports = [...authoritativeEodReports];
+  const eodIdx = existingEodReports.findIndex(
+    (r) => r.userId === context.userId && r.date === targetDate,
+  );
+  const matchingAtt = authoritativeAttendance.find(
+    (a) => a.userId === context.userId && a.date === targetDate,
+  );
+  const defaultHours =
+    data.hours !== undefined && data.hours > 0
+      ? data.hours
+      : matchingAtt && typeof matchingAtt.hours === "number" && matchingAtt.hours > 0
+        ? matchingAtt.hours
+        : 9;
+
+  const resolvedId =
+    (eodIdx >= 0 ? existingEodReports[eodIdx]?.id : undefined) ??
+    data.id ??
+    `eod-${cryptoMod.randomUUID().slice(0, 12)}`;
+
+  const savedEod: EodReport = {
+    id: resolvedId,
+    userId: context.userId,
+    date: targetDate,
+    worked: cleanWorked || cleanCompleted,
+    completed: cleanCompleted || cleanWorked,
+    blockers: data.blockers.trim() || "None",
+    hours: defaultHours,
+    taskIds: data.taskIds ?? [],
+    submittedAt: nowIso,
+    status: "submitted",
+    autoLoggedOut: false,
+  };
+
+  // Remove any duplicate or auto-logout placeholder rows for (userId, targetDate) before upserting
+  await db
+    .delete(schema.eodReports)
+    .where(
+      and(eq(schema.eodReports.userId, context.userId), eq(schema.eodReports.date, targetDate)),
+    )
+    .catch(() => {});
+
+  await upsertEodReportsToPostgresTable([savedEod]);
+
+  // Ensure an authoritative non-absent attendance record exists in PostgreSQL for (userId, targetDate)
+  const nextAttendance = [...authoritativeAttendance];
+  const attIdx = nextAttendance.findIndex(
+    (a) => a.userId === context.userId && a.date === targetDate,
+  );
+  if (attIdx >= 0) {
+    const prevAtt = nextAttendance[attIdx]!;
+    const resolvedHours = Math.max(prevAtt.hours || 0, defaultHours);
+    const resolvedOut =
+      prevAtt.punchOut ??
+      prevAtt.punch_out_time ??
+      prevAtt.autoLogoutAt ??
+      (targetDate === todayIst ? nowIso : `${targetDate}T18:24:00.000Z`);
+    const resolvedIn =
+      prevAtt.punchIn ??
+      prevAtt.punch_in_time ??
+      new Date(Date.parse(resolvedOut) - resolvedHours * 3_600_000).toISOString();
+    const repairedAtt: AttendanceRecord = {
+      ...prevAtt,
+      date: targetDate,
+      punchIn: resolvedIn,
+      punchOut: resolvedOut,
+      punch_in_time: resolvedIn,
+      punch_out_time: resolvedOut,
+      hours: resolvedHours,
+      status:
+        resolvedHours >= 9 || prevAtt.status === "present" || (prevAtt.lateMinutes ?? 0) <= 0
+          ? "present"
+          : "late",
+    };
+    nextAttendance[attIdx] = repairedAtt;
+    await upsertAttendanceToPostgresTable([repairedAtt]);
+  } else {
+    const resolvedOut = targetDate === todayIst ? nowIso : `${targetDate}T18:24:00.000Z`;
+    const resolvedIn = new Date(Date.parse(resolvedOut) - defaultHours * 3_600_000).toISOString();
+    const createdAtt: AttendanceRecord = {
+      id: `att-eod-${context.userId}-${targetDate}`,
+      userId: context.userId,
+      date: targetDate,
+      punchIn: resolvedIn,
+      punchOut: resolvedOut,
+      punch_in_time: resolvedIn,
+      punch_out_time: resolvedOut,
+      hours: defaultHours,
+      status: defaultHours >= 9 ? "present" : "late",
+      autoLoggedOut: false,
+      autoLogoutAt: null,
+    };
+    nextAttendance.push(createdAtt);
+    await upsertAttendanceToPostgresTable([createdAtt]);
+  }
+
+  const filteredEods = existingEodReports.filter(
+    (r) => !(r.userId === context.userId && r.date === targetDate),
+  );
+  const nextEodReports = [savedEod, ...filteredEods];
+
+  const auditLog: AuditLog = {
+    id: cryptoMod.randomUUID().slice(0, 12),
+    actorId: context.userId,
+    action: targetDate < todayIst ? "previous_shift_eod_submitted" : "eod_submitted",
+    detail: `Submitted EOD report for ${targetDate} (${defaultHours}h logged)`,
+    at: nowIso,
+  };
+
+  const nextState: AppState = {
+    ...existing,
+    users: stripCredentialsFromUsers(publicUsers),
+    attendance: nextAttendance,
+    eodReports: nextEodReports,
+    audit: [auditLog, ...(existing.audit ?? [])].slice(0, 5000),
+    sessionUserId: null,
+  };
+
+  await db
+    .insert(schema.portalState)
+    .values({ id: PORTAL_STATE_ID, data: nextState })
+    .onConflictDoUpdate({
+      target: schema.portalState.id,
+      set: { data: nextState, updatedAt: new Date() },
+    });
+
+  try {
+    const { notifyLeadership } = await import("./portal-notifications.server.ts");
+    const actor = publicUsers.find((u) => u.id === context.userId) ?? {
+      id: context.userId,
+      fullName: context.userId,
+      email: "",
+      department: "Team",
+      designation: "Team Member",
+      role: context.role,
+    };
+    const isPriorShift = targetDate < todayIst;
+    await notifyLeadership({
+      actorUser: actor,
+      eventType: "eod_submitted",
+      title: `${isPriorShift ? `Previous Shift EOD (${targetDate})` : "EOD Report"}: ${actor.fullName}`,
+      message: `${actor.fullName} submitted their EOD report for ${targetDate}`,
+      link: "/eod",
+      teamsText: `**${actor.fullName}** (${actor.department}) submitted their EOD report for **${targetDate}**\n\n• **Work Summary:** ${savedEod.worked || "—"}\n• **Tasks / Completed:** ${savedEod.completed || "—"}\n• **Blockers:** ${savedEod.blockers || "None"}`,
+    });
+  } catch (notifyErr) {
+    console.error("[SACE Notify] EOD submission alert failed:", notifyErr);
+  }
+
+  try {
+    const { publishBroadcast } = await import("./realtime.server.ts");
+    publishBroadcast("portal:updated", {
+      actorId: context.userId,
+      areas: ["eod", "attendance", "leaderboard"],
+    });
+  } catch {
+    /* ignore realtime errors */
+  }
+
+  const pendingPreviousEod = computePendingPreviousEodForUser({
+    userId: context.userId,
+    role: context.role,
+    attendance: authoritativeAttendance,
+    eodReports: nextEodReports,
+    todayIst,
+  });
+
+  return {
+    ok: true as const,
+    success: true as const,
+    eodReport: savedEod,
+    pendingPreviousEod,
   };
 }
 
@@ -3204,15 +4884,21 @@ export async function savePortalBrandingConfigForAuth(
 const VaultItemInputSchema = z
   .object({
     id: z.string().min(1).max(128).optional(),
+    companyId: z.string().max(128).optional(),
     title: z.string().trim().min(1).max(240),
     category: z.enum(["Passwords", "Secrets", "Credentials", "Small Text"]).catch("Small Text"),
+    username: z.string().max(500).optional(),
+    secretValue: z.string().max(128_000).optional(),
+    url: z.string().max(2000).optional(),
+    notes: z.string().max(10_000).optional(),
     creatorId: z.string().max(128).optional(),
+    createdBy: z.string().max(128).optional(),
     recipientId: z.string().max(128).nullable().optional().default(null),
-    visibility: z.enum(["close", "open"]).catch("close"),
+    visibility: z.enum(["close", "open", "all"]).catch("close"),
     passwordProtected: z.boolean().optional().default(false),
-    encryptedPayload: z.string().max(128_000),
-    iv: z.string().max(512),
-    salt: z.string().max(512),
+    encryptedPayload: z.string().max(128_000).optional().default(""),
+    iv: z.string().max(512).optional().default(""),
+    salt: z.string().max(512).optional().default(""),
     checkedByRecipient: z.boolean().optional().default(false),
     createdAt: z.string().max(64).optional(),
     unlockedAt: z.string().max(64).nullable().optional(),
@@ -3243,7 +4929,7 @@ export async function listVaultItemsForAuth(context: { userId: string; role: Use
     getEffectivePermissionsForUser(context.userId, context.role),
   ]);
 
-  if (context.role !== "super_admin" && !perms.vault.view) {
+  if (context.role !== "super_admin" && !perms.vault?.view) {
     return { ok: true as const, success: true as const, vaultItems: [] as VaultItem[] };
   }
 
@@ -3254,10 +4940,10 @@ export async function listVaultItemsForAuth(context: { userId: string; role: Use
     (v) =>
       v.creatorId === callerId ||
       v.recipientId === callerId ||
-      (v.visibility === "open" && v.recipientId === null),
+      (v.visibility === "open" && !v.recipientId),
   );
 
-  return { ok: true as const, success: true as const, vaultItems: visible };
+  return { ok: true as const, success: true as const, vaultItems: visible, items: visible };
 }
 
 export async function upsertVaultItemForAuth(
@@ -3282,12 +4968,14 @@ export async function upsertVaultItemForAuth(
   await initializeDatabaseOnStartup();
 
   const perms = await getEffectivePermissionsForUser(context.userId, context.role);
-  if (context.role !== "super_admin" && !perms.vault.edit) {
+  if (context.role !== "super_admin" && !perms.vault?.edit) {
     throw new Error("Forbidden: View-Only access for Vault / Credentials.");
   }
 
   const callerId = context.userId;
   const itemId = (rawItem.id || `v-${cryptoMod.randomUUID().slice(0, 12)}`).trim();
+  const normalizedVisibility: VaultVisibility =
+    rawItem.visibility === "open" || rawItem.visibility === "all" ? "open" : "close";
 
   const [existingRows, stateRows] = await Promise.all([
     db.select().from(schema.vaultItems).where(eq(schema.vaultItems.id, itemId)).limit(1),
@@ -3304,11 +4992,11 @@ export async function upsertVaultItemForAuth(
         title: rawItem.title.trim(),
         category: rawItem.category,
         recipientId: rawItem.recipientId ?? null,
-        visibility: rawItem.visibility,
+        visibility: normalizedVisibility,
         passwordProtected: Boolean(rawItem.passwordProtected),
-        encryptedPayload: rawItem.encryptedPayload,
-        iv: rawItem.iv,
-        salt: rawItem.salt,
+        encryptedPayload: rawItem.encryptedPayload || existingRow.encryptedPayload,
+        iv: rawItem.iv || existingRow.iv,
+        salt: rawItem.salt || existingRow.salt,
         checkedByRecipient: Boolean(rawItem.checkedByRecipient),
         unlockedAt: rawItem.unlockedAt ?? existingRow.unlockedAt ?? null,
       };
@@ -3328,27 +5016,40 @@ export async function upsertVaultItemForAuth(
       category: rawItem.category,
       creatorId: callerId,
       recipientId: rawItem.recipientId ?? null,
-      visibility: rawItem.visibility,
+      visibility: normalizedVisibility,
       passwordProtected: Boolean(rawItem.passwordProtected),
-      encryptedPayload: rawItem.encryptedPayload,
-      iv: rawItem.iv,
-      salt: rawItem.salt,
+      encryptedPayload: rawItem.encryptedPayload ?? "",
+      iv: rawItem.iv ?? "",
+      salt: rawItem.salt ?? "",
       checkedByRecipient: Boolean(rawItem.checkedByRecipient),
       createdAt: rawItem.createdAt || new Date().toISOString(),
       unlockedAt: rawItem.unlockedAt ?? null,
     };
   }
 
-  const pgValues = vaultItemToPgValues(candidate);
+  const pgValues = vaultItemToPgValues({
+    ...candidate,
+    ...(rawItem.companyId ? { companyId: rawItem.companyId } : {}),
+    ...(rawItem.username ? { username: rawItem.username } : {}),
+    ...(rawItem.secretValue ? { secretValue: rawItem.secretValue } : {}),
+    ...(rawItem.url ? { url: rawItem.url } : {}),
+    ...(rawItem.notes ? { notes: rawItem.notes } : {}),
+  });
   const [persistedRow] = await db
     .insert(schema.vaultItems)
     .values(pgValues)
     .onConflictDoUpdate({
       target: schema.vaultItems.id,
       set: {
+        companyId: pgValues.companyId,
         title: pgValues.title,
         category: pgValues.category,
+        username: pgValues.username,
+        secretValue: pgValues.secretValue,
+        url: pgValues.url,
+        notes: pgValues.notes,
         creatorId: pgValues.creatorId,
+        createdBy: pgValues.createdBy,
         recipientId: pgValues.recipientId,
         visibility: pgValues.visibility,
         passwordProtected: pgValues.passwordProtected,
@@ -3397,9 +5098,19 @@ export async function upsertVaultItemForAuth(
 
 export async function deleteVaultItemForAuth(
   context: { userId: string; role: User["role"] },
-  itemId: string,
+  itemIdOrPayload: string | { id?: string; itemId?: string } | unknown,
 ) {
-  const cleanId = itemId.trim();
+  const rawId =
+    typeof itemIdOrPayload === "string"
+      ? itemIdOrPayload
+      : itemIdOrPayload && typeof itemIdOrPayload === "object"
+        ? String(
+            (itemIdOrPayload as { id?: unknown; itemId?: unknown }).id ??
+              (itemIdOrPayload as { id?: unknown; itemId?: unknown }).itemId ??
+              "",
+          )
+        : "";
+  const cleanId = rawId.trim();
   if (!cleanId) throw new Error("Missing vault item ID.");
 
   const { eq } = await import("drizzle-orm");
@@ -3411,7 +5122,7 @@ export async function deleteVaultItemForAuth(
   await initializeDatabaseOnStartup();
 
   const perms = await getEffectivePermissionsForUser(context.userId, context.role);
-  if (context.role !== "super_admin" && !perms.vault.edit) {
+  if (context.role !== "super_admin" && !perms.vault?.edit) {
     throw new Error("Forbidden: View-Only access for Vault / Credentials.");
   }
 
@@ -3421,7 +5132,12 @@ export async function deleteVaultItemForAuth(
     .where(eq(schema.vaultItems.id, cleanId))
     .limit(1);
   const existingRow = existingRows[0];
-  if (existingRow && existingRow.creatorId !== context.userId && context.role !== "super_admin") {
+  if (
+    existingRow &&
+    existingRow.creatorId !== context.userId &&
+    existingRow.createdBy !== context.userId &&
+    context.role !== "super_admin"
+  ) {
     throw new Error("Forbidden: Only the creator or Super Admin can delete this vault item.");
   }
 
@@ -3461,11 +5177,21 @@ export async function deleteVaultItemForAuth(
 const LeadInputSchema = z
   .object({
     id: z.string().min(1).max(128).optional(),
+    companyId: z.string().max(128).optional(),
     name: z.string().trim().min(1).max(240),
+    email: z.string().max(240).optional(),
+    phone: z.string().max(120).optional(),
+    companyName: z.string().max(240).optional(),
     description: z.string().max(4000).optional().default(""),
     source: z.string().max(500).optional().default(""),
+    status: z.string().max(120).optional(),
+    value: z.union([z.number(), z.string()]).optional(),
+    assignedTo: z.string().max(128).nullable().optional(),
+    notes: z.string().max(4000).optional(),
     uploadedById: z.string().max(128).optional(),
+    createdBy: z.string().max(128).optional(),
     uploadedAt: z.string().max(64).optional(),
+    createdAt: z.string().max(64).optional(),
     visibility: z.enum(["public", "private"]).catch("public"),
     locked: z.boolean().optional().default(false),
     records: z.number().int().min(0).max(100_000_000).optional().default(0),
@@ -3497,7 +5223,7 @@ export async function listLeadsForAuth(context: { userId: string; role: User["ro
     getEffectivePermissionsForUser(context.userId, context.role),
   ]);
 
-  if (context.role !== "super_admin" && !perms.dashboard.view) {
+  if (context.role !== "super_admin" && !perms.dashboard?.view) {
     return { ok: true as const, success: true as const, leads: [] as LeadDataset[] };
   }
 
@@ -3532,7 +5258,7 @@ export async function upsertLeadForAuth(
   await initializeDatabaseOnStartup();
 
   const perms = await getEffectivePermissionsForUser(context.userId, context.role);
-  if (context.role !== "super_admin" && !perms.dashboard.edit) {
+  if (context.role !== "super_admin" && !perms.dashboard?.edit) {
     throw new Error("Forbidden: View-Only access for Leads Repository.");
   }
 
@@ -3553,9 +5279,10 @@ export async function upsertLeadForAuth(
   const candidate: LeadDataset = {
     id: leadId,
     name: rawLead.name.trim(),
-    description: rawLead.description ?? existingRow?.description ?? "",
-    source: rawLead.source ?? existingRow?.source ?? "",
-    uploadedById: existingRow?.uploadedById || rawLead.uploadedById || callerId,
+    description: rawLead.description || rawLead.notes || existingRow?.description || "",
+    source: (rawLead.source || existingRow?.source || "Manual entry").trim(),
+    uploadedById:
+      existingRow?.uploadedById || rawLead.uploadedById || rawLead.createdBy || callerId,
     uploadedAt:
       existingRow?.uploadedAt || rawLead.uploadedAt || new Date().toISOString().slice(0, 10),
     visibility: rawLead.visibility ?? existingRow?.visibility ?? "public",
@@ -3564,17 +5291,36 @@ export async function upsertLeadForAuth(
     tags: Array.isArray(rawLead.tags) ? rawLead.tags : (existingRow?.tags ?? []),
   };
 
-  const pgValues = leadToPgValues(candidate);
+  const pgValues = leadToPgValues({
+    ...candidate,
+    ...(rawLead.companyId ? { companyId: rawLead.companyId } : {}),
+    ...(rawLead.email ? { email: rawLead.email } : {}),
+    ...(rawLead.phone ? { phone: rawLead.phone } : {}),
+    ...(rawLead.companyName ? { companyName: rawLead.companyName } : {}),
+    ...(rawLead.status ? { status: rawLead.status } : {}),
+    ...(rawLead.value !== undefined ? { value: rawLead.value } : {}),
+    ...(rawLead.assignedTo !== undefined ? { assignedTo: rawLead.assignedTo } : {}),
+    ...(rawLead.notes ? { notes: rawLead.notes } : {}),
+  });
   const [persistedRow] = await db
     .insert(schema.leads)
     .values(pgValues)
     .onConflictDoUpdate({
       target: schema.leads.id,
       set: {
+        companyId: pgValues.companyId,
         name: pgValues.name,
+        email: pgValues.email,
+        phone: pgValues.phone,
+        companyName: pgValues.companyName,
         description: pgValues.description,
         source: pgValues.source,
+        status: pgValues.status,
+        value: pgValues.value,
+        assignedTo: pgValues.assignedTo,
+        notes: pgValues.notes,
         uploadedById: pgValues.uploadedById,
+        createdBy: pgValues.createdBy,
         uploadedAt: pgValues.uploadedAt,
         visibility: pgValues.visibility,
         locked: pgValues.locked,
@@ -3616,6 +5362,85 @@ export async function upsertLeadForAuth(
   return { ok: true as const, success: true as const, lead: savedLead };
 }
 
+export async function deleteLeadForAuth(
+  context: { userId: string; role: User["role"] },
+  leadIdOrPayload: string | { id?: string; leadId?: string } | unknown,
+) {
+  const rawId =
+    typeof leadIdOrPayload === "string"
+      ? leadIdOrPayload
+      : leadIdOrPayload && typeof leadIdOrPayload === "object"
+        ? String(
+            (leadIdOrPayload as { id?: unknown; leadId?: unknown }).id ??
+              (leadIdOrPayload as { id?: unknown; leadId?: unknown }).leadId ??
+              "",
+          )
+        : "";
+  const cleanId = rawId.trim();
+  if (!cleanId) throw new Error("Missing lead ID.");
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const perms = await getEffectivePermissionsForUser(context.userId, context.role);
+  if (context.role !== "super_admin" && !perms.dashboard?.edit) {
+    throw new Error("Forbidden: View-Only access for Leads Repository.");
+  }
+
+  const existingRows = await db
+    .select()
+    .from(schema.leads)
+    .where(eq(schema.leads.id, cleanId))
+    .limit(1);
+  const existingRow = existingRows[0];
+  const isPrivileged = context.role === "super_admin" || context.role === "admin";
+  if (
+    existingRow &&
+    !isPrivileged &&
+    existingRow.uploadedById !== context.userId &&
+    existingRow.createdBy !== context.userId
+  ) {
+    throw new Error("Forbidden: Only the creator or Admin can delete this lead dataset.");
+  }
+
+  await db.delete(schema.leads).where(eq(schema.leads.id, cleanId));
+
+  try {
+    const stateRows = await db
+      .select()
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1);
+    const current = stateRows[0]?.data as AppState | undefined;
+    if (current && Array.isArray(current.leads)) {
+      const nextList = current.leads.filter((l) => l.id !== cleanId);
+      await db
+        .update(schema.portalState)
+        .set({ data: { ...current, leads: nextList }, updatedAt: new Date() })
+        .where(eq(schema.portalState.id, PORTAL_STATE_ID));
+    }
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    const { publishBroadcast } = await import("./realtime.server.ts");
+    publishBroadcast("portal:updated", {
+      actorId: context.userId,
+      areas: ["leads"],
+    });
+  } catch {
+    /* ignore */
+  }
+
+  return { ok: true as const, success: true as const, deletedId: cleanId };
+}
+
 const TicketCommentSchema = z.object({
   id: z.string().min(1).max(128),
   authorId: z.string().min(1).max(128),
@@ -3627,6 +5452,7 @@ const TicketCommentSchema = z.object({
 const TicketInputSchema = z
   .object({
     id: z.string().min(1).max(128).optional(),
+    companyId: z.string().max(128).optional(),
     code: z.string().max(64).optional(),
     subject: z.string().trim().min(1).max(400),
     category: z.enum(["platform", "hr", "work", "it", "payroll", "other"]).catch("platform"),
@@ -3635,15 +5461,20 @@ const TicketInputSchema = z
     status: z
       .enum(["created", "open", "in_progress", "waiting_employee", "completed", "closed"])
       .catch("open"),
+    attachments: z.array(z.unknown()).optional(),
     createdById: z.string().max(128).optional(),
+    createdBy: z.string().max(128).optional(),
     ownerId: z.string().max(128).nullable().optional().default(null),
+    assignedTo: z.string().max(128).nullable().optional(),
     createdAt: z.string().max(64).optional(),
+    updatedAt: z.string().max(64).optional(),
     comments: z.array(TicketCommentSchema).max(500).optional().default([]),
   })
   .passthrough();
 
 const UpsertTicketPayloadSchema = z.union([
   z.object({ ticket: TicketInputSchema }),
+  z.object({ supportTicket: TicketInputSchema }),
   TicketInputSchema,
 ]);
 
@@ -3665,8 +5496,13 @@ export async function listTicketsForAuth(context: { userId: string; role: User["
     getEffectivePermissionsForUser(context.userId, context.role),
   ]);
 
-  if (context.role !== "super_admin" && !perms.messages_tickets.view) {
-    return { ok: true as const, success: true as const, tickets: [] as Ticket[] };
+  if (context.role !== "super_admin" && !perms.messages_tickets?.view) {
+    return {
+      ok: true as const,
+      success: true as const,
+      tickets: [] as Ticket[],
+      supportTickets: [] as Ticket[],
+    };
   }
 
   const legacyTickets = (stateRows[0]?.data as Partial<AppState> | undefined)?.tickets;
@@ -3681,7 +5517,12 @@ export async function listTicketsForAuth(context: { userId: string; role: User["
       comments: isPrivileged ? (t.comments ?? []) : (t.comments ?? []).filter((c) => !c.internal),
     }));
 
-  return { ok: true as const, success: true as const, tickets: visible };
+  return {
+    ok: true as const,
+    success: true as const,
+    tickets: visible,
+    supportTickets: visible,
+  };
 }
 
 export async function upsertTicketForAuth(
@@ -3689,7 +5530,8 @@ export async function upsertTicketForAuth(
   rawInput: unknown,
 ) {
   const parsed = UpsertTicketPayloadSchema.parse(rawInput);
-  const rawTicket = "ticket" in parsed ? parsed.ticket : parsed;
+  const rawTicket =
+    "ticket" in parsed ? parsed.ticket : "supportTicket" in parsed ? parsed.supportTicket : parsed;
 
   const { assertRateLimit } = await import("./rate-limit.server.ts");
   assertRateLimit(`upsert-ticket:${context.userId}`, { limit: 120, windowMs: 60_000 });
@@ -3705,7 +5547,7 @@ export async function upsertTicketForAuth(
   await initializeDatabaseOnStartup();
 
   const perms = await getEffectivePermissionsForUser(context.userId, context.role);
-  if (context.role !== "super_admin" && !perms.messages_tickets.edit) {
+  if (context.role !== "super_admin" && !perms.messages_tickets?.edit) {
     throw new Error("Forbidden: View-Only access for Support Tickets.");
   }
 
@@ -3713,13 +5555,25 @@ export async function upsertTicketForAuth(
   const isPrivileged = context.role === "super_admin" || context.role === "admin";
   const ticketId = (rawTicket.id || `tck-${cryptoMod.randomUUID().slice(0, 12)}`).trim();
 
-  const [existingRows, stateRows] = await Promise.all([
-    db.select().from(schema.tickets).where(eq(schema.tickets.id, ticketId)).limit(1),
+  const [existingSupportRows, existingTicketRows, stateRows] = await Promise.all([
+    db
+      .select()
+      .from(schema.supportTickets)
+      .where(eq(schema.supportTickets.id, ticketId))
+      .limit(1)
+      .catch(() => []),
+    db
+      .select()
+      .from(schema.tickets)
+      .where(eq(schema.tickets.id, ticketId))
+      .limit(1)
+      .catch(() => []),
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
   ]);
 
   const current = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const existingRow = existingRows[0] ? pgRowToTicket(existingRows[0]) : undefined;
+  const rawExistingRow = existingSupportRows[0] ?? existingTicketRows[0];
+  const existingRow = rawExistingRow ? pgRowToTicket(rawExistingRow) : undefined;
 
   if (
     existingRow &&
@@ -3749,6 +5603,13 @@ export async function upsertTicketForAuth(
     resolvedComments = [...publicComments, ...existingInternals];
   }
 
+  const resolvedOwner =
+    rawTicket.ownerId !== undefined
+      ? rawTicket.ownerId
+      : rawTicket.assignedTo !== undefined
+        ? rawTicket.assignedTo
+        : (existingRow?.ownerId ?? null);
+
   const candidate: Ticket = {
     id: ticketId,
     code: resolvedCode,
@@ -3758,39 +5619,57 @@ export async function upsertTicketForAuth(
     priority: rawTicket.priority,
     status: rawTicket.status,
     createdById:
-      existingRow?.createdById || (isPrivileged ? rawTicket.createdById || callerId : callerId),
-    ownerId: isPrivileged
-      ? rawTicket.ownerId !== undefined
-        ? rawTicket.ownerId
-        : (existingRow?.ownerId ?? null)
-      : (existingRow?.ownerId ?? rawTicket.ownerId ?? null),
+      existingRow?.createdById ||
+      (isPrivileged ? rawTicket.createdById || rawTicket.createdBy || callerId : callerId),
+    ownerId: isPrivileged ? resolvedOwner : (existingRow?.ownerId ?? resolvedOwner ?? null),
     createdAt:
       existingRow?.createdAt || rawTicket.createdAt || new Date().toISOString().slice(0, 10),
     comments: resolvedComments,
   };
 
-  const pgValues = ticketToPgValues(candidate);
-  const [persistedRow] = await db
-    .insert(schema.tickets)
-    .values(pgValues)
-    .onConflictDoUpdate({
-      target: schema.tickets.id,
-      set: {
-        code: pgValues.code,
-        subject: pgValues.subject,
-        category: pgValues.category,
-        description: pgValues.description,
-        priority: pgValues.priority,
-        status: pgValues.status,
-        createdById: pgValues.createdById,
-        ownerId: pgValues.ownerId,
-        createdAt: pgValues.createdAt,
-        comments: pgValues.comments,
-      },
-    })
-    .returning();
+  const pgValues = ticketToPgValues({
+    ...candidate,
+    ...(rawTicket.companyId ? { companyId: rawTicket.companyId } : {}),
+    ...(Array.isArray(rawTicket.attachments) ? { attachments: rawTicket.attachments } : {}),
+  });
+  const updateSet = {
+    companyId: pgValues.companyId,
+    code: pgValues.code,
+    subject: pgValues.subject,
+    category: pgValues.category,
+    description: pgValues.description,
+    priority: pgValues.priority,
+    status: pgValues.status,
+    attachments: pgValues.attachments,
+    createdById: pgValues.createdById,
+    createdBy: pgValues.createdBy,
+    ownerId: pgValues.ownerId,
+    assignedTo: pgValues.assignedTo,
+    createdAt: pgValues.createdAt,
+    updatedAt: pgValues.updatedAt,
+    comments: pgValues.comments,
+  };
 
-  const savedTicket = persistedRow ? pgRowToTicket(persistedRow) : candidate;
+  const [[persistedSupportRow]] = await Promise.all([
+    db
+      .insert(schema.supportTickets)
+      .values(pgValues)
+      .onConflictDoUpdate({
+        target: schema.supportTickets.id,
+        set: updateSet,
+      })
+      .returning(),
+    db
+      .insert(schema.tickets)
+      .values(pgValues)
+      .onConflictDoUpdate({
+        target: schema.tickets.id,
+        set: updateSet,
+      })
+      .returning(),
+  ]);
+
+  const savedTicket = persistedSupportRow ? pgRowToTicket(persistedSupportRow) : candidate;
 
   try {
     const list = Array.isArray(current.tickets) ? [...current.tickets] : [];
@@ -3828,8 +5707,100 @@ export async function upsertTicketForAuth(
     ok: true as const,
     success: true as const,
     ticket: savedTicket,
+    supportTicket: savedTicket,
     ticketSeq: nextTicketSeq,
   };
+}
+
+export async function deleteTicketForAuth(
+  context: { userId: string; role: User["role"] },
+  ticketIdOrPayload: string | { id?: string; ticketId?: string } | unknown,
+) {
+  const rawId =
+    typeof ticketIdOrPayload === "string"
+      ? ticketIdOrPayload
+      : ticketIdOrPayload && typeof ticketIdOrPayload === "object"
+        ? String(
+            (ticketIdOrPayload as { id?: unknown; ticketId?: unknown }).id ??
+              (ticketIdOrPayload as { id?: unknown; ticketId?: unknown }).ticketId ??
+              "",
+          )
+        : "";
+  const cleanId = rawId.trim();
+  if (!cleanId) throw new Error("Missing support ticket ID.");
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const perms = await getEffectivePermissionsForUser(context.userId, context.role);
+  if (context.role !== "super_admin" && !perms.messages_tickets?.edit) {
+    throw new Error("Forbidden: View-Only access for Support Tickets.");
+  }
+
+  const [existingSupportRows, existingTicketRows] = await Promise.all([
+    db
+      .select()
+      .from(schema.supportTickets)
+      .where(eq(schema.supportTickets.id, cleanId))
+      .limit(1)
+      .catch(() => []),
+    db
+      .select()
+      .from(schema.tickets)
+      .where(eq(schema.tickets.id, cleanId))
+      .limit(1)
+      .catch(() => []),
+  ]);
+  const existingRow = existingSupportRows[0] ?? existingTicketRows[0];
+  const isPrivileged = context.role === "super_admin" || context.role === "admin";
+  if (
+    existingRow &&
+    !isPrivileged &&
+    existingRow.createdById !== context.userId &&
+    existingRow.createdBy !== context.userId
+  ) {
+    throw new Error("Forbidden: Only the creator or Admin can delete this support ticket.");
+  }
+
+  await Promise.all([
+    db.delete(schema.supportTickets).where(eq(schema.supportTickets.id, cleanId)),
+    db.delete(schema.tickets).where(eq(schema.tickets.id, cleanId)),
+  ]);
+
+  try {
+    const stateRows = await db
+      .select()
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1);
+    const current = stateRows[0]?.data as AppState | undefined;
+    if (current && Array.isArray(current.tickets)) {
+      const nextList = current.tickets.filter((t) => t.id !== cleanId);
+      await db
+        .update(schema.portalState)
+        .set({ data: { ...current, tickets: nextList }, updatedAt: new Date() })
+        .where(eq(schema.portalState.id, PORTAL_STATE_ID));
+    }
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    const { publishBroadcast } = await import("./realtime.server.ts");
+    publishBroadcast("portal:updated", {
+      actorId: context.userId,
+      areas: ["tickets"],
+    });
+  } catch {
+    /* ignore */
+  }
+
+  return { ok: true as const, success: true as const, deletedId: cleanId };
 }
 
 export async function getLeaderboardForAuth(_context: { userId: string; role: User["role"] }) {

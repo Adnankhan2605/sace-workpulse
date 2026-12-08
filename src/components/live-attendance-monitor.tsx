@@ -91,10 +91,41 @@ function getLatestTodayOrOpenAttendance(
   todayStr: string,
 ): AttendanceRecord | null {
   const openShift = records
-    .filter((a) => Boolean(a.punchIn) && !a.punchOut)
-    .sort((a, b) => new Date(b.punchIn!).getTime() - new Date(a.punchIn!).getTime())[0];
-  if (openShift) return openShift;
-  return records.find((a) => a.date === todayStr) ?? null;
+    .filter(
+      (a) =>
+        Boolean(a.punchIn ?? a.punch_in_time) &&
+        !(a.punchOut ?? a.punch_out_time) &&
+        a.status !== "week_off",
+    )
+    .sort((a, b) => {
+      const aIn = a.punchIn ?? a.punch_in_time ?? "";
+      const bIn = b.punchIn ?? b.punch_in_time ?? "";
+      return new Date(bIn).getTime() - new Date(aIn).getTime();
+    })[0];
+  if (openShift) {
+    const pIn = openShift.punchIn ?? openShift.punch_in_time ?? null;
+    return {
+      ...openShift,
+      punchIn: pIn,
+      punchOut: null,
+      punch_in_time: pIn,
+      punch_out_time: null,
+    };
+  }
+  const todayRec =
+    records.find((a) => {
+      if (a.date === todayStr) return true;
+      const pIn = a.punchIn ?? a.punch_in_time ?? null;
+      return pIn ? dateKey(new Date(pIn)) === todayStr : false;
+    }) ?? null;
+  if (!todayRec) return null;
+  return {
+    ...todayRec,
+    punchIn: todayRec.punchIn ?? todayRec.punch_in_time ?? null,
+    punchOut: todayRec.punchOut ?? todayRec.punch_out_time ?? null,
+    punch_in_time: todayRec.punchIn ?? todayRec.punch_in_time ?? null,
+    punch_out_time: todayRec.punchOut ?? todayRec.punch_out_time ?? null,
+  };
 }
 
 export function LiveAttendanceMonitor({
@@ -106,7 +137,7 @@ export function LiveAttendanceMonitor({
   onSelectEmployee?: (userId: string) => void;
   className?: string;
 }) {
-  const { me, state, visibleUsers, refreshAccounts } = useApp();
+  const { me, state, activePunchIn, visibleUsers, refreshAccounts } = useApp();
   const [search, setSearch] = React.useState("");
   const [departmentFilter, setDepartmentFilter] = React.useState("all");
   const [statusFilter, setStatusFilter] = React.useState<"all" | LiveSessionState>("all");
@@ -119,7 +150,7 @@ export function LiveAttendanceMonitor({
     if (!isLeadership) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
-    }, 5_000);
+    }, 1_000);
     const syncTimer = window.setInterval(() => {
       void refreshAccounts();
     }, 15_000);
@@ -165,13 +196,29 @@ export function LiveAttendanceMonitor({
     const buildFromIds = () => {
       if (employees && employees.length > 0) {
         return employees
-          .filter((e) => e.active !== false)
+          .filter(
+            (e) =>
+              e.active !== false &&
+              e.id !== "u-superadmin" &&
+              e.email?.trim().toLowerCase() !== "superadmin@sace.com" &&
+              e.username?.trim().toLowerCase() !== "superadmin@sace.com",
+          )
           .map<LiveMonitorRow>((emp) => {
             const liveUser = liveUsersById.get(emp.id);
             const userAttendance = state.attendance.filter((a) => a.userId === emp.id);
-            const liveAtt = getLatestTodayOrOpenAttendance(userAttendance, todayStr);
-            const punchIn = liveAtt?.punchIn ?? emp.todayPunchIn ?? null;
-            const punchOut = liveAtt?.punchOut ?? emp.todayPunchOut ?? null;
+            const liveAtt =
+              (me?.id === emp.id && activePunchIn?.record ? activePunchIn.record : null) ??
+              getLatestTodayOrOpenAttendance(userAttendance, todayStr);
+            const punchIn =
+              liveAtt?.punchIn ??
+              liveAtt?.punch_in_time ??
+              (me?.id === emp.id
+                ? (activePunchIn?.punchIn ?? activePunchIn?.punch_in_time)
+                : null) ??
+              emp.todayPunchIn ??
+              null;
+            const punchOut =
+              liveAtt?.punchOut ?? liveAtt?.punch_out_time ?? emp.todayPunchOut ?? null;
             const isOpenShift = Boolean(punchIn && !punchOut);
             const lastLoginAt = liveUser?.lastLoginAt ?? emp.lastLoginAt ?? null;
             const lastActiveAt = liveUser?.lastActiveAt ?? emp.lastActiveAt ?? null;
@@ -229,12 +276,24 @@ export function LiveAttendanceMonitor({
       }
 
       return visibleUsers()
-        .filter((u) => u.active !== false)
+        .filter(
+          (u) =>
+            u.active !== false &&
+            u.id !== "u-superadmin" &&
+            u.email?.trim().toLowerCase() !== "superadmin@sace.com" &&
+            u.username?.trim().toLowerCase() !== "superadmin@sace.com",
+        )
         .map<LiveMonitorRow>((u) => {
           const userAttendance = state.attendance.filter((a) => a.userId === u.id);
-          const att = getLatestTodayOrOpenAttendance(userAttendance, todayStr);
-          const punchIn = att?.punchIn ?? null;
-          const punchOut = att?.punchOut ?? null;
+          const att =
+            (me?.id === u.id && activePunchIn?.record ? activePunchIn.record : null) ??
+            getLatestTodayOrOpenAttendance(userAttendance, todayStr);
+          const punchIn =
+            att?.punchIn ??
+            att?.punch_in_time ??
+            (me?.id === u.id ? (activePunchIn?.punchIn ?? activePunchIn?.punch_in_time) : null) ??
+            null;
+          const punchOut = att?.punchOut ?? att?.punch_out_time ?? null;
           const isOpenShift = Boolean(punchIn && !punchOut);
           const lastLoginAt = u.lastLoginAt ?? null;
           const lastActiveAt = u.lastActiveAt ?? null;
@@ -271,7 +330,11 @@ export function LiveAttendanceMonitor({
             punchIn,
             punchOut,
             isOpenShift,
-            activeHours: att ? getRecordActualHours(att, nowMs) : 0,
+            activeHours: att
+              ? getRecordActualHours(att, nowMs)
+              : punchIn
+                ? getRecordActualHours({ punchIn, punchOut }, nowMs)
+                : 0,
             taskProofCount: completedTasks.length,
             assignedTaskCount: assignedTasks.length,
             eodSubmitted,
@@ -293,8 +356,10 @@ export function LiveAttendanceMonitor({
       return a.fullName.localeCompare(b.fullName);
     });
   }, [
+    activePunchIn,
     employees,
     isLeadership,
+    me?.id,
     nowMs,
     recentUpdates,
     state.attendance,

@@ -63,9 +63,35 @@ export default defineConfig({
       host: "0.0.0.0",
       port: 3000,
       allowedHosts: true,
+      warmup: {
+        clientFiles: [
+          "./src/client.tsx",
+          "./src/router.tsx",
+          "./src/routes/__root.tsx",
+          "./src/routes/index.tsx",
+        ],
+        ssrFiles: [
+          "./src/server.ts",
+          "./src/router.tsx",
+          "./src/routes/__root.tsx",
+          "./src/routes/index.tsx",
+        ],
+      },
       watch: {
         ignored: ["**/.data/**", "**/.sace-uploads/**"],
       },
+    },
+    optimizeDeps: {
+      entries: ["src/client.tsx", "src/router.tsx", "src/routes/**/*.{ts,tsx}"],
+      exclude: [
+        "pg",
+        "nodemailer",
+        "firebase-admin",
+        "postgres",
+        "drizzle-orm",
+        "drizzle-orm/node-postgres",
+        "drizzle-orm/pg-core",
+      ],
     },
     build: {
       rolldownOptions: {

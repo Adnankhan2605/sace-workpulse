@@ -35,7 +35,12 @@ import {
 import { useApp, newId } from "@/lib/store";
 import { monthKey } from "@/lib/format";
 import { getClientSessionToken } from "@/lib/portal-session-client";
-import type { LeaderboardEntry, RecognitionAward } from "@/lib/types";
+import {
+  isTaskCompletedStatus,
+  isTaskWaitingForApprovalStatus,
+  type LeaderboardEntry,
+  type RecognitionAward,
+} from "@/lib/types";
 
 export const Route = createFileRoute("/leaderboard")({
   head: () => ({
@@ -128,9 +133,7 @@ function LeaderboardPage() {
       .filter((u) => u.active && u.id !== "u-superadmin" && u.email !== "superadmin@sace.com")
       .map((u) => {
         const userTasks = state.tasks.filter((t) => t.assigneeId === u.id);
-        const tasksDone = userTasks.filter(
-          (t) => t.status === "completed" || t.status === "approved",
-        ).length;
+        const tasksDone = userTasks.filter((t) => isTaskCompletedStatus(t.status)).length;
         const distinctPresentDates = new Set<string>();
         for (const a of state.attendance) {
           if (a.userId !== u.id || !a.date) continue;
@@ -209,6 +212,16 @@ function LeaderboardPage() {
         a.fullName.localeCompare(b.fullName),
     );
   }, [serverEntries, fallbackEntries, state.users]);
+
+  const waitingApprovalByUserId = React.useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of state.tasks) {
+      if (isTaskWaitingForApprovalStatus(t.status)) {
+        map.set(t.assigneeId, (map.get(t.assigneeId) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [state.tasks]);
 
   const allAwards = serverAwards ?? state.awards;
   const featured = allAwards.filter((a) => a.featured);
@@ -331,13 +344,20 @@ function LeaderboardPage() {
                       </span>
                     </td>
                     <td className="px-5 py-3">
-                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/25 bg-blue-500/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {r.tasksDone} {r.tasksDone === 1 ? "task" : "tasks"}
-                        <span className="text-[11px] font-normal text-muted-foreground">
-                          / {r.totalTasks}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/25 bg-blue-500/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {r.tasksDone} {r.tasksDone === 1 ? "task" : "tasks"}
+                          <span className="text-[11px] font-normal text-muted-foreground">
+                            / {r.totalTasks}
+                          </span>
                         </span>
-                      </span>
+                        {(waitingApprovalByUserId.get(r.userId) ?? 0) > 0 && (
+                          <span className="inline-flex items-center rounded-lg border border-purple-500/25 bg-purple-500/10 px-2 py-0.5 text-[11px] font-medium text-purple-700 dark:text-purple-300 tabular-nums">
+                            {waitingApprovalByUserId.get(r.userId)} Waiting for Approval
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-5 py-3 tabular-nums">{r.awardsCount}</td>
                     <td className="px-5 py-3 font-semibold text-primary tabular-nums">{r.score}</td>

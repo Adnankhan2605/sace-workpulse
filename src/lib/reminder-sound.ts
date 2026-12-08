@@ -91,7 +91,11 @@ export function inferNotificationEventType(
   }
   if (
     title.includes("task proof") ||
+    title.includes("proof submitted") ||
+    title.includes("waiting for approval") ||
     title.includes("submitted task") ||
+    body.includes("submitted proof") ||
+    body.includes("waiting for approval") ||
     body.includes("submitted task")
   ) {
     return "task_submitted";
