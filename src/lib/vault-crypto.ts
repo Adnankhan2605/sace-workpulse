@@ -1,6 +1,7 @@
 export interface VaultSecretPayload {
   username: string;
   secretValue: string;
+  url?: string;
   notes: string;
 }
 
@@ -11,6 +12,7 @@ export interface EncryptedVaultBundle {
 }
 
 export const MIN_VAULT_PASSWORD_LENGTH = 12;
+export const MIN_SHARED_PASSCODE_LENGTH = 4;
 const PBKDF2_ITERATIONS = 600_000;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -101,9 +103,11 @@ async function deriveAesKey(secret: string, salt: Uint8Array): Promise<CryptoKey
 export async function encryptVaultPayload(
   payload: VaultSecretPayload,
   password: string,
+  options?: { minLength?: number },
 ): Promise<EncryptedVaultBundle> {
-  if (password.length < MIN_VAULT_PASSWORD_LENGTH) {
-    throw new Error(`Vault passphrase must be at least ${MIN_VAULT_PASSWORD_LENGTH} characters.`);
+  const minLength = options?.minLength ?? MIN_VAULT_PASSWORD_LENGTH;
+  if (password.length < minLength) {
+    throw new Error(`Vault passphrase must be at least ${minLength} characters.`);
   }
   const cryptoApi = getCrypto();
   const salt = cryptoApi.getRandomValues(new Uint8Array(16));
@@ -152,6 +156,7 @@ export async function decryptVaultPayload(
       data: {
         username: parsed.username ?? "",
         secretValue: parsed.secretValue ?? "",
+        url: parsed.url ?? "",
         notes: parsed.notes ?? "",
       },
     };

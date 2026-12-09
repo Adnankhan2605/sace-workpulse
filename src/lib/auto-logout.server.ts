@@ -9,6 +9,7 @@ import {
   computeAutoLogoutSchedule,
   formatDateKeyInZone,
   formatTimeInZone,
+  isFixedShiftEnabled,
   resolvePortalTimeZone,
 } from "./geofence.ts";
 import { formatShiftDurationLabel, notifyLeadership } from "./portal-notifications.server.ts";
@@ -117,10 +118,22 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
       ...current,
     };
 
-    const config: OfficeGeofenceConfig = {
-      ...DEFAULT_OFFICE_GEOFENCE,
-      ...(baseState.officeGeofence ?? {}),
-    };
+    const {
+      loadAuthoritativeAttendanceFromPostgres,
+      loadAuthoritativeEodReportsFromPostgres,
+      loadAuthoritativeTasksFromPostgres,
+      loadCompanySettingsFromPostgres,
+      mergeOfficeGeofenceWithCompanySettings,
+      upsertAttendanceToPostgresTable,
+      upsertEodReportsToPostgresTable,
+      upsertTasksToPostgresTable,
+    } = await import("./portal-state.server.ts");
+
+    const companySettings = await loadCompanySettingsFromPostgres(baseState.officeGeofence);
+    const config: OfficeGeofenceConfig = mergeOfficeGeofenceWithCompanySettings(
+      baseState.officeGeofence,
+      companySettings,
+    );
 
     if (config.autoLogoutEnabled === false) {
       return { processed: 0 };
@@ -129,15 +142,6 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
     const portalTz = resolvePortalTimeZone(config.portalTimeZone);
     const publicUsers = stripCredentialsFromUsers(userRows.map(toPublicUser));
     const userById = new Map<string, User>(publicUsers.map((u) => [u.id, u]));
-
-    const {
-      loadAuthoritativeAttendanceFromPostgres,
-      loadAuthoritativeEodReportsFromPostgres,
-      loadAuthoritativeTasksFromPostgres,
-      upsertAttendanceToPostgresTable,
-      upsertEodReportsToPostgresTable,
-      upsertTasksToPostgresTable,
-    } = await import("./portal-state.server.ts");
     const [authoritativeAttendance, authoritativeEods, authoritativeTasks] = await Promise.all([
       loadAuthoritativeAttendanceFromPostgres(baseState.attendance),
       loadAuthoritativeEodReportsFromPostgres(baseState.eodReports),
@@ -202,6 +206,7 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
       );
 
       const canonicalIstDate = formatDateKeyInZone(new Date(att.punchIn), "Asia/Kolkata");
+      const isFlexibleEmp = !isFixedShiftEnabled(emp, config);
       const closedRecord: AttendanceRecord = {
         ...att,
         date: canonicalIstDate,
@@ -212,7 +217,14 @@ export async function runAutoLogoutSweep(options?: { force?: boolean }): Promise
         autoLogoutAt: schedule.autoLogoutAt,
         autoLoggedOut: true,
         hours: totalHours,
-        status: totalHours >= 9 || (att.lateMinutes ?? 0) <= 0 ? "present" : "late",
+        ...(isFlexibleEmp ? { lateMinutes: 0, requiredLogoutAt: null } : {}),
+        status: isFlexibleEmp
+          ? totalHours >= 9
+            ? "present"
+            : "in_progress"
+          : totalHours >= 9 || (att.lateMinutes ?? 0) <= 0
+            ? "present"
+            : "late",
       };
       nextAttendance[i] = closedRecord;
       closedAttendanceToPersist.push(closedRecord);

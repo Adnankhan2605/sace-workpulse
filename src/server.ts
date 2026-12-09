@@ -540,17 +540,24 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
         message = firstIssue.message;
       }
     }
-    const lower = message.toLowerCase();
-    const status = message.startsWith("Forbidden:")
+    const isRuntimeError =
+      /is not a function|is not defined|Cannot read properties|TypeError|RangeError|SyntaxError/i.test(
+        message,
+      );
+    const safeMessage = isRuntimeError ? "Unable to process message request right now." : message;
+    const lower = safeMessage.toLowerCase();
+    const status = safeMessage.startsWith("Forbidden:")
       ? 403
       : lower.includes("not found")
         ? 404
         : lower.includes("too many requests")
           ? 429
-          : message.startsWith("Database error:")
+          : safeMessage.startsWith("Database error:")
             ? 503
-            : 400;
-    return json({ ok: false, error: message }, status);
+            : isRuntimeError
+              ? 500
+              : 400;
+    return json({ ok: false, error: safeMessage }, status);
   }
 }
 
@@ -1181,9 +1188,12 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
     );
   }
 
-  const [, attendanceStatus] = await Promise.all([
+  const [{ loadCompanySettingsFromPostgres }, { isFixedShiftEnabled, isGeoFencingEnabled }] =
+    await Promise.all([import("./lib/portal-state.server.ts"), import("./lib/geofence.ts")]);
+  const [, attendanceStatus, companySettings] = await Promise.all([
     touchUserLastActive(auth.userId),
     getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
+    loadCompanySettingsFromPostgres(),
   ]);
 
   return json(
@@ -1194,6 +1204,9 @@ async function handleAttendanceStatusApi(request: Request): Promise<Response | n
       todayRecord: attendanceStatus.todayRecord,
       attendance: attendanceStatus.attendance,
       pendingPreviousEod: attendanceStatus.pendingPreviousEod,
+      geoFencingEnabled: isGeoFencingEnabled(auth.user, companySettings),
+      fixedShiftEnabled: isFixedShiftEnabled(auth.user, companySettings),
+      companySettings,
     },
     200,
   );
@@ -1918,19 +1931,34 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
         return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
       }
       const { getEffectivePermissionsForUser } = await import("./lib/permissions.server.ts");
-      const [lastActiveAt, permissions, attendanceStatus] = await Promise.all([
+      const { loadCompanySettingsFromPostgres } = await import("./lib/portal-state.server.ts");
+      const { isFixedShiftEnabled, isGeoFencingEnabled } = await import("./lib/geofence.ts");
+      const [lastActiveAt, permissions, attendanceStatus, companySettings] = await Promise.all([
         touchUserLastActive(auth.userId),
         getEffectivePermissionsForUser(auth.userId, auth.role),
         getAttendanceStatusForUser(auth.userId, auth.user.workMode, auth.role),
+        loadCompanySettingsFromPostgres(),
       ]);
+      const effectiveGeo = isGeoFencingEnabled(auth.user, companySettings);
+      const effectiveFixed = isFixedShiftEnabled(auth.user, companySettings);
       return json(
         {
           ok: true,
-          user: { ...auth.user, lastActiveAt },
+          user: {
+            ...auth.user,
+            lastActiveAt,
+            geoFencingEnabled: auth.user.geoFencingEnabled ?? effectiveGeo,
+            geoFenceMandatory: auth.user.geoFenceMandatory ?? effectiveGeo,
+            fixedShiftEnabled: auth.user.fixedShiftEnabled ?? effectiveFixed,
+            fixedShift: auth.user.fixedShift ?? effectiveFixed,
+          },
           permissions,
           activePunchIn: attendanceStatus.activePunchIn,
           todayRecord: attendanceStatus.todayRecord,
           pendingPreviousEod: attendanceStatus.pendingPreviousEod,
+          companySettings,
+          geoFencingEnabled: effectiveGeo,
+          fixedShiftEnabled: effectiveFixed,
         },
         200,
       );
@@ -2229,12 +2257,24 @@ async function handleVaultApi(request: Request): Promise<Response | null> {
   }
 
   try {
-    const { listVaultItemsForAuth, upsertVaultItemForAuth, deleteVaultItemForAuth } =
-      await import("./lib/portal-state.server.ts");
+    const {
+      listVaultItemsForAuth,
+      upsertVaultItemForAuth,
+      deleteVaultItemForAuth,
+      unlockVaultItemForAuth,
+    } = await import("./lib/portal-state.server.ts");
     const caller = { userId: auth.userId, role: auth.role };
 
     if (request.method === "GET" && url.pathname === "/api/vault") {
       const result = await listVaultItemsForAuth(caller);
+      return json(result, 200);
+    }
+
+    const unlockMatch = url.pathname.match(/^\/api\/vault\/([^/]+)\/unlock$/);
+    if (request.method === "POST" && unlockMatch?.[1]) {
+      const vaultId = decodeURIComponent(unlockMatch[1]).trim();
+      const bodyPayload = (await request.json().catch(() => ({}))) as unknown;
+      const result = await unlockVaultItemForAuth(caller, vaultId, bodyPayload);
       return json(result, 200);
     }
 
@@ -2420,8 +2460,13 @@ async function handleSupportTicketsApi(request: Request): Promise<Response | nul
     return json(result, 200);
   } catch (err) {
     console.error("[Support Tickets API Error]", err);
-    const message = err instanceof Error ? err.message : "Failed to save support ticket.";
-    const status = message.toLowerCase().includes("forbidden") ? 403 : 400;
+    const rawMessage = err instanceof Error ? err.message : "Failed to save support ticket.";
+    const isRuntimeError =
+      /is not a function|is not defined|Cannot read properties|TypeError|RangeError|SyntaxError/i.test(
+        rawMessage,
+      );
+    const message = isRuntimeError ? "Unable to process support ticket right now." : rawMessage;
+    const status = message.toLowerCase().includes("forbidden") ? 403 : isRuntimeError ? 500 : 400;
     return json({ ok: false, success: false, error: message }, status);
   }
 }
@@ -2475,7 +2520,11 @@ async function handleLeaderboardApi(request: Request): Promise<Response | null> 
 
 async function handleSettingsConfigApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
-  if (url.pathname !== "/api/settings/geofence" && url.pathname !== "/api/settings/branding") {
+  if (
+    url.pathname !== "/api/settings" &&
+    url.pathname !== "/api/settings/geofence" &&
+    url.pathname !== "/api/settings/branding"
+  ) {
     return null;
   }
 
@@ -2487,10 +2536,6 @@ async function handleSettingsConfigApi(request: Request): Promise<Response | nul
         "cache-control": "no-store",
       },
     });
-
-  if (request.method !== "POST" && request.method !== "PUT") {
-    return json({ ok: false, error: "Method not allowed." }, 405);
-  }
 
   const { hasPostgresConfig } = await import("./db/index.ts");
   if (!hasPostgresConfig()) {
@@ -2509,8 +2554,32 @@ async function handleSettingsConfigApi(request: Request): Promise<Response | nul
     return json({ ok: false, error: "Unauthorized: Please sign in to continue." }, 401);
   }
 
+  if (url.pathname === "/api/settings" && request.method === "GET") {
+    try {
+      const { getCompanySettingsForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await getCompanySettingsForAuth();
+      return json(result, 200);
+    } catch (err) {
+      console.error("[Settings Get API Error]", err);
+      const message = err instanceof Error ? err.message : "Failed to load settings.";
+      return json({ ok: false, error: message }, 500);
+    }
+  }
+
+  if (request.method !== "POST" && request.method !== "PUT") {
+    return json({ ok: false, error: "Method not allowed." }, 405);
+  }
+
   try {
     const payload = await request.json();
+    if (url.pathname === "/api/settings") {
+      const { saveCompanySettingsForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await saveCompanySettingsForAuth(
+        { userId: auth.userId, role: auth.role },
+        payload,
+      );
+      return json(result, 200);
+    }
     if (url.pathname === "/api/settings/geofence") {
       const { saveOfficeGeofenceConfigForAuth } = await import("./lib/portal-state.server.ts");
       const result = await saveOfficeGeofenceConfigForAuth(

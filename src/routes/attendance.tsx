@@ -55,8 +55,16 @@ import {
   formatMinutesDuration,
   formatShiftTime12h,
   getEffectiveLogoutConstraint,
+  isFixedShiftEnabled,
 } from "@/lib/geofence";
-import { fmtTime, getRecordActualHours, hoursLabel, titleCase } from "@/lib/format";
+import {
+  fmtTime,
+  getRecordActualHours,
+  hoursLabel,
+  titleCase,
+  toSafeDate,
+  toSafeIsoStringOrNow,
+} from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
   AttendanceRecord,
@@ -91,8 +99,30 @@ export const Route = createFileRoute("/attendance")({
   ),
 });
 
+const DAY_NAMES_FULL = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+
+function isUserScheduledWeekOff(u: User | undefined, d: Date): boolean {
+  const wd = d.getDay();
+  const dayName = DAY_NAMES_FULL[wd] ?? "";
+  if (u && Array.isArray(u.weekOffs) && u.weekOffs.length > 0) {
+    return u.weekOffs.some(
+      (w) => String(w).toLowerCase() === dayName.toLowerCase() || Number(w) === wd,
+    );
+  }
+  return wd === 0 || wd === 6;
+}
+
 const DOT: Record<AttendanceStatus, string> = {
   present: "bg-success/12 border-success/30",
+  in_progress: "bg-teal-500/12 border-teal-500/35",
   late: "bg-warning/15 border-warning/35",
   casual_leave: "bg-brand-purple/12 border-brand-purple/30",
   sick_leave: "bg-info/12 border-info/30",
@@ -205,7 +235,9 @@ function AttendancePage() {
 
     setGeofenceError(null);
     const lateInfo =
-      res.lateMinutes && res.lateMinutes > 0
+      isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence) &&
+      res.lateMinutes &&
+      res.lateMinutes > 0
         ? ` You are late by ${formatMinutesDuration(res.lateMinutes)} (shift starts ${formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).`
         : "";
     toast.success(
@@ -299,8 +331,14 @@ function AttendancePage() {
       )
         return false;
       if (statusFilter === "absent" && item.status !== "absent") return false;
+      if (statusFilter === "in_progress" && item.status !== "in_progress") return false;
       if (statusFilter === "late" && item.status !== "late") return false;
-      if (statusFilter === "present" && item.status !== "present" && item.status !== "late")
+      if (
+        statusFilter === "present" &&
+        item.status !== "present" &&
+        item.status !== "late" &&
+        item.status !== "in_progress"
+      )
         return false;
     }
     return true;
@@ -484,6 +522,7 @@ function AttendancePage() {
           Boolean(a.autoLoggedOut) ||
           (a.hours ?? 0) > 0 ||
           a.status === "present" ||
+          a.status === "in_progress" ||
           a.status === "late",
       ) ??
       matching[0];
@@ -504,11 +543,18 @@ function AttendancePage() {
 
     if (!rawRec && !matchingEod) return undefined;
 
+    const resolvedUser = state.users.find((u) => u.id === userId);
+    const isFlexUser = !isFixedShiftEnabled(
+      resolvedUser,
+      state.companySettings ?? state.officeGeofence,
+    );
+
     if (rawRec && !matchingEod) {
       return {
         ...rawRec,
         punchIn: rawRec.punchIn ?? rawRec.punch_in_time ?? null,
         punchOut: rawRec.punchOut ?? rawRec.punch_out_time ?? rawRec.autoLogoutAt ?? null,
+        ...(isFlexUser ? { lateMinutes: 0 } : {}),
       };
     }
 
@@ -524,10 +570,11 @@ function AttendancePage() {
       dateKey(new Date(matchingEod.submittedAt)) === key
         ? matchingEod.submittedAt
         : `${key}T18:24:00.000Z`);
+    const outDate = toSafeDate(rawOut);
     const rawIn =
       rawRec?.punchIn ??
       rawRec?.punch_in_time ??
-      new Date(Date.parse(rawOut) - mergedHours * 3_600_000).toISOString();
+      toSafeIsoStringOrNow(outDate ? outDate.getTime() - mergedHours * 3_600_000 : null);
 
     return {
       ...(rawRec ?? {
@@ -540,7 +587,8 @@ function AttendancePage() {
       punch_in_time: rawIn,
       punch_out_time: rawOut,
       hours: mergedHours,
-      status: mergedHours >= 9 ? "present" : "late",
+      ...(isFlexUser ? { lateMinutes: 0 } : {}),
+      status: mergedHours >= 9 ? "present" : isFlexUser ? "in_progress" : "late",
       autoLoggedOut: Boolean(rawRec?.autoLoggedOut || matchingEod?.autoLoggedOut),
       autoLogoutAt: rawRec?.autoLogoutAt ?? (matchingEod?.autoLoggedOut ? rawOut : null),
     };
@@ -560,15 +608,15 @@ function AttendancePage() {
   let workingDays = 0;
   let holidayWeekdays = 0;
   let presentDays = 0;
+  let inProgressDays = 0;
   let lateDays = 0;
   let absents = 0;
   for (let i = 1; i <= daysInMonth; i++) {
     const d = new Date(year, month, i);
-    const dayOfWeek = d.getDay();
-    const isWk = dayOfWeek !== 0 && dayOfWeek !== 6;
+    const isWorkday = !isUserScheduledWeekOff(target, d);
     const dKey = calendarDateKey(d);
     const isHoliday = (state.holidays || []).some((h: CompanyHoliday) => h.date === dKey);
-    if (isWk) {
+    if (isWorkday) {
       if (isHoliday) {
         holidayWeekdays++;
       } else {
@@ -577,6 +625,7 @@ function AttendancePage() {
     }
     const st = attendanceStatus(target.id, d);
     if (st === "present") presentDays++;
+    if (st === "in_progress") inProgressDays++;
     if (st === "late") lateDays++;
     if (st === "absent") absents++;
     const dayRec = recordFor(d);
@@ -588,6 +637,8 @@ function AttendancePage() {
   // 9-hour shift target per working day (deduct 9h per holiday falling on a scheduled workday)
   const holidayDeductedHours = holidayWeekdays * 9;
   const expectedHours = Math.max(0, workingDays * 9);
+  const remainingHours = Math.max(0, expectedHours - totalHours);
+  const surplusHours = Math.max(0, totalHours - expectedHours);
   const attendanceRate =
     expectedHours > 0 ? Math.min(100, Math.round((totalHours / expectedHours) * 100)) : 0;
 
@@ -654,6 +705,7 @@ function AttendancePage() {
                 onClick={handlePunchOutClick}
                 className="gap-2"
                 title={
+                  isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence) &&
                   logoutConstraint.lateMinutes > 0
                     ? `Punch out and submit End-of-Day report (Late by ${formatMinutesDuration(logoutConstraint.lateMinutes)})`
                     : canPunchOut
@@ -720,7 +772,17 @@ function AttendancePage() {
         </div>
       )}
 
-      {isPunchedIn && logoutConstraint.lateMinutes > 0 && (
+      {isPunchedIn && !isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence) ? (
+        <div
+          role="status"
+          className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-4 py-2.5 text-xs text-teal-900 dark:text-teal-200 tabular-nums"
+        >
+          <span>Flexible Shift • 9h/day Target · Punched in at {fmtTime(myPunchInToday)}.</span>
+          <span className="font-semibold shrink-0">Punch in &amp; out anytime</span>
+        </div>
+      ) : isPunchedIn &&
+        isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence) &&
+        logoutConstraint.lateMinutes > 0 ? (
         <div
           role="status"
           className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 tabular-nums"
@@ -732,7 +794,7 @@ function AttendancePage() {
           </span>
           <span className="font-semibold shrink-0">Informational only · Punch out anytime</span>
         </div>
-      )}
+      ) : null}
 
       {isPunchedIn && !canPunchOutByTasks && (
         <div
@@ -953,7 +1015,8 @@ function AttendancePage() {
                     <SelectItem value="working">Currently Working</SelectItem>
                     <SelectItem value="completed">Completed Day</SelectItem>
                     <SelectItem value="present">Present (≥ 9h)</SelectItem>
-                    <SelectItem value="late">Late / In Progress (&lt; 9h)</SelectItem>
+                    <SelectItem value="in_progress">In Progress / Active (&lt; 9h)</SelectItem>
+                    <SelectItem value="late">Late (&lt; 9h)</SelectItem>
                     <SelectItem value="leave">On Leave</SelectItem>
                     <SelectItem value="absent">Absent</SelectItem>
                   </SelectContent>
@@ -1094,6 +1157,14 @@ function AttendancePage() {
                                       </p>
                                       <p className="text-xs text-muted-foreground truncate">
                                         {user.designation}
+                                        {!isFixedShiftEnabled(
+                                          user,
+                                          state.companySettings ?? state.officeGeofence,
+                                        ) ? (
+                                          <span className="ml-1.5 text-[11px] font-medium text-teal-600 dark:text-teal-400">
+                                            · Flexible • 9h/day
+                                          </span>
+                                        ) : null}
                                       </p>
                                     </div>
                                   </div>
@@ -1107,19 +1178,23 @@ function AttendancePage() {
                                       <span className="font-semibold text-foreground block">
                                         {fmtTime(record.punchIn)}
                                       </span>
-                                      {(() => {
-                                        const recLateMins = getEffectiveLogoutConstraint(
-                                          record,
-                                          state.officeGeofence,
-                                          undefined,
-                                          user,
-                                        ).lateMinutes;
-                                        return recLateMins > 0 ? (
-                                          <span className="block text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                                            Late by {formatMinutesDuration(recLateMins)}
-                                          </span>
-                                        ) : null;
-                                      })()}
+                                      {isFixedShiftEnabled(
+                                        user,
+                                        state.companySettings ?? state.officeGeofence,
+                                      ) &&
+                                        (() => {
+                                          const recLateMins = getEffectiveLogoutConstraint(
+                                            record,
+                                            state.officeGeofence,
+                                            undefined,
+                                            user,
+                                          ).lateMinutes;
+                                          return recLateMins > 0 ? (
+                                            <span className="block text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                              Late by {formatMinutesDuration(recLateMins)}
+                                            </span>
+                                          ) : null;
+                                        })()}
                                       {record.geofenceStatus && (
                                         <span className="text-[11px] text-muted-foreground">
                                           {record.geofenceStatus}
@@ -1156,23 +1231,30 @@ function AttendancePage() {
                                 </td>
                                 <td className="px-4 py-4">
                                   {isCurrentlyWorking ? (
-                                    <StatusPill
-                                      value={getRecordActualHours(record) >= 9 ? "present" : "late"}
-                                      label={
-                                        getRecordActualHours(record) >= 9
-                                          ? "Present (≥ 9h)"
-                                          : "Working (< 9h)"
-                                      }
-                                    />
+                                    getRecordActualHours(record) >= 9 ? (
+                                      <StatusPill value="present" label="Present (≥ 9h)" />
+                                    ) : !isFixedShiftEnabled(
+                                        user,
+                                        state.companySettings ?? state.officeGeofence,
+                                      ) ? (
+                                      <StatusPill
+                                        value="active_shift"
+                                        label="In Progress / Active"
+                                      />
+                                    ) : (
+                                      <StatusPill value="late" label="Working (< 9h)" />
+                                    )
                                   ) : record?.punchOut ? (
-                                    <StatusPill
-                                      value={getRecordActualHours(record) >= 9 ? "present" : "late"}
-                                      label={
-                                        getRecordActualHours(record) >= 9
-                                          ? "Present (≥ 9h)"
-                                          : "Late (< 9h)"
-                                      }
-                                    />
+                                    getRecordActualHours(record) >= 9 ? (
+                                      <StatusPill value="present" label="Present (≥ 9h)" />
+                                    ) : !isFixedShiftEnabled(
+                                        user,
+                                        state.companySettings ?? state.officeGeofence,
+                                      ) ? (
+                                      <StatusPill value="active_shift" label="In Progress (< 9h)" />
+                                    ) : (
+                                      <StatusPill value="late" label="Late (< 9h)" />
+                                    )
                                   ) : leave ? (
                                     <StatusPill
                                       value={
@@ -1180,6 +1262,8 @@ function AttendancePage() {
                                       }
                                       label={`${titleCase(leave.type)} Leave`}
                                     />
+                                  ) : status === "in_progress" ? (
+                                    <StatusPill value="active_shift" label="In Progress / Active" />
                                   ) : status === "late" ? (
                                     <StatusPill value="late" label="Late (< 9h)" />
                                   ) : (
@@ -1242,8 +1326,11 @@ function AttendancePage() {
               monthRecords={monthRecords}
               totalHours={totalHours}
               expectedHours={expectedHours}
+              remainingHours={remainingHours}
+              surplusHours={surplusHours}
               attendanceRate={attendanceRate}
               presentDays={presentDays}
+              inProgressDays={inProgressDays}
               lateDays={lateDays}
               workingDays={workingDays}
               holidayWeekdays={holidayWeekdays}
@@ -1278,8 +1365,11 @@ function AttendancePage() {
           monthRecords={monthRecords}
           totalHours={totalHours}
           expectedHours={expectedHours}
+          remainingHours={remainingHours}
+          surplusHours={surplusHours}
           attendanceRate={attendanceRate}
           presentDays={presentDays}
+          inProgressDays={inProgressDays}
           lateDays={lateDays}
           workingDays={workingDays}
           holidayWeekdays={holidayWeekdays}
@@ -1318,8 +1408,11 @@ interface CalendarViewProps {
   monthRecords: AttendanceRecord[];
   totalHours: number;
   expectedHours: number;
+  remainingHours: number;
+  surplusHours: number;
   attendanceRate: number;
   presentDays: number;
+  inProgressDays: number;
   lateDays: number;
   workingDays: number;
   holidayWeekdays: number;
@@ -1353,8 +1446,11 @@ function AttendanceCalendarView(props: CalendarViewProps) {
     monthRecords,
     totalHours,
     expectedHours,
+    remainingHours,
+    surplusHours,
     attendanceRate,
     presentDays,
+    inProgressDays,
     lateDays,
     workingDays,
     holidayWeekdays,
@@ -1385,10 +1481,12 @@ function AttendanceCalendarView(props: CalendarViewProps) {
       )
       .map((u) => {
         let uPresent = 0;
+        let uInProgress = 0;
         let uLate = 0;
         let uAbsent = 0;
         let uLeave = 0;
         let uHours = 0;
+        let uWorkingDays = 0;
         const dailyStatuses: {
           day: number;
           date: Date;
@@ -1399,8 +1497,14 @@ function AttendanceCalendarView(props: CalendarViewProps) {
         for (let i = 1; i <= daysInMonth; i++) {
           const d = new Date(year, month, i);
           const dKey = `${monthPrefix}-${String(i).padStart(2, "0")}`;
+          const isWorkday = !isUserScheduledWeekOff(u, d);
+          const isHoliday = (state.holidays || []).some((h: CompanyHoliday) => h.date === dKey);
+          if (isWorkday && !isHoliday) {
+            uWorkingDays++;
+          }
           const st = attendanceStatus(u.id, d);
           if (st === "present") uPresent++;
+          else if (st === "in_progress") uInProgress++;
           else if (st === "late") uLate++;
           else if (st === "absent") uAbsent++;
           else if (st === "casual_leave" || st === "sick_leave") uLeave++;
@@ -1439,6 +1543,7 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                 Boolean(a.autoLoggedOut) ||
                 (a.hours ?? 0) > 0 ||
                 a.status === "present" ||
+                a.status === "in_progress" ||
                 a.status === "late",
             ) ??
             matching[0];
@@ -1464,13 +1569,19 @@ function AttendanceCalendarView(props: CalendarViewProps) {
           });
         }
 
+        const uExpectedHours = Math.max(0, uWorkingDays * 9);
         return {
           user: u,
           present: uPresent,
+          inProgress: uInProgress,
           late: uLate,
           absent: uAbsent,
           leave: uLeave,
           totalHours: uHours,
+          workingDays: uWorkingDays,
+          expectedHours: uExpectedHours,
+          remainingHours: Math.max(0, uExpectedHours - uHours),
+          surplusHours: Math.max(0, uHours - uExpectedHours),
           dailyStatuses,
         };
       });
@@ -1480,11 +1591,20 @@ function AttendanceCalendarView(props: CalendarViewProps) {
     daysInMonth,
     year,
     month,
+    monthPrefix,
     attendanceStatus,
     state.attendance,
     state.eodReports,
+    state.holidays,
     todayIstKey,
   ]);
+
+  const targetIsFlexible = !isFixedShiftEnabled(
+    target,
+    state.companySettings ?? state.officeGeofence,
+  );
+  const targetProgressPct =
+    expectedHours > 0 ? Math.min(100, Math.round((totalHours / expectedHours) * 100)) : 0;
 
   return (
     <>
@@ -1522,10 +1642,28 @@ function AttendanceCalendarView(props: CalendarViewProps) {
             )}
           </div>
         )}
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {!isAllStaffMode &&
+            (targetIsFlexible ? (
+              <Badge
+                variant="outline"
+                className="border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300 text-[11px] font-semibold"
+              >
+                Flexible Shift • 9h/day Target
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="text-[11px] font-medium tabular-nums">
+                Shift:{" "}
+                {formatShiftTime12h(target.shiftStartTime || state.officeGeofence?.shiftStartTime)}{" "}
+                – {formatShiftTime12h(target.shiftEndTime || state.officeGeofence?.shiftEndTime)}
+              </Badge>
+            ))}
           <Badge variant="outline" className="text-[11px] font-medium">
-            9-Hour Shift Rule: Present (≥ 9h) · Late / In Progress (&lt; 9h) · Absent (No
-            Login/Punch)
+            9-Hour Rule: Present (≥ 9h) ·{" "}
+            {!isAllStaffMode && targetIsFlexible
+              ? "In Progress / Active (< 9h)"
+              : "In Progress / Late (< 9h)"}{" "}
+            · Absent (No Login/Punch)
           </Badge>
         </div>
       </div>
@@ -1539,8 +1677,8 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                 Monthly Attendance Calendar
               </CardTitle>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Inspect every staff member&apos;s monthly attendance under the 9-hour shift rule.
-                Click any staff row to inspect their individual daily calendar.
+                Inspect every staff member&apos;s monthly attendance against the 9h/working-day
+                target. Click any staff row to inspect their individual daily calendar.
               </p>
             </div>
             <div className="flex gap-1">
@@ -1571,10 +1709,10 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                       Staff Member
                     </th>
                     <th className="px-3 py-3 font-semibold text-center">Present (≥9h)</th>
-                    <th className="px-3 py-3 font-semibold text-center">Late (&lt;9h)</th>
+                    <th className="px-3 py-3 font-semibold text-center">Active / Late (&lt;9h)</th>
                     <th className="px-3 py-3 font-semibold text-center">Absent</th>
                     <th className="px-3 py-3 font-semibold text-center">Leave</th>
-                    <th className="px-3 py-3 font-semibold text-center">Hours</th>
+                    <th className="px-3 py-3 font-semibold text-center">Hours / Target</th>
                     <th className="px-4 py-3 font-semibold min-w-[420px]">
                       Monthly Day-by-Day Strip (1–{daysInMonth})
                     </th>
@@ -1582,90 +1720,119 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/70">
-                  {allStaffMonthlyRows.map((row) => (
-                    <tr
-                      key={row.user.id}
-                      onClick={() => setSelectedUserId(row.user.id)}
-                      className="cursor-pointer transition-colors hover:bg-muted/30"
-                    >
-                      <td className="px-4 py-3 sticky left-0 bg-card/95 z-10">
-                        <div className="flex items-center gap-2.5">
-                          <Initials
-                            name={row.user.fullName}
-                            color={row.user.avatarColor}
-                            src={row.user.avatarUrl}
-                            size={30}
-                          />
-                          <div className="min-w-0">
-                            <p className="font-semibold text-foreground truncate">
-                              {row.user.fullName}
-                            </p>
-                            <p className="text-[11px] text-muted-foreground truncate">
-                              {row.user.designation} · {row.user.department || "General"}
-                            </p>
+                  {allStaffMonthlyRows.map((row) => {
+                    const rowFlex = !isFixedShiftEnabled(
+                      row.user,
+                      state.companySettings ?? state.officeGeofence,
+                    );
+                    return (
+                      <tr
+                        key={row.user.id}
+                        onClick={() => setSelectedUserId(row.user.id)}
+                        className="cursor-pointer transition-colors hover:bg-muted/30"
+                      >
+                        <td className="px-4 py-3 sticky left-0 bg-card/95 z-10">
+                          <div className="flex items-center gap-2.5">
+                            <Initials
+                              name={row.user.fullName}
+                              color={row.user.avatarColor}
+                              src={row.user.avatarUrl}
+                              size={30}
+                            />
+                            <div className="min-w-0">
+                              <p className="font-semibold text-foreground truncate">
+                                {row.user.fullName}
+                              </p>
+                              <p className="text-[11px] text-muted-foreground truncate">
+                                {row.user.designation} · {row.user.department || "General"}
+                                {rowFlex ? (
+                                  <span className="ml-1 font-medium text-teal-600 dark:text-teal-400">
+                                    · Flexible • 9h/day
+                                  </span>
+                                ) : null}
+                              </p>
+                            </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 text-center font-semibold text-success tabular-nums">
-                        {row.present}
-                      </td>
-                      <td className="px-3 py-3 text-center font-semibold text-warning tabular-nums">
-                        {row.late}
-                      </td>
-                      <td className="px-3 py-3 text-center font-semibold text-destructive tabular-nums">
-                        {row.absent}
-                      </td>
-                      <td className="px-3 py-3 text-center font-semibold text-brand-purple tabular-nums">
-                        {row.leave}
-                      </td>
-                      <td className="px-3 py-3 text-center font-medium tabular-nums">
-                        {hoursLabel(row.totalHours)}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-1 flex-wrap">
-                          {row.dailyStatuses.map((ds) => {
-                            const dotBg =
-                              ds.status === "present"
-                                ? "bg-success text-white"
-                                : ds.status === "late"
-                                  ? "bg-warning text-black"
-                                  : ds.status === "absent"
-                                    ? "bg-destructive/80 text-white"
-                                    : ds.status === "casual_leave" || ds.status === "sick_leave"
-                                      ? "bg-brand-purple text-white"
-                                      : ds.status === "holiday"
-                                        ? "bg-amber-500 text-black"
-                                        : "bg-muted text-muted-foreground";
-                            return (
-                              <span
-                                key={ds.day}
-                                title={`Day ${ds.day}: ${titleCase(ds.status)}${ds.hours > 0 ? ` (${hoursLabel(ds.hours)})` : ""}`}
-                                className={cn(
-                                  "inline-flex h-5 w-5 items-center justify-center rounded text-[10px] font-semibold tabular-nums",
-                                  dotBg,
-                                )}
-                              >
-                                {ds.day}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 text-xs gap-1"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedUserId(row.user.id);
-                          }}
+                        </td>
+                        <td className="px-3 py-3 text-center font-semibold text-success tabular-nums">
+                          {row.present}
+                        </td>
+                        <td
+                          className={cn(
+                            "px-3 py-3 text-center font-semibold tabular-nums",
+                            rowFlex ? "text-teal-600 dark:text-teal-400" : "text-warning",
+                          )}
                         >
-                          <Eye className="h-3.5 w-3.5" /> Inspect
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
+                          {row.inProgress + row.late}
+                        </td>
+                        <td className="px-3 py-3 text-center font-semibold text-destructive tabular-nums">
+                          {row.absent}
+                        </td>
+                        <td className="px-3 py-3 text-center font-semibold text-brand-purple tabular-nums">
+                          {row.leave}
+                        </td>
+                        <td className="px-3 py-3 text-center font-medium tabular-nums">
+                          <div>
+                            {hoursLabel(row.totalHours)} / {hoursLabel(row.expectedHours)}
+                          </div>
+                          <div className="text-[10px] text-muted-foreground">
+                            {row.surplusHours > 0
+                              ? `+${hoursLabel(row.surplusHours)} surplus`
+                              : `${hoursLabel(row.remainingHours)} left`}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {row.dailyStatuses.map((ds) => {
+                              const dotBg =
+                                ds.status === "present"
+                                  ? "bg-success text-white"
+                                  : ds.status === "in_progress"
+                                    ? "bg-teal-500 text-white"
+                                    : ds.status === "late"
+                                      ? "bg-warning text-black"
+                                      : ds.status === "absent"
+                                        ? "bg-destructive/80 text-white"
+                                        : ds.status === "casual_leave" || ds.status === "sick_leave"
+                                          ? "bg-brand-purple text-white"
+                                          : ds.status === "holiday"
+                                            ? "bg-amber-500 text-black"
+                                            : "bg-muted text-muted-foreground";
+                              const statusLabel =
+                                ds.status === "in_progress"
+                                  ? "In Progress / Active"
+                                  : titleCase(ds.status);
+                              return (
+                                <span
+                                  key={ds.day}
+                                  title={`Day ${ds.day}: ${statusLabel}${ds.hours > 0 ? ` (${hoursLabel(ds.hours)})` : ""}`}
+                                  className={cn(
+                                    "inline-flex h-5 w-5 items-center justify-center rounded text-[10px] font-semibold tabular-nums",
+                                    dotBg,
+                                  )}
+                                >
+                                  {ds.day}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 text-xs gap-1"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedUserId(row.user.id);
+                            }}
+                          >
+                            <Eye className="h-3.5 w-3.5" /> Inspect
+                          </Button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1673,6 +1840,7 @@ function AttendanceCalendarView(props: CalendarViewProps) {
               {(
                 [
                   "present",
+                  "in_progress",
                   "late",
                   "casual_leave",
                   "sick_leave",
@@ -1680,9 +1848,13 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                   "week_off",
                   "holiday",
                 ] as AttendanceStatus[]
-              ).map((s) => (
-                <StatusPill key={s} value={s} />
-              ))}
+              ).map((s) =>
+                s === "in_progress" ? (
+                  <StatusPill key={s} value="active_shift" label="In Progress / Active" />
+                ) : (
+                  <StatusPill key={s} value={s} />
+                ),
+              )}
             </div>
           </CardContent>
         </Card>
@@ -1693,33 +1865,91 @@ function AttendanceCalendarView(props: CalendarViewProps) {
               label="Present (≥ 9h)"
               value={presentDays}
               hint={`${presentDays} of ${workingDays} working days`}
+              accent="success"
             />
+            {targetIsFlexible ? (
+              <StatCard
+                label="In Progress / Active"
+                value={inProgressDays}
+                hint="Punched in or < 9h worked"
+                accent="teal"
+              />
+            ) : (
+              <StatCard
+                label="Late / Active (< 9h)"
+                value={lateDays + inProgressDays}
+                hint="Logged in or < 9h shift"
+                accent="warning"
+              />
+            )}
             <StatCard
-              label="Late / Active (< 9h)"
-              value={lateDays}
-              hint="Logged in or < 9h shift"
-              accent="amber"
-            />
-            <StatCard
-              label="Total hours"
-              value={hoursLabel(totalHours)}
-              {...(expectedHours > 0
-                ? {
-                    hint: `${expectedHours}h target (9h/day)${holidayDeductedHours > 0 ? ` (-${holidayDeductedHours}h holidays)` : ""}`,
-                  }
-                : {})}
+              label="Monthly target"
+              value={hoursLabel(expectedHours)}
+              hint={`${workingDays} working days × 9h/day${holidayDeductedHours > 0 ? ` (-${holidayDeductedHours}h holidays)` : ""}`}
               accent="purple"
             />
             <StatCard
-              label="Attendance rate"
-              value={`${attendanceRate}%`}
-              {...(expectedHours > 0
-                ? { hint: `${hoursLabel(totalHours)} of ${expectedHours}h target` }
-                : {})}
+              label="Total hours worked"
+              value={hoursLabel(totalHours)}
+              hint={
+                expectedHours > 0
+                  ? surplusHours > 0
+                    ? `+${hoursLabel(surplusHours)} surplus · ${attendanceRate}%`
+                    : `${hoursLabel(remainingHours)} remaining · ${attendanceRate}%`
+                  : undefined
+              }
               accent="teal"
             />
-            <StatCard label="Absent days" value={absents} accent="success" />
+            <StatCard label="Absent days" value={absents} accent="primary" />
           </div>
+
+          <Card className="rounded-2xl border-border/70">
+            <CardContent className="p-4 sm:p-5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-foreground">
+                    Monthly Target Progress ({workingDays} working days × 9h)
+                  </span>
+                  {targetIsFlexible ? (
+                    <span className="rounded-full bg-teal-500/12 px-2 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                      Flexible Shift • No lateness penalty
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-3 tabular-nums text-muted-foreground">
+                  <span>
+                    Target: <strong className="text-foreground">{hoursLabel(expectedHours)}</strong>
+                  </span>
+                  <span>
+                    Worked: <strong className="text-foreground">{hoursLabel(totalHours)}</strong>
+                  </span>
+                  <span
+                    className={cn(
+                      "font-semibold",
+                      surplusHours > 0 ? "text-success" : "text-foreground",
+                    )}
+                  >
+                    {surplusHours > 0
+                      ? `Surplus: +${hoursLabel(surplusHours)}`
+                      : `Remaining: ${hoursLabel(remainingHours)}`}
+                  </span>
+                </div>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className={cn(
+                    "h-full rounded-full transition-all",
+                    surplusHours > 0 || targetProgressPct >= 100
+                      ? "bg-success"
+                      : targetIsFlexible
+                        ? "bg-teal-500"
+                        : "bg-primary",
+                  )}
+                  style={{ width: `${targetProgressPct}%` }}
+                />
+              </div>
+            </CardContent>
+          </Card>
 
           <Card className="rounded-2xl">
             <CardHeader className="flex-row items-center justify-between">
@@ -1797,7 +2027,7 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                           </span>
                         ) : status === "present" ? (
                           `${fmtTime(rec?.punchIn)}–${rec?.punchOut ? fmtTime(rec.punchOut) : "Active"}`
-                        ) : status === "late" ? (
+                        ) : status === "in_progress" || status === "late" ? (
                           rec?.punchIn ? (
                             `${fmtTime(rec.punchIn)}–${rec.punchOut ? fmtTime(rec.punchOut) : "Active"}`
                           ) : (
@@ -1815,12 +2045,21 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                           titleCase(status)
                         )}
                       </span>
-                      {(status === "present" || status === "late") && (
+                      {(status === "present" || status === "in_progress" || status === "late") && (
                         <span className="mt-0.5 hidden text-[10px] text-muted-foreground sm:block">
                           {holiday ? (
                             <span className="text-amber-500 font-medium">
                               Holiday Worked · {hoursLabel(actualHrs)}
                             </span>
+                          ) : targetIsFlexible ? (
+                            status === "in_progress" ? (
+                              <span className="text-teal-700 dark:text-teal-300 font-medium">
+                                {hoursLabel(actualHrs)} / 9h ·{" "}
+                                {rec && !rec.punchOut ? "Active" : "In Progress"}
+                              </span>
+                            ) : (
+                              `${hoursLabel(actualHrs)} · ${proofCount} proof${proofCount === 1 ? "" : "s"}`
+                            )
                           ) : (
                             (() => {
                               const cellLateMins = rec
@@ -1834,7 +2073,7 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                               if (cellLateMins > 0) {
                                 return `${hoursLabel(actualHrs)} / 9h · Late ${formatMinutesDuration(cellLateMins)}`;
                               }
-                              return status === "late"
+                              return status === "late" || status === "in_progress"
                                 ? `${hoursLabel(actualHrs)} / 9h · ${rec && !rec.punchOut ? "In Progress" : "Late (< 9h)"}`
                                 : `${hoursLabel(actualHrs)} · ${proofCount} proof${proofCount === 1 ? "" : "s"}`;
                             })()
@@ -1855,16 +2094,21 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                 {(
                   [
                     "present",
-                    "late",
+                    "in_progress",
+                    ...(targetIsFlexible ? [] : (["late"] as AttendanceStatus[])),
                     "casual_leave",
                     "sick_leave",
                     "absent",
                     "week_off",
                     "holiday",
                   ] as AttendanceStatus[]
-                ).map((s) => (
-                  <StatusPill key={s} value={s} />
-                ))}
+                ).map((s) =>
+                  s === "in_progress" ? (
+                    <StatusPill key={s} value="active_shift" label="In Progress / Active" />
+                  ) : (
+                    <StatusPill key={s} value={s} />
+                  ),
+                )}
               </div>
             </CardContent>
           </Card>
@@ -1902,14 +2146,30 @@ function AttendanceCalendarView(props: CalendarViewProps) {
                 </div>
               )}
               <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">Status (9h Shift Rule)</span>
-                <StatusPill value={attendanceStatus(target.id, selectedDay)} />
+                <span className="text-muted-foreground">Shift Policy</span>
+                <span className="text-xs font-medium text-foreground">
+                  {targetIsFlexible
+                    ? "Flexible Shift • 9h/day Target"
+                    : `Fixed Shift (${formatShiftTime12h(target.shiftStartTime || state.officeGeofence?.shiftStartTime)} – ${formatShiftTime12h(target.shiftEndTime || state.officeGeofence?.shiftEndTime)})`}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Status (9h Target Rule)</span>
+                {(() => {
+                  const dayStatus = attendanceStatus(target.id, selectedDay);
+                  return dayStatus === "in_progress" ? (
+                    <StatusPill value="active_shift" label="In Progress / Active" />
+                  ) : (
+                    <StatusPill value={dayStatus} />
+                  );
+                })()}
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Punch in</span>
                 <span>{fmtTime(selectedRecord?.punchIn)}</span>
               </div>
-              {selectedRecord?.punchIn &&
+              {!targetIsFlexible &&
+                selectedRecord?.punchIn &&
                 (() => {
                   const selLateMins = getEffectiveLogoutConstraint(
                     selectedRecord,

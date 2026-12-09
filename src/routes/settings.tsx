@@ -43,6 +43,8 @@ import {
   formatShiftTime12h,
   getConfiguredOffices,
   getShiftDurationMinutes,
+  isFixedShiftEnabled,
+  isGeoFencingEnabled,
   requestCurrentPosition,
 } from "@/lib/geofence";
 import { PASSWORD_POLICY_ERROR, isStrongPassword, validateAndNormalizeImage } from "@/lib/security";
@@ -90,7 +92,13 @@ function SettingsPage() {
   const [manualOpen, setManualOpen] = React.useState(false);
   const [manualDownloading, setManualDownloading] = React.useState(false);
 
-  const [geoEnabled, setGeoEnabled] = React.useState(currentGeofence.enabled);
+  const [geoEnabled, setGeoEnabled] = React.useState(
+    currentGeofence.geoFencingEnabled ?? currentGeofence.enabled ?? true,
+  );
+  const [fixedShiftEnabled, setFixedShiftEnabled] = React.useState(
+    state.companySettings?.fixedShiftEnabled ?? currentGeofence.fixedShiftEnabled ?? false,
+  );
+  const [applyToAllUsers, setApplyToAllUsers] = React.useState(true);
   const [offices, setOffices] = React.useState<OfficeLocation[]>(() =>
     getConfiguredOffices(currentGeofence),
   );
@@ -111,6 +119,7 @@ function SettingsPage() {
     currentGeofence.portalTimeZone ?? DEFAULT_PORTAL_TIMEZONE,
   );
   const [geoBusy, setGeoBusy] = React.useState(false);
+  const [policyBusy, setPolicyBusy] = React.useState(false);
   const [detectingOfficeId, setDetectingOfficeId] = React.useState<string | null>(null);
 
   const [dbHealth, setDbHealth] = React.useState<{
@@ -172,17 +181,20 @@ function SettingsPage() {
   }, [me]);
 
   React.useEffect(() => {
-    if (state.officeGeofence) {
-      setGeoEnabled(state.officeGeofence.enabled);
-      setOffices(getConfiguredOffices(state.officeGeofence));
-      setShiftStartTime(state.officeGeofence.shiftStartTime ?? "09:30");
-      setShiftEndTime(state.officeGeofence.shiftEndTime ?? "18:30");
-      setLateCarryoverEnabled(state.officeGeofence.lateCarryoverEnabled ?? true);
-      setAutoLogoutEnabled(state.officeGeofence.autoLogoutEnabled ?? true);
-      setAutoLogoutGraceMinutes(state.officeGeofence.autoLogoutGraceMinutes ?? 30);
-      setPortalTimeZone(state.officeGeofence.portalTimeZone ?? DEFAULT_PORTAL_TIMEZONE);
+    if (state.officeGeofence || state.companySettings) {
+      const og = state.officeGeofence ?? DEFAULT_OFFICE_GEOFENCE;
+      const cs = state.companySettings;
+      setGeoEnabled(cs?.geoFencingEnabled ?? og.geoFencingEnabled ?? og.enabled ?? true);
+      setFixedShiftEnabled(cs?.fixedShiftEnabled ?? og.fixedShiftEnabled ?? false);
+      setOffices(getConfiguredOffices(og));
+      setShiftStartTime(cs?.shiftStartTime ?? og.shiftStartTime ?? "09:30");
+      setShiftEndTime(cs?.shiftEndTime ?? og.shiftEndTime ?? "18:30");
+      setLateCarryoverEnabled(cs?.lateCarryoverEnabled ?? og.lateCarryoverEnabled ?? true);
+      setAutoLogoutEnabled(cs?.autoLogoutEnabled ?? og.autoLogoutEnabled ?? true);
+      setAutoLogoutGraceMinutes(cs?.autoLogoutGraceMinutes ?? og.autoLogoutGraceMinutes ?? 30);
+      setPortalTimeZone(cs?.portalTimeZone ?? og.portalTimeZone ?? DEFAULT_PORTAL_TIMEZONE);
     }
-  }, [state.officeGeofence]);
+  }, [state.officeGeofence, state.companySettings]);
 
   if (!me) {
     return null;
@@ -301,6 +313,9 @@ function SettingsPage() {
     setGeoBusy(true);
     const res = await saveOfficeGeofence({
       enabled: geoEnabled,
+      geoFencingEnabled: geoEnabled,
+      fixedShiftEnabled,
+      applyToAllUsers,
       officeName: primary.name,
       latitude: primary.latitude,
       longitude: primary.longitude,
@@ -319,7 +334,7 @@ function SettingsPage() {
       toast.error(res.error ?? "Failed to save office geofence configuration.");
       return;
     }
-    toast.success("Office geofencing, shift hours & Auto Logged Out settings saved.");
+    toast.success("Geo-fencing, fixed shift schedule & office settings saved.");
   }
 
   async function pickAvatar(file: File | undefined) {
@@ -456,6 +471,124 @@ function SettingsPage() {
       </Card>
 
       <div className="space-y-4">
+        <Card className="rounded-2xl border-border">
+          <CardContent className="space-y-4 p-5">
+            {(() => {
+              const primaryRadius = offices[0]?.radiusMeters ?? currentGeofence.radiusMeters ?? 35;
+              const myGeoEnabled = isGeoFencingEnabled(me, currentGeofence);
+              const myFixedEnabled = isFixedShiftEnabled(
+                me,
+                state.companySettings ?? currentGeofence,
+              );
+              const myShiftStart = formatShiftTime12h(
+                me.shiftStartTime || currentGeofence.shiftStartTime || "09:30",
+              );
+              const canEditOwnPolicy =
+                me.role === "super_admin" || (me.role === "admin" && canEditSettings);
+
+              const handleToggleMyPolicy = async (patch: {
+                geoFencingEnabled?: boolean;
+                fixedShiftEnabled?: boolean;
+              }) => {
+                if (!canEditOwnPolicy || policyBusy) return;
+                setPolicyBusy(true);
+                const res = await saveUser({
+                  userId: me.id,
+                  ...(patch.geoFencingEnabled !== undefined
+                    ? {
+                        geoFencingEnabled: patch.geoFencingEnabled,
+                        geoFenceMandatory: patch.geoFencingEnabled,
+                      }
+                    : {}),
+                  ...(patch.fixedShiftEnabled !== undefined
+                    ? {
+                        fixedShiftEnabled: patch.fixedShiftEnabled,
+                        fixedShift: patch.fixedShiftEnabled,
+                      }
+                    : {}),
+                });
+                setPolicyBusy(false);
+                if (!res.ok) {
+                  toast.error(res.error ?? "Could not update your attendance policy.");
+                  return;
+                }
+                toast.success("Your attendance policy override was saved.");
+              };
+
+              return (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="font-semibold text-foreground">
+                        Attendance &amp; Shift Preferences
+                      </h3>
+                      <p className="text-xs text-muted-foreground">
+                        {canEditOwnPolicy
+                          ? "Manage your personal geo-fencing and shift schedule overrides independently."
+                          : "Assigned by your Admin in Team & Accounts."}
+                      </p>
+                    </div>
+                    {me.workMode && (
+                      <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-semibold text-foreground">
+                        {me.workMode}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/20 p-3.5">
+                      <div className="space-y-0.5">
+                        <Label
+                          htmlFor="my-profile-geofence-toggle"
+                          className="text-xs font-semibold text-foreground"
+                        >
+                          Geo-Fencing (Office Location Check)
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground leading-relaxed">
+                          Require employees to be within the configured office radius (
+                          {primaryRadius}m) when punching in.
+                        </p>
+                      </div>
+                      <Switch
+                        id="my-profile-geofence-toggle"
+                        checked={myGeoEnabled}
+                        disabled={!canEditOwnPolicy || policyBusy || me.workMode === "WFH"}
+                        onCheckedChange={(checked) =>
+                          void handleToggleMyPolicy({ geoFencingEnabled: checked })
+                        }
+                      />
+                    </div>
+
+                    <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/20 p-3.5">
+                      <div className="space-y-0.5">
+                        <Label
+                          htmlFor="my-profile-fixed-shift-toggle"
+                          className="text-xs font-semibold text-foreground"
+                        >
+                          Fixed Shift Schedule ({myShiftStart} Start)
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground leading-relaxed">
+                          Enforce fixed shift start timing ({myShiftStart}) and late-arrival
+                          tracking. When OFF, employees can punch in/out anytime toward a 9-hour
+                          daily target.
+                        </p>
+                      </div>
+                      <Switch
+                        id="my-profile-fixed-shift-toggle"
+                        checked={myFixedEnabled}
+                        disabled={!canEditOwnPolicy || policyBusy}
+                        onCheckedChange={(checked) =>
+                          void handleToggleMyPolicy({ fixedShiftEnabled: checked })
+                        }
+                      />
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
+          </CardContent>
+        </Card>
+
         <Card className="rounded-2xl">
           <CardContent className="space-y-4 p-5">
             <h3 className="font-semibold">Security &amp; Password</h3>
@@ -651,6 +784,8 @@ function SettingsPage() {
     </div>
   );
 
+  const primaryRadiusMeters = offices[0]?.radiusMeters ?? currentGeofence.radiusMeters ?? 35;
+
   const geofenceContent = isAdmin ? (
     <Card className="max-w-3xl rounded-2xl border-border">
       <CardContent className="space-y-5 p-5">
@@ -660,26 +795,90 @@ function SettingsPage() {
               <MapPin className="h-4 w-4" />
             </div>
             <div>
-              <h3 className="font-semibold text-foreground">Office Geofencing &amp; Shift Hours</h3>
+              <h3 className="font-semibold text-foreground">Geo-Fencing &amp; Shift Policy</h3>
               <p className="text-xs text-muted-foreground">
-                Manage multiple office punch-in boundaries and standard shift login/logout times.
+                Configure office location check-in and fixed shift schedule rules independently.
               </p>
             </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <Label htmlFor="geofence-toggle" className="text-xs text-muted-foreground">
-              {geoEnabled ? "Active" : "Disabled"}
-            </Label>
-            <Switch
-              id="geofence-toggle"
-              checked={geoEnabled}
-              onCheckedChange={setGeoEnabled}
-              disabled={!canEditSettings || geoBusy}
-            />
           </div>
         </div>
 
         <form className="space-y-5" onSubmit={handleSaveGeofence}>
+          {/* Independent Toggles */}
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <MapPin className="h-4 w-4 text-primary" />
+                  <Label
+                    htmlFor="geofence-toggle"
+                    className="text-sm font-semibold text-foreground"
+                  >
+                    Geo-Fencing (Office Location Check)
+                  </Label>
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Require employees to be within the configured office radius ({primaryRadiusMeters}
+                  m) when punching in.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                <span className="text-xs font-medium text-muted-foreground">
+                  {geoEnabled ? "ON" : "OFF"}
+                </span>
+                <Switch
+                  id="geofence-toggle"
+                  checked={geoEnabled}
+                  onCheckedChange={setGeoEnabled}
+                  disabled={!canEditSettings || geoBusy}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-start justify-between gap-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-primary" />
+                  <Label
+                    htmlFor="fixed-shift-toggle"
+                    className="text-sm font-semibold text-foreground"
+                  >
+                    Fixed Shift Schedule ({formatShiftTime12h(shiftStartTime)} Start)
+                  </Label>
+                </div>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Enforce fixed shift start timing ({formatShiftTime12h(shiftStartTime)}) and
+                  late-arrival tracking. When OFF, employees can punch in/out anytime toward a
+                  9-hour daily target.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                <span className="text-xs font-medium text-muted-foreground">
+                  {fixedShiftEnabled ? "ON" : "OFF"}
+                </span>
+                <Switch
+                  id="fixed-shift-toggle"
+                  checked={fixedShiftEnabled}
+                  onCheckedChange={setFixedShiftEnabled}
+                  disabled={!canEditSettings || geoBusy}
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 rounded-lg border border-border/70 bg-background px-3.5 py-2.5 text-xs text-muted-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={applyToAllUsers}
+                onChange={(e) => setApplyToAllUsers(e.target.checked)}
+                disabled={!canEditSettings || geoBusy}
+                className="h-3.5 w-3.5 rounded border-border accent-primary"
+              />
+              <span>
+                Apply updated Geo-Fencing / Fixed Shift toggle changes to existing employee profiles
+                (uncheck to preserve individual overrides)
+              </span>
+            </label>
+          </div>
           {/* Standard Shift Login & Logout Schedule */}
           <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-4">
             <div className="flex items-center justify-between gap-2">

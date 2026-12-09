@@ -85,7 +85,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { fmtDate, fmtDateTime, fmtTime, titleCase } from "@/lib/format";
-import { formatMinutesDuration } from "@/lib/geofence";
+import { formatMinutesDuration, isFixedShiftEnabled } from "@/lib/geofence";
 import {
   INITIATIVE_STATUS_LABELS,
   INITIATIVE_STATUS_VALUES,
@@ -2439,13 +2439,19 @@ function OwnerDashboardPage() {
                                   {att.punchOut ? fmtTime(att.punchOut) : "—"}
                                 </strong>
                               </span>
-                              {(att.lateMinutes ?? 0) > 0 && (
-                                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                                  Late by {formatMinutesDuration(att.lateMinutes!)}
-                                </span>
-                              )}
+                              {isFixedShiftEnabled(
+                                selectedEmployee,
+                                state.companySettings ?? state.officeGeofence,
+                              ) &&
+                                (att.lateMinutes ?? 0) > 0 && (
+                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                    Late by {formatMinutesDuration(att.lateMinutes!)}
+                                  </span>
+                                )}
                               <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                                {titleCase(att.status ?? "present")}
+                                {att.status === "in_progress"
+                                  ? "In Progress / Active"
+                                  : titleCase(att.status ?? "present")}
                               </span>
                             </div>
                           </div>

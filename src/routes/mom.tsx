@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { createBlankMomTemplate, parseJsonResponseSafe } from "@/lib/mom";
 import { getClientSessionToken } from "@/lib/portal-session-client";
+import { toSafeDateKey } from "@/lib/format";
 import { useApp } from "@/lib/store";
 import type { MomBrandAsset, MomDocument, ScheduledMeeting } from "@/lib/types";
 
@@ -272,8 +273,7 @@ export function MeetingsWorkspacePage() {
     if (!me) return;
     const blank = createBlankMomTemplate(me.id);
     blank.title = meeting.name;
-    blank.meetingDate =
-      meeting.scheduledDate || new Date(meeting.scheduledAt).toISOString().slice(0, 10);
+    blank.meetingDate = meeting.scheduledDate || toSafeDateKey(meeting.scheduledAt);
     blank.meetingTime = `${meeting.scheduledTime} (${meeting.timeSlot})`;
     blank.location = meeting.place;
     blank.participants = meeting.invitedMemberIds.map(

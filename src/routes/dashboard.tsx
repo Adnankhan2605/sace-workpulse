@@ -88,6 +88,8 @@ import {
   formatMinutesDuration,
   formatShiftTime12h,
   getConfiguredOffices,
+  isFixedShiftEnabled,
+  isGeoFencingEnabled,
 } from "@/lib/geofence";
 import {
   elapsed,
@@ -386,7 +388,9 @@ function MemberDashboard({
 
     setGeofenceAlert(null);
     const lateInfo =
-      res.lateMinutes && res.lateMinutes > 0
+      isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence) &&
+      res.lateMinutes &&
+      res.lateMinutes > 0
         ? ` You are late by ${formatMinutesDuration(res.lateMinutes)} (shift starts ${formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).`
         : "";
     if (res.distanceMeters !== undefined) {
@@ -428,7 +432,8 @@ function MemberDashboard({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <p className="text-sm font-semibold">Work status</p>
-                {activeGeofence?.enabled && activeOffices.length > 0 && (
+                {isGeoFencingEnabled(me, state.companySettings ?? activeGeofence) &&
+                activeOffices.length > 0 ? (
                   <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                     <span aria-hidden="true">·</span>
                     <MapPin className="h-3.5 w-3.5 text-primary" />
@@ -438,15 +443,30 @@ function MemberDashboard({
                         : `${activeOffices.length} Office Locations Active`}
                     </span>
                   </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                    <span aria-hidden="true">·</span>
+                    <MapPin className="h-3.5 w-3.5 text-muted-foreground/70" />
+                    <span>Geo-Fencing Off</span>
+                  </span>
                 )}
-                {activeGeofence?.shiftStartTime && activeGeofence?.shiftEndTime && (
+                {!isFixedShiftEnabled(me, state.companySettings ?? activeGeofence) ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-teal-600 dark:text-teal-400 tabular-nums">
+                    <span aria-hidden="true">·</span>
+                    <Clock className="h-3 w-3" />
+                    Flexible Shift • 9h/day Target
+                  </span>
+                ) : (me?.shiftStartTime || activeGeofence?.shiftStartTime) &&
+                  (me?.shiftEndTime || activeGeofence?.shiftEndTime) ? (
                   <span className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
                     <span aria-hidden="true">·</span>
                     <Clock className="h-3 w-3" />
-                    Shift {formatShiftTime12h(activeGeofence.shiftStartTime)} –{" "}
-                    {formatShiftTime12h(activeGeofence.shiftEndTime)}
+                    Shift {formatShiftTime12h(
+                      me?.shiftStartTime || activeGeofence?.shiftStartTime,
+                    )}{" "}
+                    – {formatShiftTime12h(me?.shiftEndTime || activeGeofence?.shiftEndTime)}
                   </span>
-                )}
+                ) : null}
               </div>
               <StatusPill
                 value={punchedIn ? "present" : record?.punchOut ? "completed" : "week_off"}
@@ -475,13 +495,15 @@ function MemberDashboard({
                     : ""}
                 </span>
               )}
-              {logoutConstraint.lateMinutes > 0 && (record?.punchIn || punchedIn) && (
-                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-semibold">
-                  <Clock className="h-3 w-3" />
-                  Late by {formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at{" "}
-                  {fmtTime(record?.punchIn)})
-                </span>
-              )}
+              {isFixedShiftEnabled(me, state.companySettings ?? activeGeofence) &&
+                logoutConstraint.lateMinutes > 0 &&
+                (record?.punchIn || punchedIn) && (
+                  <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-semibold">
+                    <Clock className="h-3 w-3" />
+                    Late by {formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at{" "}
+                    {fmtTime(record?.punchIn)})
+                  </span>
+                )}
             </div>
 
             {geofenceAlert && !record?.punchIn && (
@@ -531,7 +553,9 @@ function MemberDashboard({
                   Punch out &amp; Submit EOD
                 </Button>
               )}
-              {punchedIn && logoutConstraint.lateMinutes > 0 ? (
+              {isFixedShiftEnabled(me, state.companySettings ?? activeGeofence) &&
+              punchedIn &&
+              logoutConstraint.lateMinutes > 0 ? (
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 tabular-nums">
                   <span>
                     Late by {formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at{" "}

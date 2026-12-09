@@ -79,7 +79,7 @@ function TicketsPage() {
   const tickets = state.tickets
     .filter((t) => (isAgent ? true : t.createdById === me.id || t.ownerId === me.id))
     .filter((t) => (filter === "all" ? true : t.status === filter))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
 
   return (
     <>
@@ -281,6 +281,8 @@ function ReplyBox({ ticketId, isAgent }: { ticketId: string; isAgent: boolean })
           }
           setBody("");
           toast.success("Reply added");
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : "Failed to save reply.");
         } finally {
           setSending(false);
         }
@@ -366,6 +368,8 @@ function NewTicket() {
               setSubject("");
               setDescription("");
               setOpen(false);
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : "Failed to raise support ticket.");
             } finally {
               setSubmitting(false);
             }

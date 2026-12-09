@@ -40,9 +40,12 @@ export interface User {
   /** Optional/nullable work schedule & attendance policy fields. */
   shiftStartTime?: string | null;
   shiftEndTime?: string | null;
+  fixedShift?: boolean;
+  fixedShiftEnabled?: boolean;
   weekOffs?: string[] | null;
   workMode?: WorkMode;
   geoFenceMandatory?: boolean;
+  geoFencingEnabled?: boolean;
   departmentHeadId?: string | null;
   isDepartmentHead?: boolean;
   lastLoginAt?: string | null;
@@ -68,7 +71,14 @@ export interface LeaderboardEntry {
 }
 
 export type AttendanceStatus =
-  "present" | "late" | "absent" | "week_off" | "casual_leave" | "sick_leave" | "holiday";
+  | "present"
+  | "in_progress"
+  | "late"
+  | "absent"
+  | "week_off"
+  | "casual_leave"
+  | "sick_leave"
+  | "holiday";
 
 export interface CompanyHoliday {
   id: string;
@@ -93,6 +103,8 @@ export interface OfficeLocation {
 
 export interface OfficeGeofenceConfig {
   enabled: boolean;
+  geoFencingEnabled?: boolean;
+  fixedShiftEnabled?: boolean;
   officeName: string;
   latitude: number;
   longitude: number;
@@ -106,6 +118,20 @@ export interface OfficeGeofenceConfig {
   portalTimeZone?: string;
   updatedAt?: string;
   updatedBy?: string;
+}
+
+export interface CompanySettingsConfig {
+  geoFencingEnabled: boolean;
+  fixedShiftEnabled: boolean;
+  officeRadiusMeters?: number;
+  shiftStartTime?: string;
+  shiftEndTime?: string;
+  portalTimeZone?: string;
+  lateCarryoverEnabled?: boolean;
+  autoLogoutEnabled?: boolean;
+  autoLogoutGraceMinutes?: number;
+  updatedAt?: string;
+  updatedBy?: string | null;
 }
 
 export interface AttendanceRecord {
@@ -461,6 +487,12 @@ export interface VaultItem {
   category: VaultCategory;
   creatorId: string;
   recipientId: string | null;
+  sharedWithUserIds?: string[];
+  passcode?: string | null;
+  username?: string;
+  secretValue?: string;
+  url?: string;
+  notes?: string;
   visibility: VaultVisibility;
   passwordProtected: boolean;
   encryptedPayload: string;
@@ -632,6 +664,7 @@ export interface AppState {
   monthlyReviews: MonthlyReview[];
   vaultItems: VaultItem[];
   officeGeofence?: OfficeGeofenceConfig;
+  companySettings?: CompanySettingsConfig;
   branding?: PortalBrandingConfig;
   userPresence?: Record<string, UserPresence>;
   battalions?: Battalion[];

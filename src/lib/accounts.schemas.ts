@@ -70,6 +70,18 @@ export function normalizeAccountPayloadKeys(raw: unknown): Record<string, unknow
   if (src["shiftEndTime"] === undefined && src["shift_end_time"] !== undefined) {
     src["shiftEndTime"] = src["shift_end_time"];
   }
+  if (src["fixedShiftEnabled"] === undefined && src["fixed_shift_enabled"] !== undefined) {
+    src["fixedShiftEnabled"] = src["fixed_shift_enabled"];
+  }
+  if (src["fixedShift"] === undefined && src["fixed_shift"] !== undefined) {
+    src["fixedShift"] = src["fixed_shift"];
+  }
+  if (src["fixedShiftEnabled"] === undefined && src["fixedShift"] !== undefined) {
+    src["fixedShiftEnabled"] = src["fixedShift"];
+  }
+  if (src["fixedShift"] === undefined && src["fixedShiftEnabled"] !== undefined) {
+    src["fixedShift"] = src["fixedShiftEnabled"];
+  }
   if (src["weekOffs"] === undefined && src["week_offs"] !== undefined) {
     src["weekOffs"] = src["week_offs"];
   }
@@ -82,8 +94,17 @@ export function normalizeAccountPayloadKeys(raw: unknown): Record<string, unknow
   if (src["workMode"] === undefined && src["work_mode"] !== undefined) {
     src["workMode"] = src["work_mode"];
   }
+  if (src["geoFencingEnabled"] === undefined && src["geo_fencing_enabled"] !== undefined) {
+    src["geoFencingEnabled"] = src["geo_fencing_enabled"];
+  }
   if (src["geoFenceMandatory"] === undefined && src["geo_fence_mandatory"] !== undefined) {
     src["geoFenceMandatory"] = src["geo_fence_mandatory"];
+  }
+  if (src["geoFencingEnabled"] === undefined && src["geoFenceMandatory"] !== undefined) {
+    src["geoFencingEnabled"] = src["geoFenceMandatory"];
+  }
+  if (src["geoFenceMandatory"] === undefined && src["geoFencingEnabled"] !== undefined) {
+    src["geoFenceMandatory"] = src["geoFencingEnabled"];
   }
   if (src["reportingAdminId"] === undefined && src["reporting_admin_id"] !== undefined) {
     src["reportingAdminId"] = src["reporting_admin_id"];
@@ -113,10 +134,18 @@ export function normalizeAccountPayloadKeys(raw: unknown): Record<string, unknow
 }
 
 export function isUserScheduleConfigured(
-  user: Pick<User, "shiftStartTime" | "shiftEndTime" | "weekOffs"> | null | undefined,
+  user:
+    | Pick<
+        User,
+        "shiftStartTime" | "shiftEndTime" | "fixedShift" | "fixedShiftEnabled" | "weekOffs"
+      >
+    | null
+    | undefined,
 ): boolean {
   if (!user) return false;
+  const fixedVal = user.fixedShiftEnabled ?? user.fixedShift;
   return Boolean(
+    fixedVal === false ||
     (typeof user.shiftStartTime === "string" && user.shiftStartTime.trim().length > 0) ||
     (typeof user.shiftEndTime === "string" && user.shiftEndTime.trim().length > 0) ||
     (Array.isArray(user.weekOffs) && user.weekOffs.length > 0),
@@ -151,9 +180,12 @@ export const CreateAccountSchema = z.object({
   sickBalance: OptionalQuotaSchema(12),
   shiftStartTime: NullableTimeSchema,
   shiftEndTime: NullableTimeSchema,
+  fixedShift: OptionalBooleanSchema,
+  fixedShiftEnabled: OptionalBooleanSchema,
   weekOffs: NullableWeekOffsSchema,
   workMode: OptionalWorkModeSchema,
   geoFenceMandatory: OptionalBooleanSchema,
+  geoFencingEnabled: OptionalBooleanSchema,
 });
 
 export type CreateAccountInput = z.input<typeof CreateAccountSchema>;
@@ -183,9 +215,12 @@ export const SaveAccountSchema = z.object({
   sickBalance: OptionalQuotaSchema(12),
   shiftStartTime: NullableTimeSchema,
   shiftEndTime: NullableTimeSchema,
+  fixedShift: OptionalBooleanSchema,
+  fixedShiftEnabled: OptionalBooleanSchema,
   weekOffs: NullableWeekOffsSchema,
   workMode: OptionalWorkModeSchema,
   geoFenceMandatory: OptionalBooleanSchema,
+  geoFencingEnabled: OptionalBooleanSchema,
   active: z.boolean().optional(),
   role: z.enum(["super_admin", "admin", "member"]).optional(),
   password: z

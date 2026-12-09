@@ -324,9 +324,20 @@ export function toPublicUser(row: typeof schema.users.$inferSelect): User {
     sickBalance: row.sickBalance ?? 12,
     shiftStartTime: row.shiftStartTime ?? null,
     shiftEndTime: row.shiftEndTime ?? null,
+    fixedShift:
+      typeof row.fixedShiftEnabled === "boolean" ? row.fixedShiftEnabled : row.fixedShift !== false,
+    fixedShiftEnabled:
+      typeof row.fixedShiftEnabled === "boolean" ? row.fixedShiftEnabled : row.fixedShift !== false,
     weekOffs: Array.isArray(row.weekOffs) ? row.weekOffs : null,
     workMode,
-    geoFenceMandatory: row.geoFenceMandatory ?? true,
+    geoFenceMandatory:
+      typeof row.geoFencingEnabled === "boolean"
+        ? row.geoFencingEnabled
+        : (row.geoFenceMandatory ?? true),
+    geoFencingEnabled:
+      typeof row.geoFencingEnabled === "boolean"
+        ? row.geoFencingEnabled
+        : (row.geoFenceMandatory ?? true),
     departmentHeadId: row.departmentHeadId ?? null,
     isDepartmentHead: Boolean(row.isDepartmentHead),
     lastLoginAt: row.lastLoginAt ?? null,
@@ -373,6 +384,7 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "sick_balance" integer DEFAULT 12 NOT NULL,
       "shift_start_time" text,
       "shift_end_time" text,
+      "fixed_shift" boolean DEFAULT true NOT NULL,
       "week_offs" jsonb,
       "work_mode" text DEFAULT 'WFO' NOT NULL,
       "geo_fence_mandatory" boolean DEFAULT true NOT NULL,
@@ -405,6 +417,9 @@ async function ensurePostgresTablesExist(): Promise<void> {
   `);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "shift_start_time" text`);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "shift_end_time" text`);
+  await db.execute(
+    sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "fixed_shift" boolean DEFAULT true NOT NULL`,
+  );
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "week_offs" jsonb`);
   await db.execute(
     sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "work_mode" text DEFAULT 'WFO' NOT NULL`,
@@ -412,6 +427,77 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(
     sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "geo_fence_mandatory" boolean DEFAULT true NOT NULL`,
   );
+  await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "geo_fencing_enabled" boolean`);
+  await db.execute(sql`
+    UPDATE "users"
+    SET "geo_fencing_enabled" = COALESCE("geo_fence_mandatory", true)
+    WHERE "geo_fencing_enabled" IS NULL
+  `);
+  await db.execute(sql`ALTER TABLE "users" ALTER COLUMN "geo_fencing_enabled" SET DEFAULT true`);
+  await db.execute(sql`ALTER TABLE "users" ALTER COLUMN "geo_fencing_enabled" SET NOT NULL`);
+  await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "fixed_shift_enabled" boolean`);
+  await db.execute(sql`
+    UPDATE "users"
+    SET "fixed_shift_enabled" = COALESCE("fixed_shift", false)
+    WHERE "fixed_shift_enabled" IS NULL
+  `);
+  await db.execute(sql`ALTER TABLE "users" ALTER COLUMN "fixed_shift_enabled" SET DEFAULT false`);
+  await db.execute(sql`ALTER TABLE "users" ALTER COLUMN "fixed_shift_enabled" SET NOT NULL`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "company_settings" (
+      "id" text PRIMARY KEY NOT NULL,
+      "geo_fencing_enabled" boolean DEFAULT true NOT NULL,
+      "fixed_shift_enabled" boolean DEFAULT false NOT NULL,
+      "office_radius_meters" integer DEFAULT 100 NOT NULL,
+      "shift_start_time" text DEFAULT '09:30' NOT NULL,
+      "shift_end_time" text DEFAULT '18:30' NOT NULL,
+      "portal_time_zone" text DEFAULT 'Asia/Kolkata' NOT NULL,
+      "late_carryover_enabled" boolean DEFAULT true NOT NULL,
+      "auto_logout_enabled" boolean DEFAULT true NOT NULL,
+      "auto_logout_grace_minutes" integer DEFAULT 30 NOT NULL,
+      "updated_at" timestamp with time zone DEFAULT now(),
+      "updated_by" text
+    )
+  `);
+  await db.execute(
+    sql`ALTER TABLE "company_settings" ADD COLUMN IF NOT EXISTS "geo_fencing_enabled" boolean DEFAULT true NOT NULL`,
+  );
+  await db.execute(
+    sql`ALTER TABLE "company_settings" ADD COLUMN IF NOT EXISTS "fixed_shift_enabled" boolean DEFAULT false NOT NULL`,
+  );
+  await db.execute(sql`
+    INSERT INTO "company_settings" (
+      "id",
+      "geo_fencing_enabled",
+      "fixed_shift_enabled",
+      "office_radius_meters",
+      "shift_start_time",
+      "shift_end_time",
+      "portal_time_zone",
+      "late_carryover_enabled",
+      "auto_logout_enabled",
+      "auto_logout_grace_minutes"
+    )
+    SELECT
+      'default',
+      COALESCE((data->'officeGeofence'->>'geoFencingEnabled')::boolean, (data->'officeGeofence'->>'enabled')::boolean, true),
+      COALESCE((data->'officeGeofence'->>'fixedShiftEnabled')::boolean, false),
+      COALESCE((data->'officeGeofence'->>'radiusMeters')::integer, 100),
+      COALESCE(NULLIF(data->'officeGeofence'->>'shiftStartTime', ''), '09:30'),
+      COALESCE(NULLIF(data->'officeGeofence'->>'shiftEndTime', ''), '18:30'),
+      COALESCE(NULLIF(data->'officeGeofence'->>'portalTimeZone', ''), 'Asia/Kolkata'),
+      COALESCE((data->'officeGeofence'->>'lateCarryoverEnabled')::boolean, true),
+      COALESCE((data->'officeGeofence'->>'autoLogoutEnabled')::boolean, true),
+      COALESCE((data->'officeGeofence'->>'autoLogoutGraceMinutes')::integer, 30)
+    FROM "portal_state"
+    WHERE "id" = 'current_state'
+    ON CONFLICT ("id") DO NOTHING
+  `);
+  await db.execute(sql`
+    INSERT INTO "company_settings" ("id", "geo_fencing_enabled", "fixed_shift_enabled")
+    VALUES ('default', true, false)
+    ON CONFLICT ("id") DO NOTHING
+  `);
   await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "department_head_id" text`);
   await db.execute(
     sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "is_department_head" boolean DEFAULT false NOT NULL`,
@@ -733,6 +819,8 @@ async function ensurePostgresTablesExist(): Promise<void> {
       "secret_value" text,
       "url" text,
       "notes" text,
+      "passcode" text,
+      "shared_with_user_ids" jsonb DEFAULT '[]'::jsonb NOT NULL,
       "creator_id" text DEFAULT '' NOT NULL,
       "created_by" text DEFAULT '' NOT NULL,
       "recipient_id" text,
@@ -753,6 +841,10 @@ async function ensurePostgresTablesExist(): Promise<void> {
   await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "secret_value" text`);
   await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "url" text`);
   await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "notes" text`);
+  await db.execute(sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "passcode" text`);
+  await db.execute(
+    sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "shared_with_user_ids" jsonb DEFAULT '[]'::jsonb NOT NULL`,
+  );
   await db.execute(
     sql`ALTER TABLE "vault_items" ADD COLUMN IF NOT EXISTS "creator_id" text DEFAULT '' NOT NULL`,
   );
@@ -792,6 +884,13 @@ async function ensurePostgresTablesExist(): Promise<void> {
     WHERE ("creator_id" IS NULL OR btrim("creator_id") = '')
       AND "created_by" IS NOT NULL
       AND btrim("created_by") <> ''
+  `);
+  await db.execute(sql`
+    UPDATE "vault_items"
+    SET "shared_with_user_ids" = jsonb_build_array("recipient_id")
+    WHERE "recipient_id" IS NOT NULL
+      AND btrim("recipient_id") <> ''
+      AND jsonb_array_length(COALESCE("shared_with_user_ids", '[]'::jsonb)) = 0
   `);
 
   await db.execute(sql`
@@ -1307,9 +1406,24 @@ export async function loadAuthoritativeUsersFromPostgres(
             sickBalance: typeof rawU.sickBalance === "number" ? rawU.sickBalance : 12,
             shiftStartTime: rawU.shiftStartTime ?? null,
             shiftEndTime: rawU.shiftEndTime ?? null,
+            fixedShift:
+              typeof rawU.fixedShiftEnabled === "boolean"
+                ? rawU.fixedShiftEnabled
+                : rawU.fixedShift !== false,
+            fixedShiftEnabled:
+              typeof rawU.fixedShiftEnabled === "boolean"
+                ? rawU.fixedShiftEnabled
+                : rawU.fixedShift !== false,
             weekOffs: Array.isArray(rawU.weekOffs) ? rawU.weekOffs : null,
             workMode: rawU.workMode ?? "WFO",
-            geoFenceMandatory: rawU.geoFenceMandatory !== false,
+            geoFenceMandatory:
+              typeof rawU.geoFencingEnabled === "boolean"
+                ? rawU.geoFencingEnabled
+                : rawU.geoFenceMandatory !== false,
+            geoFencingEnabled:
+              typeof rawU.geoFencingEnabled === "boolean"
+                ? rawU.geoFencingEnabled
+                : rawU.geoFenceMandatory !== false,
             departmentHeadId: rawU.departmentHeadId ?? null,
             isDepartmentHead: Boolean(rawU.isDepartmentHead),
             lastLoginAt: rawU.lastLoginAt ?? null,
@@ -1493,16 +1607,32 @@ export async function getAttendanceStatusForUser(
 
     let resolvedWorkMode: WorkMode = workModeHint ?? "WFO";
     let resolvedRole: Role = roleHint ?? "member";
-    if (!workModeHint || !roleHint) {
+    let resolvedFixedShift = false;
+    {
       const userRows = await db
-        .select({ workMode: schema.users.workMode, role: schema.users.role })
+        .select({
+          workMode: schema.users.workMode,
+          role: schema.users.role,
+          fixedShift: schema.users.fixedShift,
+          fixedShiftEnabled: schema.users.fixedShiftEnabled,
+        })
         .from(schema.users)
         .where(eq(schema.users.id, userId))
         .limit(1);
-      const rawMode = (userRows[0]?.workMode ?? "WFO").trim();
-      resolvedWorkMode = rawMode === "WFH" || rawMode === "Hybrid" ? rawMode : "WFO";
-      const rawRole = userRows[0]?.role;
-      resolvedRole = rawRole === "super_admin" || rawRole === "admin" ? rawRole : "member";
+      if (userRows[0]) {
+        resolvedFixedShift =
+          typeof userRows[0].fixedShiftEnabled === "boolean"
+            ? userRows[0].fixedShiftEnabled
+            : userRows[0].fixedShift !== false;
+        if (!workModeHint) {
+          const rawMode = (userRows[0].workMode ?? "WFO").trim();
+          resolvedWorkMode = rawMode === "WFH" || rawMode === "Hybrid" ? rawMode : "WFO";
+        }
+        if (!roleHint) {
+          const rawRole = userRows[0].role;
+          resolvedRole = rawRole === "super_admin" || rawRole === "admin" ? rawRole : "member";
+        }
+      }
     }
 
     const userRecords = attendance.filter((rec) => rec && rec.userId === userId);
@@ -1533,7 +1663,8 @@ export async function getAttendanceStatusForUser(
           punch_in_time: pIn,
           punch_out_time: fallbackOut,
           hours: calcHours,
-          status: "present",
+          status: resolvedFixedShift ? "present" : calcHours >= 9 ? "present" : "in_progress",
+          ...(resolvedFixedShift ? {} : { lateMinutes: 0, requiredLogoutAt: null }),
           autoLoggedOut: true,
           autoLogoutAt: fallbackOut,
         };
@@ -1599,6 +1730,14 @@ export async function getAttendanceStatusForUser(
     }
 
     const effectivePunchIn = (openRec.punchIn ?? openRec.punch_in_time)!;
+    const effectiveLateMinutes = !resolvedFixedShift
+      ? 0
+      : typeof openRec.lateMinutes === "number"
+        ? openRec.lateMinutes
+        : 0;
+    const effectiveRequiredLogoutAt = !resolvedFixedShift
+      ? null
+      : (openRec.requiredLogoutAt ?? null);
     const normalizedOpenRec: AttendanceRecord = {
       ...openRec,
       punchIn: effectivePunchIn,
@@ -1607,6 +1746,9 @@ export async function getAttendanceStatusForUser(
       punch_out_time: null,
       punch_in_at: effectivePunchIn,
       punch_out_at: null,
+      lateMinutes: effectiveLateMinutes,
+      requiredLogoutAt: effectiveRequiredLogoutAt,
+      ...(resolvedFixedShift ? {} : { status: "in_progress" }),
     };
     const punchInMs = new Date(effectivePunchIn).getTime();
     const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
@@ -1619,18 +1761,16 @@ export async function getAttendanceStatusForUser(
       workMode: resolvedWorkMode,
       matchedOfficeName: normalizedOpenRec.matchedOfficeName ?? null,
       geofenceStatus: normalizedOpenRec.geofenceStatus ?? null,
-      lateMinutes:
-        typeof normalizedOpenRec.lateMinutes === "number" ? normalizedOpenRec.lateMinutes : 0,
-      requiredLogoutAt: normalizedOpenRec.requiredLogoutAt ?? null,
+      lateMinutes: effectiveLateMinutes,
+      requiredLogoutAt: effectiveRequiredLogoutAt,
       record: normalizedOpenRec,
       punch_in_time: effectivePunchIn,
       punch_in_at: effectivePunchIn,
       elapsed_seconds: Math.floor(elapsedMs / 1000),
       work_mode: resolvedWorkMode,
       office_name: normalizedOpenRec.matchedOfficeName ?? null,
-      late_minutes:
-        typeof normalizedOpenRec.lateMinutes === "number" ? normalizedOpenRec.lateMinutes : 0,
-      required_logout_at: normalizedOpenRec.requiredLogoutAt ?? null,
+      late_minutes: effectiveLateMinutes,
+      required_logout_at: effectiveRequiredLogoutAt,
     };
 
     return {

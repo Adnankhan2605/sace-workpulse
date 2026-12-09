@@ -12,6 +12,7 @@ import {
   DEFAULT_PORTAL_TIMEZONE,
   formatMinutesDuration,
   formatTimeInZone,
+  isFixedShiftEnabled,
   resolvePortalTimeZone,
 } from "./geofence.ts";
 import { createEmptyPortalState } from "./seed.ts";
@@ -405,8 +406,10 @@ export async function notifySuperAdminsOnPunchIn(params: {
     const timeLabel = formatReadableTime(params.record.punchIn, portalTz);
     const workModeLabel = actor.workMode ?? "WFO";
     const officeLabel = params.record.matchedOfficeName || "Office";
-    const statusText =
-      params.record.lateMinutes && params.record.lateMinutes > 0
+    const isFlexibleShift = !isFixedShiftEnabled(actor);
+    const statusText = isFlexibleShift
+      ? "Flexible Shift (9h/day target)"
+      : params.record.lateMinutes && params.record.lateMinutes > 0
         ? `Late by ${formatMinutesDuration(params.record.lateMinutes)}`
         : "On time";
 

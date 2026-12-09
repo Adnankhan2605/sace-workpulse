@@ -21,6 +21,7 @@ import {
   type TimeWindowChoice,
 } from "@/lib/battalion";
 import { cn } from "@/lib/utils";
+import { toSafeIsoString } from "@/lib/format";
 
 export interface PresenceSetupModalProps {
   open: boolean;
@@ -128,9 +129,8 @@ export function PresenceSetupModal({
       availableFor: resolvedAvailableFor,
       isCustomAvailability: isCustomAvail,
       durationMinutes,
-      customStartTime:
-        durationMinutes === "CUSTOM" ? new Date(customStartTime).toISOString() : null,
-      customEndTime: durationMinutes === "CUSTOM" ? new Date(customEndTime).toISOString() : null,
+      customStartTime: durationMinutes === "CUSTOM" ? toSafeIsoString(customStartTime) : null,
+      customEndTime: durationMinutes === "CUSTOM" ? toSafeIsoString(customEndTime) : null,
     });
     setSaving(false);
 

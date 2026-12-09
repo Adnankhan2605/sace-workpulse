@@ -3,6 +3,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
   Check,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
@@ -47,6 +48,7 @@ import { isoNow, newId, useApp } from "@/lib/store";
 import type { VaultCategory, VaultItem, VaultVisibility } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
+  MIN_SHARED_PASSCODE_LENGTH,
   MIN_VAULT_PASSWORD_LENGTH,
   decryptVaultPayload,
   encryptVaultPayload,
@@ -105,8 +107,8 @@ function VaultPage() {
     update,
     refreshVaultItems,
     saveVaultItem,
+    unlockVaultItem,
     deleteVaultItem,
-    notify,
     log,
   } = useApp();
   const canEditVault = canEditModule("vault");
@@ -139,21 +141,23 @@ function VaultPage() {
   const [title, setTitle] = React.useState("");
   const [username, setUsername] = React.useState("");
   const [secretValue, setSecretValue] = React.useState("");
+  const [url, setUrl] = React.useState("");
   const [notes, setNotes] = React.useState("");
   const [visibility, setVisibility] = React.useState<VaultVisibility>("close");
   const [deliveryMode, setDeliveryMode] = React.useState<"personal" | "send">("personal");
-  const [recipientId, setRecipientId] = React.useState<string>("");
+  const [selectedRecipientIds, setSelectedRecipientIds] = React.useState<string[]>([]);
+  const [recipientSearch, setRecipientSearch] = React.useState("");
   const [passwordMode, setPasswordMode] = React.useState<"random" | "custom">("random");
   const [sharePassword, setSharePassword] = React.useState<string>(() =>
-    generateRandomVaultPassword(18),
+    generateRandomVaultPassword(16),
   );
   const [showCreateSecret, setShowCreateSecret] = React.useState(false);
   const [isSaving, setIsSaving] = React.useState(false);
 
   // Post-Send Password Copy Reminder Modal
   const [sentSummary, setSentSummary] = React.useState<{
-    recipientName: string;
-    recipientId: string;
+    recipientNames: string;
+    recipientIds: string[];
     vaultTitle: string;
     accessPassword: string;
   } | null>(null);
@@ -167,12 +171,12 @@ function VaultPage() {
 
   // Share existing personal item dialog
   const [shareExistingItem, setShareExistingItem] = React.useState<VaultItem | null>(null);
-  const [existingShareRecipient, setExistingShareRecipient] = React.useState("");
+  const [existingShareRecipients, setExistingShareRecipients] = React.useState<string[]>([]);
   const [existingPasswordMode, setExistingPasswordMode] = React.useState<"random" | "custom">(
     "random",
   );
   const [existingSharePassword, setExistingSharePassword] = React.useState(() =>
-    generateRandomVaultPassword(18),
+    generateRandomVaultPassword(16),
   );
   const [isSharingExisting, setIsSharingExisting] = React.useState(false);
 
@@ -212,6 +216,19 @@ function VaultPage() {
     [state.users, me?.id],
   );
 
+  const isSharedWithMe = React.useCallback(
+    (v: VaultItem) => {
+      if (!me) return false;
+      return v.recipientId === me.id || (v.sharedWithUserIds ?? []).includes(me.id);
+    },
+    [me],
+  );
+
+  const isSharedItem = React.useCallback(
+    (v: VaultItem) => Boolean(v.recipientId) || (v.sharedWithUserIds ?? []).length > 0,
+    [],
+  );
+
   // Accessible vaults: created by me OR sent to me OR open visibility
   const accessibleVaults = React.useMemo(() => {
     if (!me) return [];
@@ -219,60 +236,72 @@ function VaultPage() {
       .filter(
         (v) =>
           v.creatorId === me.id ||
-          v.recipientId === me.id ||
-          (v.visibility === "open" && !v.recipientId),
+          isSharedWithMe(v) ||
+          (v.visibility === "open" && !isSharedItem(v)),
       )
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [allVaults, me]);
+  }, [allVaults, me, isSharedWithMe, isSharedItem]);
 
   const inboxVaults = React.useMemo(
-    () => accessibleVaults.filter((v) => v.recipientId === me?.id),
-    [accessibleVaults, me?.id],
+    () => accessibleVaults.filter((v) => isSharedWithMe(v)),
+    [accessibleVaults, isSharedWithMe],
   );
   const personalVaults = React.useMemo(
-    () => accessibleVaults.filter((v) => v.creatorId === me?.id && !v.recipientId),
-    [accessibleVaults, me?.id],
+    () => accessibleVaults.filter((v) => v.creatorId === me?.id && !isSharedItem(v)),
+    [accessibleVaults, me?.id, isSharedItem],
   );
   const sentVaults = React.useMemo(
-    () => accessibleVaults.filter((v) => v.creatorId === me?.id && !!v.recipientId),
-    [accessibleVaults, me?.id],
+    () => accessibleVaults.filter((v) => v.creatorId === me?.id && isSharedItem(v)),
+    [accessibleVaults, me?.id, isSharedItem],
   );
 
   const uncheckedInboxCount = inboxVaults.filter((v) => !v.checkedByRecipient).length;
 
-  // Handle ?check=<vaultId> navigation from Notification Center
+  // Handle ?check=<vaultId> navigation from Notification Center or Direct Messages
   React.useEffect(() => {
     if (!checkParam || !me) return;
     const target = accessibleVaults.find((v) => v.id === checkParam);
     if (target) {
-      setActiveTab("inbox");
+      setActiveTab(isSharedWithMe(target) ? "inbox" : "all");
       setUnlockTarget(target);
       setUnlockPasswordInput("");
       setUnlockError(null);
       setInlinePasteBox("");
     }
-  }, [checkParam, me, accessibleVaults]);
+  }, [checkParam, me, accessibleVaults, isSharedWithMe]);
 
   const filteredVaults = React.useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return accessibleVaults.filter((v) => {
-      if (activeTab === "inbox" && v.recipientId !== me?.id) return false;
-      if (activeTab === "personal" && !(v.creatorId === me?.id && !v.recipientId)) return false;
-      if (activeTab === "sent" && !(v.creatorId === me?.id && !!v.recipientId)) return false;
+      if (activeTab === "inbox" && !isSharedWithMe(v)) return false;
+      if (activeTab === "personal" && !(v.creatorId === me?.id && !isSharedItem(v))) return false;
+      if (activeTab === "sent" && !(v.creatorId === me?.id && isSharedItem(v))) return false;
       if (categoryFilter !== "all" && v.category !== categoryFilter) return false;
       if (!q) return true;
       const sender = state.users.find((u) => u.id === v.creatorId)?.fullName ?? "";
-      const recipient = v.recipientId
-        ? (state.users.find((u) => u.id === v.recipientId)?.fullName ?? "")
-        : "";
+      const recipientIds = Array.from(
+        new Set([...(v.sharedWithUserIds ?? []), ...(v.recipientId ? [v.recipientId] : [])]),
+      );
+      const recipientsText = recipientIds
+        .map((rid) => state.users.find((u) => u.id === rid)?.fullName ?? "")
+        .join(" ");
       return (
         v.title.toLowerCase().includes(q) ||
         v.category.toLowerCase().includes(q) ||
         sender.toLowerCase().includes(q) ||
-        recipient.toLowerCase().includes(q)
+        recipientsText.toLowerCase().includes(q)
       );
     });
-  }, [accessibleVaults, activeTab, categoryFilter, searchQuery, me?.id, state.users]);
+  }, [
+    accessibleVaults,
+    activeTab,
+    categoryFilter,
+    searchQuery,
+    me?.id,
+    state.users,
+    isSharedWithMe,
+    isSharedItem,
+  ]);
 
   const copyToClipboard = async (text: string, label: string, keyId: string) => {
     try {
@@ -292,12 +321,14 @@ function VaultPage() {
     setTitle("");
     setUsername("");
     setSecretValue("");
+    setUrl("");
     setNotes("");
     setVisibility("close");
     setDeliveryMode("personal");
-    setRecipientId(activeTeammates[0]?.id ?? "");
+    setSelectedRecipientIds(activeTeammates[0]?.id ? [activeTeammates[0].id] : []);
+    setRecipientSearch("");
     setPasswordMode("random");
-    setSharePassword(generateRandomVaultPassword(18));
+    setSharePassword(generateRandomVaultPassword(16));
     setCreatePersonalPassphrase(personalPassphrase);
     setShowCreateSecret(false);
   };
@@ -307,7 +338,7 @@ function VaultPage() {
     resetCreateForm();
     setDeliveryMode(mode);
     if (activeTeammates[0]?.id) {
-      setRecipientId(activeTeammates[0].id);
+      setSelectedRecipientIds([activeTeammates[0].id]);
     }
     setCreateOpen(true);
   };
@@ -324,28 +355,37 @@ function VaultPage() {
     }
 
     const isSending = deliveryMode === "send";
-    if (isSending && !recipientId) {
-      toast.error("Please select a team member recipient to send this vault to.");
+    if (isSending && selectedRecipientIds.length === 0) {
+      toast.error("Please select at least one team member recipient to share this vault with.");
       return;
     }
 
-    const effectiveKey = isSending ? sharePassword : createPersonalPassphrase || personalPassphrase;
-    if (effectiveKey.length < MIN_VAULT_PASSWORD_LENGTH) {
+    const effectiveKey = isSending
+      ? sharePassword.trim()
+      : createPersonalPassphrase || personalPassphrase;
+    const minLen = isSending ? MIN_SHARED_PASSCODE_LENGTH : MIN_VAULT_PASSWORD_LENGTH;
+    if (effectiveKey.length < minLen) {
       toast.error(
-        `Please enter a vault ${isSending ? "access password" : "master passphrase"} of at least ${MIN_VAULT_PASSWORD_LENGTH} characters.`,
+        `Please enter a vault ${isSending ? "passcode" : "master passphrase"} of at least ${minLen} characters.`,
       );
       return;
     }
 
     setIsSaving(true);
     try {
+      const cleanUrl = url.trim();
+      const cleanUser = username.trim();
+      const cleanNotes = notes.trim();
       const payload: VaultSecretPayload = {
-        username: username.trim(),
+        username: cleanUser,
         secretValue: cleanSecret,
-        notes: notes.trim(),
+        url: cleanUrl,
+        notes: cleanNotes,
       };
 
-      const encrypted = await encryptVaultPayload(payload, effectiveKey);
+      const encrypted = await encryptVaultPayload(payload, effectiveKey, {
+        minLength: minLen,
+      });
       const id = `vault-${newId()}`;
 
       const item: VaultItem = {
@@ -353,7 +393,13 @@ function VaultPage() {
         title: cleanTitle,
         category,
         creatorId: me.id,
-        recipientId: isSending ? recipientId : null,
+        recipientId: isSending ? (selectedRecipientIds[0] ?? null) : null,
+        sharedWithUserIds: isSending ? selectedRecipientIds : [],
+        passcode: isSending ? effectiveKey : null,
+        username: cleanUser,
+        secretValue: cleanSecret,
+        url: cleanUrl,
+        notes: cleanNotes,
         visibility: isSending ? "close" : visibility,
         passwordProtected: true,
         encryptedPayload: encrypted.encryptedPayload,
@@ -371,25 +417,21 @@ function VaultPage() {
       }
 
       if (isSending) {
-        const recipient = state.users.find((u) => u.id === recipientId);
-        notify(
-          recipientId,
-          "Encrypted Vault Received",
-          "New vault sent. Check once.",
-          `/vault?check=${id}`,
-        );
+        const recipientNames = selectedRecipientIds
+          .map((rid) => state.users.find((u) => u.id === rid)?.fullName ?? "Teammate")
+          .join(", ");
         log(
           "vault_sent",
-          `Sent encrypted vault "${cleanTitle}" (${category}) to ${recipient?.fullName ?? recipientId}`,
+          `Sent encrypted vault "${cleanTitle}" (${category}) to ${recipientNames} with automatic passcode DM`,
         );
         setCreateOpen(false);
         setSentSummary({
-          recipientName: recipient?.fullName ?? "Recipient",
-          recipientId,
+          recipientNames,
+          recipientIds: selectedRecipientIds,
           vaultTitle: cleanTitle,
           accessPassword: effectiveKey,
         });
-        toast.success(`Encrypted vault sent to ${recipient?.fullName ?? "teammate"}`);
+        toast.success(`Vault saved & passcode sent via Direct Message to ${recipientNames}`);
       } else {
         setPersonalPassphrase(effectiveKey);
         if (visibility === "open") {
@@ -435,7 +477,7 @@ function VaultPage() {
       return next;
     });
     const target = allVaults.find((v) => v.id === itemId);
-    if (canEditVault && target && !target.recipientId && target.visibility === "open") {
+    if (canEditVault && target && !isSharedItem(target) && target.visibility === "open") {
       update((d) => {
         const found = (d.vaultItems ?? []).find((v) => v.id === itemId);
         if (found) {
@@ -467,76 +509,131 @@ function VaultPage() {
       return;
     }
 
-    const candidate = unlockPasswordInput;
+    const candidate = unlockPasswordInput.trim();
     if (!candidate) {
-      setUnlockError("Enter the vault access password or passphrase.");
+      setUnlockError("Enter the vault passcode or passphrase.");
       return;
     }
 
     setIsUnlocking(true);
     setUnlockError(null);
-    const res = await decryptVaultPayload(
-      unlockTarget.encryptedPayload,
-      unlockTarget.iv,
-      unlockTarget.salt,
-      candidate,
-    );
-    setIsUnlocking(false);
+    try {
+      const serverRes = await unlockVaultItem(unlockTarget.id, candidate, true);
 
-    if (!res.ok) {
-      const prevCount = record?.count ?? 0;
-      const nextCount = prevCount + 1;
-      const cooldownMs = nextCount >= 5 ? Math.min(300_000, 15_000 * 2 ** (nextCount - 5)) : 0;
-      failedUnlockRef.current[unlockTarget.id] = {
-        count: nextCount,
-        lockedUntil: cooldownMs ? Date.now() + cooldownMs : 0,
-      };
-      setUnlockError(
-        cooldownMs
-          ? `${res.error} Locked for ${Math.ceil(cooldownMs / 1000)}s after ${nextCount} failed attempts.`
-          : res.error,
-      );
-      return;
-    }
+      if (!serverRes.ok) {
+        const prevCount = record?.count ?? 0;
+        const nextCount = prevCount + 1;
+        const cooldownMs = nextCount >= 5 ? Math.min(300_000, 15_000 * 2 ** (nextCount - 5)) : 0;
+        failedUnlockRef.current[unlockTarget.id] = {
+          count: nextCount,
+          lockedUntil: cooldownMs ? Date.now() + cooldownMs : 0,
+        };
+        const baseError =
+          serverRes.error || "Incorrect passcode. Check your Direct Messages for the passcode.";
+        setUnlockError(
+          cooldownMs
+            ? `${baseError} Locked for ${Math.ceil(cooldownMs / 1000)}s after ${nextCount} failed attempts.`
+            : baseError,
+        );
+        return;
+      }
 
-    delete failedUnlockRef.current[unlockTarget.id];
-    if (!unlockTarget.recipientId) {
-      setPersonalPassphrase(candidate);
-    }
-    setDecryptedMap((prev) => ({ ...prev, [unlockTarget.id]: res.data }));
-    if (
-      canEditVault &&
-      me &&
-      unlockTarget.recipientId === me.id &&
-      !unlockTarget.checkedByRecipient
-    ) {
-      const updatedVault: VaultItem = {
-        ...unlockTarget,
-        checkedByRecipient: true,
-        unlockedAt: isoNow(),
-      };
-      await saveVaultItem(updatedVault);
-      update((d) => {
-        d.notifications.forEach((n) => {
-          if (n.userId === me.id && n.href === `/vault?check=${unlockTarget.id}`) {
-            n.read = true;
-          }
+      let resolvedPayload: VaultSecretPayload | null = null;
+      if (
+        serverRes.verified &&
+        serverRes.unlockedData &&
+        (serverRes.unlockedData.secretValue ||
+          serverRes.unlockedData.username ||
+          serverRes.unlockedData.url ||
+          serverRes.unlockedData.notes)
+      ) {
+        resolvedPayload = {
+          username: serverRes.unlockedData.username ?? "",
+          secretValue: serverRes.unlockedData.secretValue ?? "",
+          url: serverRes.unlockedData.url ?? "",
+          notes: serverRes.unlockedData.notes ?? "",
+        };
+      } else if (unlockTarget.encryptedPayload && unlockTarget.iv && unlockTarget.salt) {
+        const decRes = await decryptVaultPayload(
+          unlockTarget.encryptedPayload,
+          unlockTarget.iv,
+          unlockTarget.salt,
+          candidate,
+        );
+        if (decRes.ok) {
+          resolvedPayload = decRes.data;
+        } else if (!serverRes.verified) {
+          const prevCount = record?.count ?? 0;
+          const nextCount = prevCount + 1;
+          const cooldownMs = nextCount >= 5 ? Math.min(300_000, 15_000 * 2 ** (nextCount - 5)) : 0;
+          failedUnlockRef.current[unlockTarget.id] = {
+            count: nextCount,
+            lockedUntil: cooldownMs ? Date.now() + cooldownMs : 0,
+          };
+          setUnlockError(
+            cooldownMs
+              ? `${decRes.error} Locked for ${Math.ceil(cooldownMs / 1000)}s after ${nextCount} failed attempts.`
+              : decRes.error,
+          );
+          return;
+        }
+      }
+
+      if (!resolvedPayload) {
+        setUnlockError("Unable to decrypt vault payload. Verify the passcode and try again.");
+        return;
+      }
+
+      delete failedUnlockRef.current[unlockTarget.id];
+      if (!isSharedItem(unlockTarget)) {
+        setPersonalPassphrase(candidate);
+      }
+      setDecryptedMap((prev) => ({ ...prev, [unlockTarget.id]: resolvedPayload! }));
+
+      if (
+        serverRes.verifyClientSide &&
+        canEditVault &&
+        me &&
+        isSharedWithMe(unlockTarget) &&
+        !unlockTarget.checkedByRecipient
+      ) {
+        const updatedVault: VaultItem = {
+          ...unlockTarget,
+          checkedByRecipient: true,
+          unlockedAt: isoNow(),
+        };
+        await saveVaultItem(updatedVault);
+      }
+
+      if (me) {
+        update((d) => {
+          d.notifications.forEach((n) => {
+            if (n.userId === me.id && n.href === `/vault?check=${unlockTarget.id}`) {
+              n.read = true;
+            }
+          });
         });
-      });
-      log("vault_unlocked", `Unlocked shared vault "${unlockTarget.title}"`);
+        if (isSharedWithMe(unlockTarget)) {
+          log("vault_unlocked", `Unlocked shared vault "${unlockTarget.title}"`);
+        }
+      }
+
+      toast.success("Vault unlocked successfully");
+    } finally {
+      setIsUnlocking(false);
     }
-    toast.success("Vault unlocked successfully");
   };
 
   const handleShareExistingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!me || !shareExistingItem || !canEditVault) return;
-    if (!existingShareRecipient) {
-      toast.error("Please select a recipient.");
+    if (existingShareRecipients.length === 0) {
+      toast.error("Please select at least one recipient.");
       return;
     }
-    if (existingSharePassword.length < MIN_VAULT_PASSWORD_LENGTH) {
-      toast.error(`Access password must be at least ${MIN_VAULT_PASSWORD_LENGTH} characters.`);
+    const cleanPasscode = existingSharePassword.trim();
+    if (cleanPasscode.length < MIN_SHARED_PASSCODE_LENGTH) {
+      toast.error(`Passcode must be at least ${MIN_SHARED_PASSCODE_LENGTH} characters.`);
       return;
     }
 
@@ -555,19 +652,27 @@ function VaultPage() {
         }
       }
       if (!plain) {
-        toast.error("Decrypt the source vault item first before re-encrypting to send.");
+        toast.error("Decrypt the source vault item first before sharing.");
         setIsSharingExisting(false);
         return;
       }
 
-      const encrypted = await encryptVaultPayload(plain, existingSharePassword);
+      const encrypted = await encryptVaultPayload(plain, cleanPasscode, {
+        minLength: MIN_SHARED_PASSCODE_LENGTH,
+      });
       const id = `vault-${newId()}`;
       const newShared: VaultItem = {
         id,
         title: shareExistingItem.title,
         category: shareExistingItem.category,
         creatorId: me.id,
-        recipientId: existingShareRecipient,
+        recipientId: existingShareRecipients[0] ?? null,
+        sharedWithUserIds: existingShareRecipients,
+        passcode: cleanPasscode,
+        username: plain.username,
+        secretValue: plain.secretValue,
+        url: plain.url ?? "",
+        notes: plain.notes,
         visibility: "close",
         passwordProtected: true,
         encryptedPayload: encrypted.encryptedPayload,
@@ -578,31 +683,29 @@ function VaultPage() {
         unlockedAt: null,
       };
 
-      const recipient = state.users.find((u) => u.id === existingShareRecipient);
       const savedRes = await saveVaultItem(newShared);
       if (!savedRes.ok) {
         toast.error(savedRes.error || "Failed to save shared vault item to database.");
         return;
       }
-      notify(
-        existingShareRecipient,
-        "Encrypted Vault Received",
-        "New vault sent. Check once.",
-        `/vault?check=${id}`,
-      );
+
+      const recipientNames = existingShareRecipients
+        .map((rid) => state.users.find((u) => u.id === rid)?.fullName ?? "Teammate")
+        .join(", ");
+
       log(
         "vault_sent",
-        `Shared encrypted vault "${shareExistingItem.title}" with ${recipient?.fullName ?? existingShareRecipient}`,
+        `Shared encrypted vault "${shareExistingItem.title}" with ${recipientNames} with automatic passcode DM`,
       );
 
       setShareExistingItem(null);
       setSentSummary({
-        recipientName: recipient?.fullName ?? "Recipient",
-        recipientId: existingShareRecipient,
+        recipientNames,
+        recipientIds: existingShareRecipients,
         vaultTitle: shareExistingItem.title,
-        accessPassword: existingSharePassword,
+        accessPassword: cleanPasscode,
       });
-      toast.success(`Encrypted vault sent to ${recipient?.fullName ?? "teammate"}`);
+      toast.success(`Vault shared & passcode sent via Direct Message to ${recipientNames}`);
     } finally {
       setIsSharingExisting(false);
     }
@@ -763,12 +866,18 @@ function VaultPage() {
           {filteredVaults.map((item) => {
             const CatIcon = categoryIcon(item.category);
             const sender = state.users.find((u) => u.id === item.creatorId);
-            const recipient = item.recipientId
-              ? state.users.find((u) => u.id === item.recipientId)
-              : null;
-            const isReceived = item.recipientId === me.id;
-            const isSentByMe = item.creatorId === me.id && !!item.recipientId;
-            const isPersonal = item.creatorId === me.id && !item.recipientId;
+            const recipientIds = Array.from(
+              new Set([
+                ...(item.sharedWithUserIds ?? []),
+                ...(item.recipientId ? [item.recipientId] : []),
+              ]),
+            );
+            const recipientNames = recipientIds
+              .map((rid) => state.users.find((u) => u.id === rid)?.fullName ?? "Teammate")
+              .join(", ");
+            const isReceived = isSharedWithMe(item);
+            const isSentByMe = item.creatorId === me.id && isSharedItem(item);
+            const isPersonal = item.creatorId === me.id && !isSharedItem(item);
 
             const activePlain = decryptedMap[item.id];
             const isRevealed = !!activePlain;
@@ -832,7 +941,7 @@ function VaultPage() {
                       </>
                     ) : isSentByMe ? (
                       <>
-                        <span>Sent to {recipient?.fullName ?? "Teammate"}</span>
+                        <span>Sent to {recipientNames || "Teammate"}</span>
                         <span aria-hidden>·</span>
                         <span>{item.checkedByRecipient ? "Checked" : "Pending check"}</span>
                       </>
@@ -858,7 +967,9 @@ function VaultPage() {
                       </p>
                       <p className="text-[11px] text-muted-foreground">
                         {item.passwordProtected
-                          ? "Enter the vault access password to decrypt and inspect."
+                          ? isReceived
+                            ? "Enter the passcode sent in your Direct Messages to unlock."
+                            : "Enter the vault access passcode to decrypt and inspect."
                           : "Masked as ***** (Close mode). Click decrypt to view in clear text."}
                       </p>
                     </div>
@@ -926,6 +1037,46 @@ function VaultPage() {
                         </p>
                       </div>
 
+                      {activePlain.url && (
+                        <div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-medium text-muted-foreground">
+                              URL / Link
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copyToClipboard(activePlain.url!, "Link", `${item.id}-url`)
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                            >
+                              {copiedId === `${item.id}-url` ? (
+                                <>
+                                  <Check className="h-3 w-3" /> Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" /> Copy Link
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <a
+                            href={
+                              activePlain.url.startsWith("http")
+                                ? activePlain.url
+                                : `https://${activePlain.url}`
+                            }
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-0.5 inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-2 break-all"
+                          >
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                            {activePlain.url}
+                          </a>
+                        </div>
+                      )}
+
                       {activePlain.notes && (
                         <div>
                           <span className="text-[11px] font-medium text-muted-foreground">
@@ -942,7 +1093,7 @@ function VaultPage() {
                   {/* Card Footer Actions */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
                     {!isRevealed ? (
-                      item.recipientId ? (
+                      isSharedItem(item) ? (
                         <Button
                           size="sm"
                           onClick={() => {
@@ -954,7 +1105,7 @@ function VaultPage() {
                           className="gap-1.5 bg-gradient-to-r from-[#8A007E] to-purple-700 text-white hover:from-[#730068] hover:to-purple-600"
                         >
                           <Unlock className="h-3.5 w-3.5" />
-                          {isReceived ? "Check" : "Decrypt"}
+                          {isReceived ? "Unlock with Passcode" : "Decrypt"}
                         </Button>
                       ) : (
                         <Button
@@ -986,9 +1137,11 @@ function VaultPage() {
                           variant="ghost"
                           onClick={() => {
                             setShareExistingItem(item);
-                            setExistingShareRecipient(activeTeammates[0]?.id ?? "");
+                            setExistingShareRecipients(
+                              activeTeammates[0]?.id ? [activeTeammates[0].id] : [],
+                            );
                             setExistingPasswordMode("random");
-                            setExistingSharePassword(generateRandomVaultPassword(18));
+                            setExistingSharePassword(generateRandomVaultPassword(16));
                           }}
                           className="h-8 px-2.5 text-xs gap-1 text-primary"
                           title="Encrypt and send to a team member"
@@ -1189,6 +1342,20 @@ function VaultPage() {
               )}
             </div>
 
+            {/* Optional URL / Link */}
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                URL / Login Link{" "}
+                <span className="font-normal text-muted-foreground">(optional)</span>
+              </Label>
+              <Input
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://console.example.com"
+                className="text-xs font-mono"
+              />
+            </div>
+
             {/* Optional Notes */}
             <div className="space-y-1.5">
               <Label className="text-xs font-semibold">
@@ -1197,7 +1364,7 @@ function VaultPage() {
               <Textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Context, environment URL, or usage guidelines..."
+                placeholder="Context, environment instructions, or usage guidelines..."
                 rows={2}
                 className="text-xs resize-none"
               />
@@ -1224,27 +1391,81 @@ function VaultPage() {
               </div>
             )}
 
-            {/* Recipient & Access Password Generator (for Create & Send) */}
+            {/* Recipient & Passcode Generator (for Create & Send) */}
             {deliveryMode === "send" && (
               <div className="space-y-4 rounded-xl border border-purple-500/30 bg-purple-500/5 p-4">
-                <div className="space-y-1.5">
-                  <Label className="text-xs font-semibold">Recipient Team Member</Label>
-                  <Select value={recipientId} onValueChange={setRecipientId}>
-                    <SelectTrigger className="h-9 text-xs" aria-label="Select vault recipient">
-                      <SelectValue placeholder="Choose active team member..." />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {activeTeammates.map((u) => (
-                        <SelectItem key={u.id} value={u.id}>
-                          {u.fullName} · {u.department} ({u.designation})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs font-semibold">
+                      Select Recipient(s) ({selectedRecipientIds.length} selected)
+                    </Label>
+                    {selectedRecipientIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRecipientIds([])}
+                        className="text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <Input
+                    value={recipientSearch}
+                    onChange={(e) => setRecipientSearch(e.target.value)}
+                    placeholder="Filter teammates by name or department..."
+                    className="h-8 text-xs bg-background"
+                  />
+                  <div className="max-h-36 overflow-y-auto space-y-1 rounded-lg border border-border bg-background/70 p-1.5">
+                    {activeTeammates
+                      .filter((u) => {
+                        const q = recipientSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          u.fullName.toLowerCase().includes(q) ||
+                          u.department.toLowerCase().includes(q) ||
+                          u.designation.toLowerCase().includes(q)
+                        );
+                      })
+                      .map((u) => {
+                        const checked = selectedRecipientIds.includes(u.id);
+                        return (
+                          <button
+                            key={u.id}
+                            type="button"
+                            onClick={() =>
+                              setSelectedRecipientIds((prev) =>
+                                prev.includes(u.id)
+                                  ? prev.filter((id) => id !== u.id)
+                                  : [...prev, u.id],
+                              )
+                            }
+                            className={cn(
+                              "flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                              checked
+                                ? "bg-primary/15 text-primary font-semibold"
+                                : "hover:bg-muted text-foreground",
+                            )}
+                          >
+                            <span className="flex items-center gap-2 truncate">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                readOnly
+                                className="h-3.5 w-3.5 rounded border-gray-300 text-primary"
+                              />
+                              <span className="truncate">{u.fullName}</span>
+                            </span>
+                            <span className="text-[10px] text-muted-foreground shrink-0 ml-2">
+                              {u.department}
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
                 </div>
 
                 <div className="space-y-2">
-                  <Label className="text-xs font-semibold">Vault Unlocking Password</Label>
+                  <Label className="text-xs font-semibold">Vault Unlocking Passcode</Label>
                   <div className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-background/60 p-1">
                     <button
                       type="button"
@@ -1259,7 +1480,7 @@ function VaultPage() {
                           : "text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      Create Random Password
+                      Generate Random Passcode
                     </button>
                     <button
                       type="button"
@@ -1274,7 +1495,7 @@ function VaultPage() {
                           : "text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      Custom Password
+                      Manual Passcode
                     </button>
                   </div>
 
@@ -1285,8 +1506,8 @@ function VaultPage() {
                       readOnly={passwordMode === "random"}
                       placeholder={
                         passwordMode === "random"
-                          ? "Auto-generated strong password"
-                          : "Enter custom vault access password..."
+                          ? "Auto-generated strong passcode"
+                          : "Type manual vault passcode (min 4 chars)..."
                       }
                       className="h-9 flex-1 font-mono text-xs"
                     />
@@ -1294,12 +1515,12 @@ function VaultPage() {
                       <Button
                         type="button"
                         variant="outline"
-                        size="icon"
-                        className="h-9 w-9 shrink-0"
+                        size="sm"
+                        className="h-9 gap-1 px-2.5 text-xs shrink-0"
                         onClick={() => setSharePassword(generateRandomVaultPassword(16))}
-                        title="Regenerate random password"
+                        title="Generate Random Passcode"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" />
+                        <RefreshCw className="h-3.5 w-3.5" /> Generate
                       </Button>
                     )}
                     <Button
@@ -1310,7 +1531,7 @@ function VaultPage() {
                       onClick={() =>
                         void copyToClipboard(
                           sharePassword.trim(),
-                          "Vault access password",
+                          "Vault passcode",
                           "create-share-pw",
                         )
                       }
@@ -1328,8 +1549,8 @@ function VaultPage() {
                     </Button>
                   </div>
                   <p className="text-[11px] text-muted-foreground">
-                    Copy this password and share it securely with the recipient. They will need it
-                    to unlock the vault.
+                    This passcode is saved securely and sent automatically via Direct Message to the
+                    selected recipient(s), along with a notification bell alert.
                   </p>
                 </div>
               </div>
@@ -1347,7 +1568,7 @@ function VaultPage() {
                 {deliveryMode === "send" ? (
                   <>
                     <Send className="h-3.5 w-3.5" />
-                    {isSaving ? "Encrypting & Sending…" : "Create & Send"}
+                    {isSaving ? "Saving & Delivering…" : "Create & Send Passcode"}
                   </>
                 ) : (
                   <>
@@ -1361,16 +1582,16 @@ function VaultPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Post-Send Access Password Summary Modal */}
+      {/* Post-Send Passcode Delivery Summary Modal */}
       <Dialog open={!!sentSummary} onOpenChange={(o) => !o && setSentSummary(null)}>
         <DialogContent className="rounded-2xl sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <ShieldCheck className="h-5 w-5 text-emerald-500" /> Vault Encrypted & Sent
+              <ShieldCheck className="h-5 w-5 text-emerald-500" /> Vault Shared & Passcode Sent
             </DialogTitle>
             <DialogDescription>
-              {sentSummary?.recipientName} received a notification:{" "}
-              <span className="font-medium text-foreground">"New vault sent. Check once."</span>
+              {sentSummary?.recipientNames} received a Direct Message with this passcode and an
+              in-app notification linking directly to this Vault item.
             </DialogDescription>
           </DialogHeader>
 
@@ -1378,7 +1599,7 @@ function VaultPage() {
             <div className="space-y-4 pt-1">
               <div className="rounded-xl border border-purple-500/25 bg-muted/40 p-4 space-y-2">
                 <p className="text-xs font-medium text-muted-foreground">
-                  Vault Access Password for "{sentSummary.vaultTitle}"
+                  Passcode Delivered for "{sentSummary.vaultTitle}"
                 </p>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 rounded-lg border border-border bg-background px-3 py-2 font-mono text-xs font-bold text-foreground break-all">
@@ -1390,7 +1611,7 @@ function VaultPage() {
                     onClick={() =>
                       void copyToClipboard(
                         sentSummary.accessPassword,
-                        "Vault access password",
+                        "Vault passcode",
                         "sent-summary-pw",
                       )
                     }
@@ -1408,9 +1629,8 @@ function VaultPage() {
                   </Button>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  For end-to-end security, this unlocking password is not stored in the database or
-                  sent via CRM chat. Share it with {sentSummary.recipientName} over a separate
-                  trusted channel.
+                  The passcode was automatically delivered to {sentSummary.recipientNames} via
+                  Workpulse Direct Messages.
                 </p>
               </div>
 
@@ -1480,17 +1700,18 @@ function VaultPage() {
                   />
                   <div>
                     <p className="text-xs font-semibold text-foreground">
-                      Password verification required
+                      Passcode verification required
                     </p>
                     <p className="text-[11px] text-muted-foreground">
-                      Enter the vault access password created by the sender to decrypt the payload.
+                      Enter the passcode delivered in your Direct Messages to unlock this vault
+                      item.
                     </p>
                   </div>
                 </div>
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-semibold">Vault Access Password</Label>
+                <Label className="text-xs font-semibold">Vault Passcode</Label>
                 <Input
                   type="password"
                   value={unlockPasswordInput}
@@ -1498,7 +1719,7 @@ function VaultPage() {
                     setUnlockPasswordInput(e.target.value);
                     if (unlockError) setUnlockError(null);
                   }}
-                  placeholder="Enter vault access password..."
+                  placeholder="Paste or type vault passcode..."
                   className="font-mono text-xs"
                   autoFocus
                   required
@@ -1521,7 +1742,7 @@ function VaultPage() {
                   className="gap-1.5 bg-gradient-to-r from-[#8A007E] to-purple-700 text-white hover:from-[#730068] hover:to-purple-600"
                 >
                   <Unlock className="h-3.5 w-3.5" />
-                  {isUnlocking ? "Decrypting…" : "Unlock Vault"}
+                  {isUnlocking ? "Unlocking…" : "Unlock Vault"}
                 </Button>
               </div>
             </form>
@@ -1601,6 +1822,48 @@ function VaultPage() {
                   </p>
                 </div>
 
+                {unlockedModalPayload.url && (
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        URL / Link
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px] gap-1 text-primary"
+                        onClick={() =>
+                          void copyToClipboard(unlockedModalPayload.url!, "Link", "modal-copy-url")
+                        }
+                      >
+                        {copiedId === "modal-copy-url" ? (
+                          <>
+                            <Check className="h-3 w-3" /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" /> Copy
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                    <a
+                      href={
+                        unlockedModalPayload.url.startsWith("http")
+                          ? unlockedModalPayload.url
+                          : `https://${unlockedModalPayload.url}`
+                      }
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-0.5 inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-2 break-all"
+                    >
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      {unlockedModalPayload.url}
+                    </a>
+                  </div>
+                )}
+
                 {unlockedModalPayload.notes && (
                   <div>
                     <span className="text-[11px] font-medium text-muted-foreground">Notes</span>
@@ -1662,33 +1925,58 @@ function VaultPage() {
         <DialogContent className="rounded-2xl sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Inbox className="h-5 w-5 text-primary" /> Send Encrypted Vault
+              <Inbox className="h-5 w-5 text-primary" /> Share Encrypted Vault
             </DialogTitle>
             <DialogDescription>
-              Re-encrypt "{shareExistingItem?.title}" with a dedicated access password and send to a
-              team member.
+              Re-encrypt "{shareExistingItem?.title}" with a passcode and send it automatically via
+              Direct Message to selected teammate(s).
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleShareExistingSubmit} className="space-y-4 pt-1">
             <div className="space-y-1.5">
-              <Label className="text-xs font-semibold">Recipient</Label>
-              <Select value={existingShareRecipient} onValueChange={setExistingShareRecipient}>
-                <SelectTrigger className="h-9 text-xs" aria-label="Select recipient">
-                  <SelectValue placeholder="Choose active team member..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {activeTeammates.map((u) => (
-                    <SelectItem key={u.id} value={u.id}>
-                      {u.fullName} · {u.department}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label className="text-xs font-semibold">
+                Recipient(s) ({existingShareRecipients.length} selected)
+              </Label>
+              <div className="max-h-36 overflow-y-auto space-y-1 rounded-lg border border-border bg-muted/20 p-1.5">
+                {activeTeammates.map((u) => {
+                  const checked = existingShareRecipients.includes(u.id);
+                  return (
+                    <button
+                      key={u.id}
+                      type="button"
+                      onClick={() =>
+                        setExistingShareRecipients((prev) =>
+                          prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                        )
+                      }
+                      className={cn(
+                        "flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                        checked
+                          ? "bg-primary/15 text-primary font-semibold"
+                          : "hover:bg-muted text-foreground",
+                      )}
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          readOnly
+                          className="h-3.5 w-3.5 rounded border-gray-300 text-primary"
+                        />
+                        <span className="truncate">{u.fullName}</span>
+                      </span>
+                      <span className="text-[10px] text-muted-foreground shrink-0 ml-2">
+                        {u.department}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="space-y-2">
-              <Label className="text-xs font-semibold">Vault Access Password</Label>
+              <Label className="text-xs font-semibold">Vault Unlocking Passcode</Label>
               <div className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-1">
                 <button
                   type="button"
@@ -1703,7 +1991,7 @@ function VaultPage() {
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  Create Random Password
+                  Generate Random Passcode
                 </button>
                 <button
                   type="button"
@@ -1718,7 +2006,7 @@ function VaultPage() {
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  Custom Password
+                  Manual Passcode
                 </button>
               </div>
 
@@ -1727,19 +2015,19 @@ function VaultPage() {
                   value={existingSharePassword}
                   onChange={(e) => setExistingSharePassword(e.target.value)}
                   readOnly={existingPasswordMode === "random"}
-                  placeholder="Vault unlocking password..."
+                  placeholder="Vault passcode (min 4 chars)..."
                   className="h-9 flex-1 font-mono text-xs"
                 />
                 {existingPasswordMode === "random" && (
                   <Button
                     type="button"
                     variant="outline"
-                    size="icon"
-                    className="h-9 w-9 shrink-0"
+                    size="sm"
+                    className="h-9 gap-1 px-2.5 text-xs shrink-0"
                     onClick={() => setExistingSharePassword(generateRandomVaultPassword(16))}
-                    title="Regenerate random password"
+                    title="Generate Random Passcode"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
+                    <RefreshCw className="h-3.5 w-3.5" /> Generate
                   </Button>
                 )}
                 <Button
@@ -1750,7 +2038,7 @@ function VaultPage() {
                   onClick={() =>
                     void copyToClipboard(
                       existingSharePassword.trim(),
-                      "Vault access password",
+                      "Vault passcode",
                       "existing-share-pw",
                     )
                   }
@@ -1779,7 +2067,7 @@ function VaultPage() {
                 className="gap-1.5 bg-gradient-to-r from-[#8A007E] to-purple-700 text-white hover:from-[#730068] hover:to-purple-600"
               >
                 <Send className="h-3.5 w-3.5" />
-                {isSharingExisting ? "Encrypting…" : "Encrypt & Send"}
+                {isSharingExisting ? "Sending…" : "Share & Send Passcode"}
               </Button>
             </div>
           </form>

@@ -198,18 +198,35 @@ export async function createAccountRecord(
     }
   }
 
+  const companySettingsRows = await db
+    .select({
+      geoFencingEnabled: schema.companySettings.geoFencingEnabled,
+      fixedShiftEnabled: schema.companySettings.fixedShiftEnabled,
+    })
+    .from(schema.companySettings)
+    .where(eq(schema.companySettings.id, "default"))
+    .limit(1)
+    .catch(() => []);
+  const defaultGeoFencing = companySettingsRows[0]?.geoFencingEnabled ?? true;
+  const defaultFixedShift = companySettingsRows[0]?.fixedShiftEnabled ?? false;
+
   const skipSchedule = Boolean(data.skipSchedule);
+  const fixedShiftEnabled = skipSchedule
+    ? defaultFixedShift
+    : (data.fixedShiftEnabled ?? data.fixedShift ?? defaultFixedShift);
   const casualBalance = skipSchedule ? 12 : (data.casualBalance ?? 12);
   const sickBalance = skipSchedule ? 12 : (data.sickBalance ?? 12);
-  const shiftStartTime = skipSchedule ? null : (data.shiftStartTime ?? null);
-  const shiftEndTime = skipSchedule ? null : (data.shiftEndTime ?? null);
+  const shiftStartTime = skipSchedule || !fixedShiftEnabled ? null : (data.shiftStartTime ?? null);
+  const shiftEndTime = skipSchedule || !fixedShiftEnabled ? null : (data.shiftEndTime ?? null);
   const weekOffs = skipSchedule
     ? null
     : Array.isArray(data.weekOffs)
       ? Array.from(new Set(data.weekOffs))
       : null;
   const workMode = skipSchedule ? "WFO" : (data.workMode ?? "WFO");
-  const geoFenceMandatory = skipSchedule ? true : (data.geoFenceMandatory ?? true);
+  const geoFencingEnabled = skipSchedule
+    ? defaultGeoFencing
+    : (data.geoFencingEnabled ?? data.geoFenceMandatory ?? defaultGeoFencing);
 
   const departmentHeadId =
     data.departmentHeadId && data.departmentHeadId.trim() && data.departmentHeadId.trim() !== id
@@ -241,9 +258,12 @@ export async function createAccountRecord(
     sickBalance,
     shiftStartTime,
     shiftEndTime,
+    fixedShift: fixedShiftEnabled,
+    fixedShiftEnabled,
     weekOffs,
     workMode,
-    geoFenceMandatory,
+    geoFenceMandatory: geoFencingEnabled,
+    geoFencingEnabled,
   });
 
   const persistedRows = await db
@@ -287,9 +307,12 @@ export async function saveAccountRecord(
   const hasPolicyChange =
     data.shiftStartTime !== undefined ||
     data.shiftEndTime !== undefined ||
+    data.fixedShift !== undefined ||
+    data.fixedShiftEnabled !== undefined ||
     data.weekOffs !== undefined ||
     data.workMode !== undefined ||
-    data.geoFenceMandatory !== undefined;
+    data.geoFenceMandatory !== undefined ||
+    data.geoFencingEnabled !== undefined;
 
   const onlyDailyVisionChange =
     isSelf &&
@@ -326,9 +349,12 @@ export async function saveAccountRecord(
     data.reportingAdminAuthorities === undefined &&
     data.shiftStartTime === undefined &&
     data.shiftEndTime === undefined &&
+    data.fixedShift === undefined &&
+    data.fixedShiftEnabled === undefined &&
     data.weekOffs === undefined &&
     data.workMode === undefined &&
     data.geoFenceMandatory === undefined &&
+    data.geoFencingEnabled === undefined &&
     (data.casualBalance !== undefined || data.sickBalance !== undefined);
 
   if (onlyDailyVisionChange) {
@@ -453,10 +479,20 @@ export async function saveAccountRecord(
       ) {
         throw new Error("Forbidden: You cannot modify your own reporting line or authority.");
       }
-      if (data.casualBalance !== undefined || data.sickBalance !== undefined || hasPolicyChange) {
+      if (data.casualBalance !== undefined || data.sickBalance !== undefined) {
         throw new Error(
           "Forbidden: You cannot modify your own leave balances or attendance policy.",
         );
+      }
+      if (hasPolicyChange) {
+        const canSelfEditPolicy =
+          isAdmin &&
+          (await hasModuleAccess(caller.userId, caller.role, "settings_integrations", "edit"));
+        if (!canSelfEditPolicy) {
+          throw new Error(
+            "Forbidden: You cannot modify your own leave balances or attendance policy.",
+          );
+        }
       }
     }
   }
@@ -549,11 +585,26 @@ export async function saveAccountRecord(
   if (data.sickBalance !== undefined) dbPatch.sickBalance = data.sickBalance;
   if (data.shiftStartTime !== undefined) dbPatch.shiftStartTime = data.shiftStartTime;
   if (data.shiftEndTime !== undefined) dbPatch.shiftEndTime = data.shiftEndTime;
+  if (data.fixedShiftEnabled !== undefined || data.fixedShift !== undefined) {
+    const nextFixed = Boolean(data.fixedShiftEnabled ?? data.fixedShift);
+    dbPatch.fixedShift = nextFixed;
+    dbPatch.fixedShiftEnabled = nextFixed;
+    if (nextFixed === false && data.shiftStartTime === undefined) {
+      dbPatch.shiftStartTime = null;
+    }
+    if (nextFixed === false && data.shiftEndTime === undefined) {
+      dbPatch.shiftEndTime = null;
+    }
+  }
   if (data.weekOffs !== undefined) {
     dbPatch.weekOffs = Array.isArray(data.weekOffs) ? Array.from(new Set(data.weekOffs)) : null;
   }
   if (data.workMode !== undefined) dbPatch.workMode = data.workMode;
-  if (data.geoFenceMandatory !== undefined) dbPatch.geoFenceMandatory = data.geoFenceMandatory;
+  if (data.geoFencingEnabled !== undefined || data.geoFenceMandatory !== undefined) {
+    const nextGeo = Boolean(data.geoFencingEnabled ?? data.geoFenceMandatory);
+    dbPatch.geoFenceMandatory = nextGeo;
+    dbPatch.geoFencingEnabled = nextGeo;
+  }
   if (data.active !== undefined) dbPatch.active = data.active;
   if (data.role !== undefined && isSuperAdmin) dbPatch.role = data.role;
   if (data.password !== undefined) dbPatch.password = hashPassword(data.password);

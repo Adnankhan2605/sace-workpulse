@@ -30,7 +30,11 @@ import {
   getTodaysCompletedTasks,
 } from "@/lib/eod-helpers";
 import { fmtTime, getRecordActualHours, hoursLabel } from "@/lib/format";
-import { formatMinutesDuration, getEffectiveLogoutConstraint } from "@/lib/geofence";
+import {
+  formatMinutesDuration,
+  getEffectiveLogoutConstraint,
+  isFixedShiftEnabled,
+} from "@/lib/geofence";
 import { dateKey, isoNow, newId, useApp } from "@/lib/store";
 import {
   formatTaskStatusLabel,
@@ -482,18 +486,28 @@ export function EodLogoutDialog({
                 </p>
                 {targetAttendance?.punchIn &&
                   (() => {
-                    const lateMins = getEffectiveLogoutConstraint(
-                      targetAttendance,
-                      state.officeGeofence,
-                      undefined,
+                    const isFlexibleShift = !isFixedShiftEnabled(
                       me,
-                    ).lateMinutes;
+                      state.companySettings ?? state.officeGeofence,
+                    );
+                    const lateMins = isFlexibleShift
+                      ? 0
+                      : getEffectiveLogoutConstraint(
+                          targetAttendance,
+                          state.officeGeofence,
+                          undefined,
+                          me,
+                        ).lateMinutes;
                     const actualWorkedLabel = hoursLabel(getRecordActualHours(targetAttendance));
                     return (
                       <p className="text-[11px] text-muted-foreground tabular-nums">
                         Worked so far:{" "}
                         <strong className="text-foreground">{actualWorkedLabel}</strong> / 9h target
-                        {lateMins > 0 ? (
+                        {isFlexibleShift ? (
+                          <span className="ml-2 font-medium text-teal-600 dark:text-teal-400">
+                            · Flexible Shift • 9h/day Target
+                          </span>
+                        ) : lateMins > 0 ? (
                           <span className="ml-2 font-semibold text-amber-700 dark:text-amber-300">
                             · Late by {formatMinutesDuration(lateMins)}
                           </span>

@@ -5,7 +5,11 @@ import * as schema from "../db/schema.ts";
 import { isUserScheduleConfigured } from "./accounts.schemas.ts";
 import { stripCredentialsFromUsers, toPublicUser } from "./auth.server.ts";
 import { isPresenceExpired } from "./battalion.ts";
-import { DEFAULT_OFFICE_GEOFENCE, calculateShiftScheduleForPunchIn } from "./geofence.ts";
+import {
+  DEFAULT_OFFICE_GEOFENCE,
+  calculateShiftScheduleForPunchIn,
+  isFixedShiftEnabled,
+} from "./geofence.ts";
 import { getReportingAuthorityForAdmin, getUserReportingAdminIds } from "./reporting.ts";
 import {
   CreateCompanySchema,
@@ -88,9 +92,10 @@ function isValidInitiativeStatus(val: string | null | undefined): val is Initiat
 function resolveLateMinutes(
   rec: AttendanceRecord | undefined,
   officeGeofence: AppState["officeGeofence"],
-  user?: Pick<User, "shiftStartTime" | "shiftEndTime">,
+  user?: Pick<User, "shiftStartTime" | "shiftEndTime" | "fixedShift" | "fixedShiftEnabled">,
 ): number {
   if (!rec) return 0;
+  if (!isFixedShiftEnabled(user, officeGeofence)) return 0;
   if (typeof rec.lateMinutes === "number" && Number.isFinite(rec.lateMinutes)) {
     return Math.max(0, rec.lateMinutes);
   }
@@ -114,7 +119,7 @@ function resolveLateMinutes(
             "18:30",
         }
       : baseCfg;
-  return calculateShiftScheduleForPunchIn(parsed, effectiveCfg).lateMinutes;
+  return calculateShiftScheduleForPunchIn(parsed, effectiveCfg, user).lateMinutes;
 }
 
 function tallyPresenceIntoDistribution(
@@ -501,9 +506,12 @@ export async function getOwnerAnalyticsRecord(
         sickBalance: Number(u.sickBalance ?? 12),
         shiftStartTime: u.shiftStartTime ?? null,
         shiftEndTime: u.shiftEndTime ?? null,
+        fixedShift: isFixedShiftEnabled(u, portalState.officeGeofence),
+        fixedShiftEnabled: isFixedShiftEnabled(u, portalState.officeGeofence),
         weekOffs: Array.isArray(u.weekOffs) ? u.weekOffs : null,
         workMode: u.workMode ?? "WFO",
-        geoFenceMandatory: u.geoFenceMandatory ?? true,
+        geoFenceMandatory: u.geoFencingEnabled ?? u.geoFenceMandatory ?? true,
+        geoFencingEnabled: u.geoFencingEnabled ?? u.geoFenceMandatory ?? true,
         scheduleConfigured: isUserScheduleConfigured(u),
         liveStatus: presence?.status ?? null,
         liveAvailableFor: presence?.availableFor ?? null,

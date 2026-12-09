@@ -137,8 +137,18 @@ export function usePunchOutGuard(onOpenEod?: () => void): PunchOutGuardState {
       getEffectiveLogoutConstraint(todayRecord, state.officeGeofence, nowMs, {
         shiftStartTime: me?.shiftStartTime,
         shiftEndTime: me?.shiftEndTime,
+        fixedShift: me?.fixedShift,
+        fixedShiftEnabled: me?.fixedShiftEnabled,
       }),
-    [todayRecord, state.officeGeofence, nowMs, me?.shiftStartTime, me?.shiftEndTime],
+    [
+      todayRecord,
+      state.officeGeofence,
+      nowMs,
+      me?.shiftStartTime,
+      me?.shiftEndTime,
+      me?.fixedShift,
+      me?.fixedShiftEnabled,
+    ],
   );
 
   // Punch-out is never blocked by late arrival or shift duration timers

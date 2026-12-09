@@ -17,6 +17,7 @@ const TONES: Record<string, string> = {
   rejected: "bg-destructive/10 text-destructive border-destructive/25",
   assigned: "bg-info/12 text-info border-info/25",
   in_progress: "bg-warning/15 text-warning border-warning/30",
+  active_shift: "bg-teal-500/12 text-teal-700 dark:text-teal-300 border-teal-500/30",
   waiting_for_approval: "bg-brand-purple/12 text-brand-purple border-brand-purple/25",
   submitted: "bg-brand-purple/12 text-brand-purple border-brand-purple/25",
   revision_requested: "bg-destructive/10 text-destructive border-destructive/25",
@@ -33,16 +34,27 @@ const TONES: Record<string, string> = {
   private: "bg-brand-purple/12 text-brand-purple border-brand-purple/25",
 };
 
-export function StatusPill({ value, label }: { value: string; label?: string }) {
+export function StatusPill({
+  value,
+  label,
+  className,
+}: {
+  value: string;
+  label?: string;
+  className?: string;
+}) {
   const defaultLabel =
     value === "waiting_for_approval" || value === "submitted"
       ? "Waiting for Approval"
-      : titleCase(value);
+      : value === "active_shift"
+        ? "In Progress / Active"
+        : titleCase(value);
   return (
     <span
       className={cn(
         "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap",
         TONES[value] ?? "bg-muted text-muted-foreground border-border",
+        className,
       )}
     >
       {label ?? defaultLabel}

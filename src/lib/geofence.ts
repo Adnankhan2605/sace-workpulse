@@ -19,6 +19,8 @@ export const PORTAL_TIMEZONE_OPTIONS = [
 
 export const DEFAULT_OFFICE_GEOFENCE: OfficeGeofenceConfig = {
   enabled: true,
+  geoFencingEnabled: true,
+  fixedShiftEnabled: false,
   officeName: "SACE Headquarters",
   latitude: 17.385044,
   longitude: 78.486671,
@@ -40,6 +42,46 @@ export const DEFAULT_OFFICE_GEOFENCE: OfficeGeofenceConfig = {
   autoLogoutGraceMinutes: 30,
   portalTimeZone: DEFAULT_PORTAL_TIMEZONE,
 };
+
+export function isFixedShiftEnabled(
+  user?: { fixedShiftEnabled?: boolean | null; fixedShift?: boolean | null } | null,
+  companyConfig?: { fixedShiftEnabled?: boolean | null } | null,
+): boolean {
+  if (user && typeof user.fixedShiftEnabled === "boolean") {
+    return user.fixedShiftEnabled;
+  }
+  if (user && typeof user.fixedShift === "boolean") {
+    return user.fixedShift;
+  }
+  if (companyConfig && typeof companyConfig.fixedShiftEnabled === "boolean") {
+    return companyConfig.fixedShiftEnabled;
+  }
+  return false;
+}
+
+export function isGeoFencingEnabled(
+  user?: {
+    geoFencingEnabled?: boolean | null;
+    geoFenceMandatory?: boolean | null;
+    workMode?: string | null;
+  } | null,
+  companyConfig?: { geoFencingEnabled?: boolean | null; enabled?: boolean | null } | null,
+): boolean {
+  if (user?.workMode === "WFH") return false;
+  if (user && typeof user.geoFencingEnabled === "boolean") {
+    return user.geoFencingEnabled;
+  }
+  if (user && typeof user.geoFenceMandatory === "boolean") {
+    return user.geoFenceMandatory;
+  }
+  if (companyConfig && typeof companyConfig.geoFencingEnabled === "boolean") {
+    return companyConfig.geoFencingEnabled;
+  }
+  if (companyConfig && typeof companyConfig.enabled === "boolean") {
+    return companyConfig.enabled;
+  }
+  return true;
+}
 
 const EARTH_RADIUS_METERS = 6_371_000;
 
@@ -309,22 +351,40 @@ export function getShiftDurationMinutes(
 }
 
 export interface ShiftScheduleResult {
-  shiftStartAt: string;
+  shiftStartAt: string | null;
   standardLogoutAt: string;
-  requiredLogoutAt: string;
+  requiredLogoutAt: string | null;
   lateMinutes: number;
+  isFlexibleShift?: boolean;
 }
 
 /**
  * Computes lateness relative to the employee's assigned shift login time (falling back to the portal default)
- * in the portal's configured timezone. Late timing is informational and never blocks manual punch-out.
+ * in the portal's configured timezone. When userShift.fixedShift === false, lateness is bypassed cleanly.
  */
 export function calculateShiftScheduleForPunchIn(
   punchInDate: Date,
   config?: OfficeGeofenceConfig | null,
-  userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null } | null,
+  userShift?: {
+    shiftStartTime?: string | null;
+    shiftEndTime?: string | null;
+    fixedShift?: boolean | null;
+    fixedShiftEnabled?: boolean | null;
+  } | null,
 ): ShiftScheduleResult {
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
+  const fixedShiftActive = isFixedShiftEnabled(userShift, cfg);
+  if (!fixedShiftActive) {
+    const standardLogout = new Date(punchInDate.getTime() + 9 * 60 * 60_000);
+    return {
+      shiftStartAt: null,
+      standardLogoutAt: standardLogout.toISOString(),
+      requiredLogoutAt: null,
+      lateMinutes: 0,
+      isFlexibleShift: true,
+    };
+  }
+
   const tz = resolvePortalTimeZone(cfg.portalTimeZone);
   const effectiveStartTime = userShift?.shiftStartTime || cfg.shiftStartTime;
   const effectiveEndTime = userShift?.shiftEndTime || cfg.shiftEndTime;
@@ -370,6 +430,7 @@ export function calculateShiftScheduleForPunchIn(
     standardLogoutAt: standardLogout.toISOString(),
     requiredLogoutAt: new Date(requiredLogoutMs).toISOString(),
     lateMinutes,
+    isFlexibleShift: false,
   };
 }
 
@@ -387,7 +448,12 @@ export interface AutoLogoutSchedule {
 export function computeAutoLogoutSchedule(
   punchInIso: string | null | undefined,
   config?: OfficeGeofenceConfig | null,
-  userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null },
+  userShift?: {
+    shiftStartTime?: string | null;
+    shiftEndTime?: string | null;
+    fixedShift?: boolean | null;
+    fixedShiftEnabled?: boolean | null;
+  },
   requiredLogoutAt?: string | null,
 ): AutoLogoutSchedule | null {
   if (!punchInIso || typeof punchInIso !== "string" || !punchInIso.includes("T")) return null;
@@ -395,14 +461,17 @@ export function computeAutoLogoutSchedule(
   if (Number.isNaN(punchInMs)) return null;
 
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
-  const configuredMinutes = getShiftDurationMinutes(
-    userShift?.shiftStartTime || cfg.shiftStartTime,
-    userShift?.shiftEndTime || cfg.shiftEndTime,
-  );
+  const isFlexible = !isFixedShiftEnabled(userShift, cfg);
+  const configuredMinutes = isFlexible
+    ? 540
+    : getShiftDurationMinutes(
+        userShift?.shiftStartTime || cfg.shiftStartTime,
+        userShift?.shiftEndTime || cfg.shiftEndTime,
+      );
   // Enforce a minimum 9-hour (540-minute) full shift before auto-logout can ever trigger
   const shiftDurationMinutes = Math.max(540, configuredMinutes);
   const shiftEndFromPunchMs = punchInMs + shiftDurationMinutes * 60_000;
-  const reqMs = requiredLogoutAt ? new Date(requiredLogoutAt).getTime() : 0;
+  const reqMs = !isFlexible && requiredLogoutAt ? new Date(requiredLogoutAt).getTime() : 0;
   const shiftCompleteMs = Math.max(shiftEndFromPunchMs, Number.isFinite(reqMs) ? reqMs : 0);
   const rawGrace = Number(cfg.autoLogoutGraceMinutes ?? 30);
   const graceMinutes = Number.isFinite(rawGrace)
@@ -425,15 +494,22 @@ export interface LogoutConstraint {
   requiredLogoutAt: string | null;
   remainingMs: number;
   blocked: boolean;
+  isFlexibleShift?: boolean;
 }
 
 export function getEffectiveLogoutConstraint(
   record: AttendanceRecord | undefined,
   config?: OfficeGeofenceConfig | null,
   nowMs = Date.now(),
-  userShift?: { shiftStartTime?: string | null; shiftEndTime?: string | null } | null,
+  userShift?: {
+    shiftStartTime?: string | null;
+    shiftEndTime?: string | null;
+    fixedShift?: boolean | null;
+    fixedShiftEnabled?: boolean | null;
+  } | null,
 ): LogoutConstraint {
   const cfg = config ?? DEFAULT_OFFICE_GEOFENCE;
+  const isFlexible = !isFixedShiftEnabled(userShift, cfg);
   const rawPunchIn = record?.punchIn ?? record?.punch_in_time ?? record?.punch_in_at ?? null;
   if (!rawPunchIn) {
     return {
@@ -443,6 +519,7 @@ export function getEffectiveLogoutConstraint(
       requiredLogoutAt: null,
       remainingMs: 0,
       blocked: false,
+      isFlexibleShift: isFlexible,
     };
   }
 
@@ -455,6 +532,20 @@ export function getEffectiveLogoutConstraint(
       requiredLogoutAt: null,
       remainingMs: 0,
       blocked: false,
+      isFlexibleShift: isFlexible,
+    };
+  }
+
+  if (isFlexible) {
+    const targetEndMs = punchDate.getTime() + 9 * 60 * 60_000;
+    return {
+      lateMinutes: 0,
+      shiftStartAt: null,
+      standardLogoutAt: new Date(targetEndMs).toISOString(),
+      requiredLogoutAt: null,
+      remainingMs: Math.max(0, targetEndMs - nowMs),
+      blocked: false,
+      isFlexibleShift: true,
     };
   }
 
@@ -464,10 +555,13 @@ export function getEffectiveLogoutConstraint(
     typeof record?.lateMinutes === "number" && Number.isFinite(record.lateMinutes)
       ? Math.max(0, record.lateMinutes)
       : schedule.lateMinutes;
+  const standardLogoutMs = schedule.standardLogoutAt
+    ? new Date(schedule.standardLogoutAt).getTime()
+    : punchDate.getTime() + 9 * 60 * 60_000;
   const requiredIso =
     record?.requiredLogoutAt ??
     (carryoverActive && lateMinutes > 0
-      ? new Date(new Date(schedule.standardLogoutAt).getTime() + lateMinutes * 60_000).toISOString()
+      ? new Date(standardLogoutMs + lateMinutes * 60_000).toISOString()
       : schedule.standardLogoutAt);
 
   const requiredMs = new Date(requiredIso).getTime();
@@ -481,6 +575,7 @@ export function getEffectiveLogoutConstraint(
     remainingMs,
     // Manual punch-out is strictly never blocked by late arrival or shift target timers
     blocked: false,
+    isFlexibleShift: false,
   };
 }
 

@@ -195,9 +195,12 @@ export interface OwnerEmployeeAnalytics {
   sickBalance: number;
   shiftStartTime: string | null;
   shiftEndTime: string | null;
+  fixedShift: boolean;
+  fixedShiftEnabled?: boolean;
   weekOffs: string[] | null;
   workMode: WorkMode;
   geoFenceMandatory: boolean;
+  geoFencingEnabled?: boolean;
   scheduleConfigured: boolean;
   liveStatus: string | null;
   liveAvailableFor: string | null;

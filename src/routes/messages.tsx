@@ -1,9 +1,11 @@
 import * as React from "react";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   Bell,
+  Check,
   CheckCheck,
   ClipboardPaste,
+  Copy,
   Download,
   ExternalLink,
   FileText,
@@ -11,6 +13,7 @@ import {
   Hash,
   ImageIcon,
   Inbox,
+  KeyRound,
   Loader2,
   Megaphone,
   MessageSquare,
@@ -43,7 +46,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { useApp, newId, dateKey } from "@/lib/store";
 import { getClientSessionToken } from "@/lib/portal-session-client";
-import { fmtDate, fmtTime } from "@/lib/format";
+import { fmtDate, fmtTime, toSafeDate } from "@/lib/format";
 import type {
   Conversation,
   Message,
@@ -199,9 +202,9 @@ function validateAttachmentSelection(file: File): { ok: true } | { ok: false; er
   return { ok: true };
 }
 
-function formatMessageTime(iso?: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
+function formatMessageTime(iso?: unknown): string {
+  const d = toSafeDate(iso);
+  if (!d) return "";
   const now = new Date();
   const diffMs = now.getTime() - d.getTime();
   const diffMinutes = Math.floor(diffMs / 60000);
@@ -214,7 +217,7 @@ function formatMessageTime(iso?: string | null): string {
     d.getMonth() === now.getMonth() &&
     d.getFullYear() === now.getFullYear();
   if (isToday) {
-    return fmtTime(iso);
+    return fmtTime(d);
   }
 
   const yesterday = new Date(now);
@@ -230,8 +233,9 @@ function formatMessageTime(iso?: string | null): string {
   return d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function formatDateHeader(iso: string): string {
-  const d = new Date(iso);
+function formatDateHeader(iso: unknown): string {
+  const d = toSafeDate(iso);
+  if (!d) return "Recent";
   const now = new Date();
   const isToday =
     d.getDate() === now.getDate() &&
@@ -255,6 +259,26 @@ function formatDateHeader(iso: string): string {
   });
 }
 
+function parseVaultShareMessage(body: string): {
+  title?: string;
+  category?: string;
+  passcode?: string;
+  vaultId: string;
+} | null {
+  if (!body || !body.includes("/vault?check=")) return null;
+  const checkMatch = body.match(/\/vault\?check=([^\s\n]+)/);
+  if (!checkMatch?.[1]) return null;
+  const passcodeMatch = body.match(/^Passcode:\s*(.+)$/m);
+  const titleMatch = body.match(/Vault Item Shared:\s*(.+)$/m);
+  const catMatch = body.match(/^Category:\s*(.+)$/m);
+  return {
+    vaultId: checkMatch[1].trim(),
+    ...(passcodeMatch?.[1] ? { passcode: passcodeMatch[1].trim() } : {}),
+    ...(titleMatch?.[1] ? { title: titleMatch[1].trim() } : {}),
+    ...(catMatch?.[1] ? { category: catMatch[1].trim() } : {}),
+  };
+}
+
 function MessagesPage() {
   const {
     state,
@@ -272,6 +296,7 @@ function MessagesPage() {
   } = useApp();
   const isAdmin = me?.role === "super_admin" || me?.role === "admin";
   const canEditMessages = canEditModule("messages_tickets");
+  const [copiedPasscodeId, setCopiedPasscodeId] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     void refreshAccounts();
@@ -384,7 +409,7 @@ function MessagesPage() {
     mine.forEach((c) => {
       const convMessages = state.messages
         .filter((m) => m.conversationId === c.id)
-        .sort((a, b) => a.at.localeCompare(b.at));
+        .sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
       const last = convMessages[convMessages.length - 1] ?? null;
       const unread = convMessages.filter((m) => me && !m.readBy?.includes(me.id)).length;
       map.set(c.id, {
@@ -446,8 +471,8 @@ function MessagesPage() {
         return true;
       })
       .sort((a, b) => {
-        const timeA = conversationStats.get(a.id)?.lastMessage?.at ?? "";
-        const timeB = conversationStats.get(b.id)?.lastMessage?.at ?? "";
+        const timeA = String(conversationStats.get(a.id)?.lastMessage?.at ?? "");
+        const timeB = String(conversationStats.get(b.id)?.lastMessage?.at ?? "");
         return timeB.localeCompare(timeA);
       });
   }, [mine, activeTab, unreadOnly, convoSearch, conversationStats, me, state.users]);
@@ -472,7 +497,7 @@ function MessagesPage() {
         seenMsgIds.add(m.id);
         return true;
       })
-      .sort((a, b) => a.at.localeCompare(b.at));
+      .sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
   }, [state.messages, active]);
 
   // Auto-scroll on new messages
@@ -635,15 +660,19 @@ function MessagesPage() {
     clearPendingAttachment();
 
     const newMsgId = newId();
-    const sendRes = await sendChatMessage({
-      id: newMsgId,
-      conversationId: active.id,
-      body,
-      attachment: uploadedAttachment,
-    });
+    try {
+      const sendRes = await sendChatMessage({
+        id: newMsgId,
+        conversationId: active.id,
+        body,
+        attachment: uploadedAttachment,
+      });
 
-    if (!sendRes.ok) {
-      toast.error(sendRes.error ?? "Could not send message.");
+      if (!sendRes.ok) {
+        toast.error(sendRes.error ?? "Could not send message.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not send message.");
     }
   };
 
@@ -1198,6 +1227,72 @@ function MessagesPage() {
                                     {m.body}
                                   </p>
                                 ) : null}
+
+                                {(() => {
+                                  const vaultShare = m.body ? parseVaultShareMessage(m.body) : null;
+                                  if (!vaultShare) return null;
+                                  return (
+                                    <div
+                                      className={cn(
+                                        "mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border p-2",
+                                        isMe
+                                          ? "border-white/20 bg-white/10"
+                                          : "border-purple-500/25 bg-purple-500/10",
+                                      )}
+                                    >
+                                      {vaultShare.passcode && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              await navigator.clipboard.writeText(
+                                                vaultShare.passcode!,
+                                              );
+                                              setCopiedPasscodeId(m.id);
+                                              toast.success("Vault passcode copied to clipboard");
+                                              setTimeout(() => {
+                                                setCopiedPasscodeId((cur) =>
+                                                  cur === m.id ? null : cur,
+                                                );
+                                              }, 2000);
+                                            } catch {
+                                              toast.error("Unable to copy passcode.");
+                                            }
+                                          }}
+                                          className={cn(
+                                            "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors",
+                                            isMe
+                                              ? "bg-white text-[#2D0029] hover:bg-white/90"
+                                              : "bg-primary text-primary-foreground hover:opacity-90",
+                                          )}
+                                        >
+                                          {copiedPasscodeId === m.id ? (
+                                            <>
+                                              <Check className="h-3 w-3 text-emerald-600" /> Copied
+                                              Passcode
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Copy className="h-3 w-3" /> Copy Passcode
+                                            </>
+                                          )}
+                                        </button>
+                                      )}
+                                      <Link
+                                        to="/vault"
+                                        search={{ check: vaultShare.vaultId }}
+                                        className={cn(
+                                          "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors",
+                                          isMe
+                                            ? "bg-white/20 text-white hover:bg-white/30"
+                                            : "border border-border bg-background text-foreground hover:bg-muted",
+                                        )}
+                                      >
+                                        <KeyRound className="h-3 w-3" /> Open in Vault
+                                      </Link>
+                                    </div>
+                                  );
+                                })()}
 
                                 <div
                                   className={cn(

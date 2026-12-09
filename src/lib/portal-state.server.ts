@@ -12,10 +12,19 @@ import {
   evaluateGeofence,
   formatDateKeyInZone,
   getConfiguredOffices,
+  isFixedShiftEnabled,
+  isGeoFencingEnabled,
   resolvePortalTimeZone,
 } from "./geofence.ts";
 import { getUserReportingAdminIds, isMonitorOnlyForViewer } from "./reporting.ts";
 import { getTodaysAssignedTasks, getTodaysCompletedTasks } from "./eod-helpers.ts";
+import {
+  toSafeDate,
+  toSafeDateKey,
+  toSafeDateOrNow,
+  toSafeIsoString,
+  toSafeIsoStringOrNow,
+} from "./date-utils.ts";
 import type { ModulePermissionsMap } from "./permissions.ts";
 import type {
   AppNotification,
@@ -24,6 +33,7 @@ import type {
   AttendanceStatus,
   AuditLog,
   CompanyHoliday,
+  CompanySettingsConfig,
   Conversation,
   EodReport,
   GeofenceStatus,
@@ -462,6 +472,8 @@ export function pgRowToVaultItem(row: {
   secretValue?: string | null;
   url?: string | null;
   notes?: string | null;
+  passcode?: string | null;
+  sharedWithUserIds?: unknown;
   creatorId?: string | null;
   createdBy?: string | null;
   recipientId: string | null;
@@ -484,20 +496,28 @@ export function pgRowToVaultItem(row: {
   const validVisibility: VaultVisibility =
     row.visibility === "open" || row.visibility === "all" ? "open" : "close";
   const creator = (row.creatorId || row.createdBy || "").trim();
+  const rawShared = Array.isArray(row.sharedWithUserIds)
+    ? row.sharedWithUserIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  const cleanRecipient = row.recipientId && row.recipientId.trim() ? row.recipientId.trim() : null;
+  const sharedWithUserIds = Array.from(
+    new Set([...rawShared.map((x) => x.trim()), ...(cleanRecipient ? [cleanRecipient] : [])]),
+  );
   return {
     id: row.id,
     title: row.title,
     category: validCategory,
     creatorId: creator,
-    recipientId: row.recipientId ?? null,
+    recipientId: cleanRecipient ?? sharedWithUserIds[0] ?? null,
+    sharedWithUserIds,
     visibility: validVisibility,
     passwordProtected: Boolean(row.passwordProtected),
     encryptedPayload: row.encryptedPayload ?? "",
     iv: row.iv ?? "",
     salt: row.salt ?? "",
     checkedByRecipient: Boolean(row.checkedByRecipient),
-    createdAt: row.createdAt,
-    unlockedAt: row.unlockedAt ?? null,
+    createdAt: toSafeIsoStringOrNow(row.createdAt),
+    unlockedAt: row.unlockedAt ? toSafeIsoString(row.unlockedAt) : null,
   };
 }
 
@@ -508,10 +528,20 @@ export function vaultItemToPgValues(
     secretValue?: string;
     url?: string;
     notes?: string;
+    passcode?: string | null;
+    sharedWithUserIds?: string[];
     createdBy?: string;
   },
 ) {
   const creator = String(v.creatorId || v.createdBy || "").trim();
+  const rawShared = Array.isArray(v.sharedWithUserIds)
+    ? v.sharedWithUserIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  const cleanRecipient =
+    v.recipientId && String(v.recipientId).trim() ? String(v.recipientId).trim() : null;
+  const sharedWithUserIds = Array.from(
+    new Set([...rawShared.map((x) => x.trim()), ...(cleanRecipient ? [cleanRecipient] : [])]),
+  ).filter((uid) => uid !== creator);
   return {
     id: String(v.id).trim(),
     companyId: String(v.companyId || "sace").trim(),
@@ -521,17 +551,19 @@ export function vaultItemToPgValues(
     secretValue: typeof v.secretValue === "string" ? v.secretValue : "",
     url: typeof v.url === "string" ? v.url : "",
     notes: typeof v.notes === "string" ? v.notes : "",
+    passcode: typeof v.passcode === "string" && v.passcode.trim().length > 0 ? v.passcode : null,
+    sharedWithUserIds,
     creatorId: creator,
     createdBy: creator,
-    recipientId: v.recipientId ? String(v.recipientId).trim() : null,
+    recipientId: cleanRecipient ?? sharedWithUserIds[0] ?? null,
     visibility: v.visibility === "open" ? "open" : "close",
     passwordProtected: Boolean(v.passwordProtected),
     encryptedPayload: String(v.encryptedPayload ?? ""),
     iv: String(v.iv ?? ""),
     salt: String(v.salt ?? ""),
     checkedByRecipient: Boolean(v.checkedByRecipient),
-    createdAt: v.createdAt || new Date().toISOString(),
-    unlockedAt: v.unlockedAt ?? null,
+    createdAt: toSafeIsoStringOrNow(v.createdAt),
+    unlockedAt: v.unlockedAt ? toSafeIsoString(v.unlockedAt) : null,
   };
 }
 
@@ -545,29 +577,7 @@ export async function upsertVaultItemsToPostgresTable(items: VaultItem[]): Promi
     await db
       .insert(schema.vaultItems)
       .values(vals)
-      .onConflictDoUpdate({
-        target: schema.vaultItems.id,
-        set: {
-          companyId: vals.companyId,
-          title: vals.title,
-          category: vals.category,
-          username: vals.username,
-          secretValue: vals.secretValue,
-          url: vals.url,
-          notes: vals.notes,
-          creatorId: vals.creatorId,
-          createdBy: vals.createdBy,
-          recipientId: vals.recipientId,
-          visibility: vals.visibility,
-          passwordProtected: vals.passwordProtected,
-          encryptedPayload: vals.encryptedPayload,
-          iv: vals.iv,
-          salt: vals.salt,
-          checkedByRecipient: vals.checkedByRecipient,
-          createdAt: vals.createdAt,
-          unlockedAt: vals.unlockedAt,
-        },
-      });
+      .onConflictDoNothing({ target: schema.vaultItems.id });
   }
 }
 
@@ -629,22 +639,20 @@ export function pgRowToLead(row: {
   uploadedById?: string | null;
   createdBy?: string | null;
   uploadedAt?: string | null;
-  createdAt?: string | null;
+  createdAt?: string | Date | null;
   visibility: string;
   locked: boolean;
   records: number;
   tags: unknown;
 }): LeadDataset {
+  const safeUploadedAt = toSafeDateKey(row.uploadedAt || row.createdAt);
   return {
     id: row.id,
     name: row.name,
     description: row.description || row.notes || "",
     source: row.source ?? "",
     uploadedById: (row.uploadedById || row.createdBy || "").trim(),
-    uploadedAt: (row.uploadedAt || row.createdAt || new Date().toISOString().slice(0, 10)).slice(
-      0,
-      10,
-    ),
+    uploadedAt: safeUploadedAt,
     visibility: row.visibility === "private" ? "private" : "public",
     locked: Boolean(row.locked),
     records: typeof row.records === "number" ? row.records : Number(row.records) || 0,
@@ -663,11 +671,11 @@ export function leadToPgValues(
     assignedTo?: string | null;
     notes?: string;
     createdBy?: string;
-    createdAt?: string;
+    createdAt?: string | Date | null;
   },
 ) {
   const uploader = String(l.uploadedById || l.createdBy || "").trim();
-  const uploadedDate = l.uploadedAt || new Date().toISOString().slice(0, 10);
+  const uploadedDate = toSafeDateKey(l.uploadedAt);
   const desc = typeof l.description === "string" ? l.description : (l.notes ?? "");
   return {
     id: String(l.id).trim(),
@@ -685,7 +693,7 @@ export function leadToPgValues(
     uploadedById: uploader,
     createdBy: uploader,
     uploadedAt: uploadedDate,
-    createdAt: l.createdAt || new Date().toISOString(),
+    createdAt: toSafeDateOrNow(l.createdAt),
     visibility: l.visibility === "private" ? "private" : "public",
     locked: Boolean(l.locked),
     records: typeof l.records === "number" ? Math.max(0, Math.trunc(l.records)) : 0,
@@ -782,8 +790,8 @@ export function pgRowToTicket(row: {
   createdBy?: string | null;
   ownerId: string | null;
   assignedTo?: string | null;
-  createdAt: string;
-  updatedAt?: string | null;
+  createdAt: string | Date | null;
+  updatedAt?: string | Date | null;
   comments: unknown;
 }): Ticket {
   const catLower = (row.category || "").toLowerCase();
@@ -813,6 +821,23 @@ export function pgRowToTicket(row: {
       : "open";
   const creator = (row.createdById || row.createdBy || "").trim();
   const owner = row.ownerId ?? row.assignedTo ?? null;
+  const rawCreated = typeof row.createdAt === "string" ? row.createdAt.trim() : "";
+  const normalizedCreatedAt = /^\d{4}-\d{2}-\d{2}$/.test(rawCreated)
+    ? rawCreated
+    : (toSafeIsoString(row.createdAt) ??
+      toSafeIsoString(row.updatedAt) ??
+      new Date().toISOString());
+  const normalizedComments: Ticket["comments"] = Array.isArray(row.comments)
+    ? row.comments
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+        .map((c) => ({
+          id: String(c.id ?? ""),
+          authorId: String(c.authorId ?? ""),
+          body: String(c.body ?? ""),
+          at: toSafeIsoStringOrNow(c.at),
+          internal: Boolean(c.internal),
+        }))
+    : [];
   return {
     id: row.id,
     code: row.code || `TCK-${row.id.slice(-4).toUpperCase()}`,
@@ -823,8 +848,8 @@ export function pgRowToTicket(row: {
     status: validStatus,
     createdById: creator,
     ownerId: owner,
-    createdAt: (row.createdAt || new Date().toISOString().slice(0, 10)).slice(0, 10),
-    comments: Array.isArray(row.comments) ? (row.comments as Ticket["comments"]) : [],
+    createdAt: normalizedCreatedAt,
+    comments: normalizedComments,
   };
 }
 
@@ -834,7 +859,7 @@ export function ticketToPgValues(
     attachments?: unknown[];
     createdBy?: string;
     assignedTo?: string | null;
-    updatedAt?: string;
+    updatedAt?: string | Date | null;
   },
 ) {
   const creator = String(t.createdById || t.createdBy || "").trim();
@@ -843,7 +868,18 @@ export function ticketToPgValues(
     : t.assignedTo
       ? String(t.assignedTo).trim()
       : null;
-  const nowIso = new Date().toISOString();
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const rawCreated = typeof t.createdAt === "string" ? t.createdAt.trim() : "";
+  const safeCreatedAt = /^\d{4}-\d{2}-\d{2}$/.test(rawCreated)
+    ? rawCreated
+    : (toSafeIsoString(t.createdAt) ?? nowIso);
+  const safeComments = Array.isArray(t.comments)
+    ? t.comments.map((c) => ({
+        ...c,
+        at: toSafeIsoStringOrNow(c?.at),
+      }))
+    : [];
   return {
     id: String(t.id).trim(),
     companyId: String(t.companyId || "sace").trim(),
@@ -858,9 +894,9 @@ export function ticketToPgValues(
     createdBy: creator,
     ownerId: owner,
     assignedTo: owner,
-    createdAt: t.createdAt || nowIso.slice(0, 10),
-    updatedAt: t.updatedAt || nowIso,
-    comments: Array.isArray(t.comments) ? t.comments : [],
+    createdAt: safeCreatedAt,
+    updatedAt: toSafeDateOrNow(t.updatedAt ?? nowDate),
+    comments: safeComments,
   };
 }
 
@@ -966,6 +1002,7 @@ export function pgRowToAttendance(
 ): AttendanceRecord {
   const validStatus: AttendanceStatus | undefined =
     row.status === "present" ||
+    row.status === "in_progress" ||
     row.status === "late" ||
     row.status === "absent" ||
     row.status === "week_off" ||
@@ -1019,7 +1056,11 @@ export function pgRowToAttendance(
       computedHours >= 9 || (Boolean(rawPunchIn) && (row.lateMinutes ?? 0) <= 0)
         ? "present"
         : "late";
-  } else if (hasActivity && resolvedStatus === "late" && computedHours >= 9) {
+  } else if (
+    hasActivity &&
+    (resolvedStatus === "late" || resolvedStatus === "in_progress") &&
+    computedHours >= 9
+  ) {
     resolvedStatus = "present";
   }
 
@@ -1078,7 +1119,11 @@ export function attendanceToPgValues(a: AttendanceRecord) {
       effectiveHours >= 9 || (Boolean(effectivePunchIn) && (a.lateMinutes ?? 0) <= 0)
         ? "present"
         : "late";
-  } else if (hasActivity && effectiveStatus === "late" && effectiveHours >= 9) {
+  } else if (
+    hasActivity &&
+    (effectiveStatus === "late" || effectiveStatus === "in_progress") &&
+    effectiveHours >= 9
+  ) {
     effectiveStatus = "present";
   }
 
@@ -1177,6 +1222,7 @@ export function reconcileAndRepairAttendanceRecords(params: {
 } {
   const byUserDate = new Map<string, AttendanceRecord>();
   const repairedToUpsert = new Map<string, AttendanceRecord>();
+  const userById = new Map<string, User>((params.users ?? []).map((u) => [u.id, u]));
 
   const scoreRecord = (rec: AttendanceRecord): number => {
     let score = 0;
@@ -1185,6 +1231,7 @@ export function reconcileAndRepairAttendanceRecords(params: {
     if (rec.autoLoggedOut) score += 15;
     if ((rec.hours ?? 0) > 0) score += 20 + Math.min(12, rec.hours);
     if (rec.status === "present") score += 10;
+    else if (rec.status === "in_progress") score += 7;
     else if (rec.status === "late") score += 5;
     else if (rec.status === "absent") score -= 25;
     return score;
@@ -1192,6 +1239,7 @@ export function reconcileAndRepairAttendanceRecords(params: {
 
   for (const raw of params.attendance ?? []) {
     if (!raw || !raw.id || !raw.userId || !raw.date) continue;
+    const isFlexibleUser = !isFixedShiftEnabled(userById.get(raw.userId));
     const pIn = raw.punchIn ?? raw.punch_in_time ?? null;
     const pOut = raw.punchOut ?? raw.punch_out_time ?? raw.autoLogoutAt ?? null;
     const canonicalDate =
@@ -1216,12 +1264,21 @@ export function reconcileAndRepairAttendanceRecords(params: {
     const hasActivity =
       Boolean(pIn) || Boolean(pOut) || Boolean(raw.autoLoggedOut) || computedHours > 0;
     let resolvedStatus = raw.status;
-    if (hasActivity && (!resolvedStatus || resolvedStatus === "absent")) {
+    if (isFlexibleUser && hasActivity) {
+      resolvedStatus = computedHours >= 9 ? "present" : "in_progress";
+    } else if (hasActivity && (!resolvedStatus || resolvedStatus === "absent")) {
       resolvedStatus =
         computedHours >= 9 || (Boolean(pIn) && (raw.lateMinutes ?? 0) <= 0) ? "present" : "late";
-    } else if (hasActivity && resolvedStatus === "late" && computedHours >= 9) {
+    } else if (
+      hasActivity &&
+      (resolvedStatus === "late" || resolvedStatus === "in_progress") &&
+      computedHours >= 9
+    ) {
       resolvedStatus = "present";
     }
+
+    const normalizedLateMinutes = isFlexibleUser ? 0 : raw.lateMinutes;
+    const normalizedRequiredLogoutAt = isFlexibleUser ? null : raw.requiredLogoutAt;
 
     const normalized: AttendanceRecord = {
       ...raw,
@@ -1231,6 +1288,10 @@ export function reconcileAndRepairAttendanceRecords(params: {
       punch_in_time: pIn,
       punch_out_time: pOut,
       hours: computedHours,
+      ...(typeof normalizedLateMinutes === "number" ? { lateMinutes: normalizedLateMinutes } : {}),
+      ...(normalizedRequiredLogoutAt !== undefined
+        ? { requiredLogoutAt: normalizedRequiredLogoutAt }
+        : {}),
       ...(resolvedStatus ? { status: resolvedStatus } : {}),
     };
 
@@ -1238,7 +1299,8 @@ export function reconcileAndRepairAttendanceRecords(params: {
       normalized.date !== raw.date ||
       normalized.status !== raw.status ||
       normalized.hours !== (Number(raw.hours ?? 0) || 0) ||
-      normalized.punchOut !== (raw.punchOut ?? null)
+      normalized.punchOut !== (raw.punchOut ?? null) ||
+      (isFlexibleUser && ((raw.lateMinutes ?? 0) > 0 || raw.requiredLogoutAt !== null))
     ) {
       repairedToUpsert.set(normalized.id, normalized);
     }
@@ -1266,12 +1328,16 @@ export function reconcileAndRepairAttendanceRecords(params: {
       const mergedHasActivity =
         Boolean(mergedPunchIn) || Boolean(mergedPunchOut) || mergedAutoLoggedOut || mergedHours > 0;
       const mergedStatus: AttendanceStatus | undefined = mergedHasActivity
-        ? mergedHours >= 9 ||
-          winner.status === "present" ||
-          loser.status === "present" ||
-          (Boolean(mergedPunchIn) && (winner.lateMinutes ?? loser.lateMinutes ?? 0) <= 0)
-          ? "present"
-          : "late"
+        ? isFlexibleUser
+          ? mergedHours >= 9
+            ? "present"
+            : "in_progress"
+          : mergedHours >= 9 ||
+              winner.status === "present" ||
+              loser.status === "present" ||
+              (Boolean(mergedPunchIn) && (winner.lateMinutes ?? loser.lateMinutes ?? 0) <= 0)
+            ? "present"
+            : "late"
         : (winner.status ?? loser.status);
 
       const merged: AttendanceRecord = {
@@ -1284,6 +1350,7 @@ export function reconcileAndRepairAttendanceRecords(params: {
         punch_in_time: mergedPunchIn,
         punch_out_time: mergedPunchOut,
         hours: mergedHours,
+        ...(isFlexibleUser ? { lateMinutes: 0, requiredLogoutAt: null } : {}),
         autoLoggedOut: mergedAutoLoggedOut,
         autoLogoutAt: mergedAutoLogoutAt,
         ...(mergedStatus ? { status: mergedStatus } : {}),
@@ -1316,7 +1383,10 @@ export function reconcileAndRepairAttendanceRecords(params: {
         formatDateKeyInZone(new Date(eod.submittedAt), "Asia/Kolkata") === eodDate
           ? eod.submittedAt
           : `${eodDate}T18:24:00.000Z`;
-      const resolvedIn = new Date(Date.parse(resolvedOut) - eodHours * 3_600_000).toISOString();
+      const outDate = toSafeDate(resolvedOut);
+      const resolvedIn = toSafeIsoStringOrNow(
+        outDate ? outDate.getTime() - eodHours * 3_600_000 : null,
+      );
       const synthesized: AttendanceRecord = {
         id: `att-eod-${eod.userId}-${eodDate}`,
         userId: eod.userId,
@@ -1345,10 +1415,20 @@ export function reconcileAndRepairAttendanceRecords(params: {
         formatDateKeyInZone(new Date(eod.submittedAt), "Asia/Kolkata") === eodDate
           ? eod.submittedAt
           : `${eodDate}T18:24:00.000Z`);
+      const resolvedOutDate = toSafeDate(resolvedOut);
       const resolvedIn =
-        existingIn ?? new Date(Date.parse(resolvedOut) - resolvedHours * 3_600_000).toISOString();
-      const resolvedStatus: AttendanceStatus =
-        resolvedHours >= 9 || existing.status === "present" ? "present" : "late";
+        existingIn ??
+        toSafeIsoStringOrNow(
+          resolvedOutDate ? resolvedOutDate.getTime() - resolvedHours * 3_600_000 : null,
+        );
+      const isFlexibleUser = !isFixedShiftEnabled(userById.get(eod.userId));
+      const resolvedStatus: AttendanceStatus = isFlexibleUser
+        ? resolvedHours >= 9 || existing.status === "present"
+          ? "present"
+          : "in_progress"
+        : resolvedHours >= 9 || existing.status === "present"
+          ? "present"
+          : "late";
       const needsRepair =
         !existingIn ||
         !existingOut ||
@@ -1407,8 +1487,10 @@ export function reconcileAndRepairAttendanceRecords(params: {
     ) {
       const outIso = existing?.punchOut ?? existing?.autoLogoutAt ?? notif.at;
       const hours = Math.max(existing?.hours ?? 0, parsedHours);
+      const outDate = toSafeDate(outIso);
       const inIso =
-        existing?.punchIn ?? new Date(Date.parse(outIso) - hours * 3_600_000).toISOString();
+        existing?.punchIn ??
+        toSafeIsoStringOrNow(outDate ? outDate.getTime() - hours * 3_600_000 : null);
       const repaired: AttendanceRecord = {
         ...(existing ?? {}),
         id: existing?.id ?? `att-autologout-${matchedUser.id}-${istDate}`,
@@ -1949,7 +2031,10 @@ export const OfficeLocationSchema = z.object({
 });
 
 export const OfficeGeofenceSchema = z.object({
-  enabled: z.boolean(),
+  enabled: z.boolean().optional(),
+  geoFencingEnabled: z.boolean().optional(),
+  fixedShiftEnabled: z.boolean().optional(),
+  applyToAllUsers: z.boolean().optional(),
   officeName: z.string().trim().min(1).max(120),
   latitude: z.number().finite().min(-90).max(90),
   longitude: z.number().finite().min(-180).max(180),
@@ -1968,6 +2053,100 @@ export const OfficeGeofenceSchema = z.object({
   autoLogoutGraceMinutes: z.number().finite().min(0).max(480).optional(),
   portalTimeZone: z.string().trim().min(1).max(80).optional(),
 });
+
+export const CompanySettingsPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  geoFencingEnabled: z.boolean().optional(),
+  fixedShiftEnabled: z.boolean().optional(),
+  applyToAllUsers: z.boolean().optional(),
+  officeName: z.string().trim().min(1).max(120).optional(),
+  latitude: z.number().finite().min(-90).max(90).optional(),
+  longitude: z.number().finite().min(-180).max(180).optional(),
+  radiusMeters: z.number().finite().min(10).max(50_000).optional(),
+  officeRadiusMeters: z.number().finite().min(10).max(50_000).optional(),
+  offices: z.array(OfficeLocationSchema).min(1).max(50).optional(),
+  shiftStartTime: z
+    .string()
+    .regex(/^\d{1,2}:\d{2}$/, "Shift login time must be HH:MM")
+    .optional(),
+  shiftEndTime: z
+    .string()
+    .regex(/^\d{1,2}:\d{2}$/, "Shift logout time must be HH:MM")
+    .optional(),
+  lateCarryoverEnabled: z.boolean().optional(),
+  autoLogoutEnabled: z.boolean().optional(),
+  autoLogoutGraceMinutes: z.number().finite().min(0).max(480).optional(),
+  portalTimeZone: z.string().trim().min(1).max(80).optional(),
+});
+
+export async function loadCompanySettingsFromPostgres(
+  fallbackGeofence?: OfficeGeofenceConfig | null,
+): Promise<CompanySettingsConfig> {
+  const fallback: CompanySettingsConfig = {
+    geoFencingEnabled: fallbackGeofence?.geoFencingEnabled ?? fallbackGeofence?.enabled ?? true,
+    fixedShiftEnabled: fallbackGeofence?.fixedShiftEnabled ?? false,
+    officeRadiusMeters: fallbackGeofence?.radiusMeters ?? DEFAULT_OFFICE_GEOFENCE.radiusMeters,
+    shiftStartTime:
+      fallbackGeofence?.shiftStartTime ?? DEFAULT_OFFICE_GEOFENCE.shiftStartTime ?? "09:30",
+    shiftEndTime: fallbackGeofence?.shiftEndTime ?? DEFAULT_OFFICE_GEOFENCE.shiftEndTime ?? "18:30",
+    portalTimeZone:
+      fallbackGeofence?.portalTimeZone ?? DEFAULT_OFFICE_GEOFENCE.portalTimeZone ?? "Asia/Kolkata",
+    lateCarryoverEnabled: fallbackGeofence?.lateCarryoverEnabled ?? true,
+    autoLogoutEnabled: fallbackGeofence?.autoLogoutEnabled ?? true,
+    autoLogoutGraceMinutes: fallbackGeofence?.autoLogoutGraceMinutes ?? 30,
+    ...(fallbackGeofence?.updatedAt ? { updatedAt: fallbackGeofence.updatedAt } : {}),
+    ...(fallbackGeofence?.updatedBy ? { updatedBy: fallbackGeofence.updatedBy } : {}),
+  };
+  try {
+    const { hasPostgresConfig, db } = await import("../db/index.ts");
+    if (!hasPostgresConfig()) return fallback;
+    const { eq } = await import("drizzle-orm");
+    const schema = await import("../db/schema.ts");
+    const rows = await db
+      .select()
+      .from(schema.companySettings)
+      .where(eq(schema.companySettings.id, "default"))
+      .limit(1);
+    const row = rows[0];
+    if (!row) return fallback;
+    return {
+      geoFencingEnabled: Boolean(row.geoFencingEnabled),
+      fixedShiftEnabled: Boolean(row.fixedShiftEnabled),
+      officeRadiusMeters: row.officeRadiusMeters ?? fallback.officeRadiusMeters,
+      shiftStartTime: row.shiftStartTime || fallback.shiftStartTime,
+      shiftEndTime: row.shiftEndTime || fallback.shiftEndTime,
+      portalTimeZone: row.portalTimeZone || fallback.portalTimeZone,
+      lateCarryoverEnabled: row.lateCarryoverEnabled ?? fallback.lateCarryoverEnabled,
+      autoLogoutEnabled: row.autoLogoutEnabled ?? fallback.autoLogoutEnabled,
+      autoLogoutGraceMinutes: row.autoLogoutGraceMinutes ?? fallback.autoLogoutGraceMinutes,
+      updatedAt: toSafeIsoString(row.updatedAt) ?? fallback.updatedAt,
+      updatedBy: row.updatedBy ?? fallback.updatedBy ?? null,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function mergeOfficeGeofenceWithCompanySettings(
+  rawGeofence: OfficeGeofenceConfig | undefined | null,
+  companySettings: CompanySettingsConfig,
+): OfficeGeofenceConfig {
+  const base = rawGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE };
+  return {
+    ...DEFAULT_OFFICE_GEOFENCE,
+    ...base,
+    enabled: companySettings.geoFencingEnabled,
+    geoFencingEnabled: companySettings.geoFencingEnabled,
+    fixedShiftEnabled: companySettings.fixedShiftEnabled,
+    shiftStartTime: companySettings.shiftStartTime ?? base.shiftStartTime ?? "09:30",
+    shiftEndTime: companySettings.shiftEndTime ?? base.shiftEndTime ?? "18:30",
+    portalTimeZone: companySettings.portalTimeZone ?? base.portalTimeZone ?? "Asia/Kolkata",
+    lateCarryoverEnabled: companySettings.lateCarryoverEnabled ?? base.lateCarryoverEnabled ?? true,
+    autoLogoutEnabled: companySettings.autoLogoutEnabled ?? base.autoLogoutEnabled ?? true,
+    autoLogoutGraceMinutes:
+      companySettings.autoLogoutGraceMinutes ?? base.autoLogoutGraceMinutes ?? 30,
+  };
+}
 
 export const PunchInGeofenceSchema = z.object({
   latitude: z.number().finite().min(-90).max(90),
@@ -2035,9 +2214,12 @@ function scopeStateForCaller(
     sickBalance: isSuperAdmin || isAdmin || u.id === callerId ? u.sickBalance : 0,
     shiftStartTime: u.shiftStartTime ?? null,
     shiftEndTime: u.shiftEndTime ?? null,
+    fixedShift: isFixedShiftEnabled(u),
+    fixedShiftEnabled: isFixedShiftEnabled(u),
     weekOffs: u.weekOffs ?? null,
     workMode: u.workMode ?? "WFO",
-    geoFenceMandatory: u.geoFenceMandatory ?? true,
+    geoFenceMandatory: u.geoFencingEnabled ?? u.geoFenceMandatory ?? true,
+    geoFencingEnabled: u.geoFencingEnabled ?? u.geoFenceMandatory ?? true,
     departmentHeadId: u.departmentHeadId ?? null,
     isDepartmentHead: Boolean(u.isDepartmentHead),
     lastLoginAt: u.lastLoginAt ?? null,
@@ -2056,7 +2238,8 @@ function scopeStateForCaller(
     (v) =>
       v.creatorId === callerId ||
       v.recipientId === callerId ||
-      (v.visibility === "open" && !v.recipientId),
+      (v.sharedWithUserIds ?? []).includes(callerId) ||
+      (v.visibility === "open" && !v.recipientId && (v.sharedWithUserIds ?? []).length === 0),
   );
 
   const visibleTickets = (fullState.tickets ?? [])
@@ -2105,6 +2288,7 @@ function scopeStateForCaller(
       : (fullState.monthlyReviews ?? []).filter((r) => teamIds.has(r.userId)),
     vaultItems: visibleVaultItems,
     officeGeofence: fullState.officeGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE },
+    companySettings: fullState.companySettings,
     branding: fullState.branding ?? { ...DEFAULT_PORTAL_BRANDING },
     userPresence: fullState.userPresence ?? {},
     battalions: fullState.battalions ?? [],
@@ -2229,8 +2413,16 @@ export async function loadScopedPortalStateForAuth(context: {
     }
   }
 
+  const companySettings = await loadCompanySettingsFromPostgres(rawState.officeGeofence);
+  const mergedOfficeGeofence = mergeOfficeGeofenceWithCompanySettings(
+    rawState.officeGeofence,
+    companySettings,
+  );
+
   const mergedRawState: AppState = {
     ...rawState,
+    officeGeofence: mergedOfficeGeofence,
+    companySettings,
     tasks: authoritativeTasks,
     vaultItems: authoritativeVaultItems,
     leads: authoritativeLeads,
@@ -2699,9 +2891,13 @@ export async function saveScopedPortalStateForAuth(
           updated.status === "casual_leave" ||
           updated.status === "sick_leave");
 
+      const targetUser = publicUsers.find((u) => u.id === (prev.userId || updated.userId));
       const resolvedPunchIn = adminExplicitNonPresentOverride
         ? null
-        : (prev.punchIn ?? (isPrivileged || !activeGeofence.enabled ? updated.punchIn : null));
+        : (prev.punchIn ??
+          (isPrivileged || !isGeoFencingEnabled(targetUser, activeGeofence)
+            ? updated.punchIn
+            : null));
 
       const prevPunchInMs = resolvedPunchIn ? Date.parse(resolvedPunchIn) : NaN;
       const updatedPunchOutMs = updated.punchOut ? Date.parse(updated.punchOut) : NaN;
@@ -2734,6 +2930,7 @@ export async function saveScopedPortalStateForAuth(
         !Number.isNaN(Date.parse(resolvedPunchIn))
           ? formatDateKeyInZone(new Date(resolvedPunchIn), "Asia/Kolkata")
           : prev.date || updated.date;
+      const isFlexibleTarget = !isFixedShiftEnabled(targetUser, activeGeofence);
       const hasAnyActivity =
         Boolean(resolvedPunchIn) ||
         Boolean(resolvedPunchOut) ||
@@ -2742,12 +2939,16 @@ export async function saveScopedPortalStateForAuth(
       const resolvedStatus: AttendanceStatus | undefined = adminExplicitNonPresentOverride
         ? updated.status
         : hasAnyActivity
-          ? resolvedHours >= 9 ||
-            prev.status === "present" ||
-            updated.status === "present" ||
-            (Boolean(resolvedPunchIn) && (prev.lateMinutes ?? updated.lateMinutes ?? 0) <= 0)
-            ? "present"
-            : "late"
+          ? isFlexibleTarget
+            ? resolvedHours >= 9
+              ? "present"
+              : "in_progress"
+            : resolvedHours >= 9 ||
+                prev.status === "present" ||
+                updated.status === "present" ||
+                (Boolean(resolvedPunchIn) && (prev.lateMinutes ?? updated.lateMinutes ?? 0) <= 0)
+              ? "present"
+              : "late"
           : (updated.status ?? prev.status);
 
       const nextRec: AttendanceRecord = {
@@ -2774,8 +2975,10 @@ export async function saveScopedPortalStateForAuth(
             : {}),
         matchedOfficeId: prev.matchedOfficeId ?? updated.matchedOfficeId ?? undefined,
         matchedOfficeName: prev.matchedOfficeName ?? updated.matchedOfficeName ?? undefined,
-        lateMinutes: prev.lateMinutes ?? updated.lateMinutes ?? 0,
-        requiredLogoutAt: prev.requiredLogoutAt ?? updated.requiredLogoutAt ?? null,
+        lateMinutes: isFlexibleTarget ? 0 : (prev.lateMinutes ?? updated.lateMinutes ?? 0),
+        requiredLogoutAt: isFlexibleTarget
+          ? null
+          : (prev.requiredLogoutAt ?? updated.requiredLogoutAt ?? null),
       };
       out.push(nextRec);
       if (JSON.stringify(prev) !== JSON.stringify(nextRec)) {
@@ -3821,26 +4024,162 @@ export async function updateTaskStatusForAuth(
   };
 }
 
+function normalizeSettingsInputKeys(rawInput: unknown): Record<string, unknown> {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    return {};
+  }
+  const src = { ...(rawInput as Record<string, unknown>) };
+  if (src["geoFencingEnabled"] === undefined && src["geo_fencing_enabled"] !== undefined) {
+    src["geoFencingEnabled"] = src["geo_fencing_enabled"];
+  }
+  if (src["fixedShiftEnabled"] === undefined && src["fixed_shift_enabled"] !== undefined) {
+    src["fixedShiftEnabled"] = src["fixed_shift_enabled"];
+  }
+  if (src["applyToAllUsers"] === undefined && src["apply_to_all_users"] !== undefined) {
+    src["applyToAllUsers"] = src["apply_to_all_users"];
+  }
+  if (src["officeRadiusMeters"] === undefined && src["office_radius_meters"] !== undefined) {
+    src["officeRadiusMeters"] = src["office_radius_meters"];
+  }
+  if (src["shiftStartTime"] === undefined && src["shift_start_time"] !== undefined) {
+    src["shiftStartTime"] = src["shift_start_time"];
+  }
+  if (src["shiftEndTime"] === undefined && src["shift_end_time"] !== undefined) {
+    src["shiftEndTime"] = src["shift_end_time"];
+  }
+  if (src["portalTimeZone"] === undefined && src["portal_time_zone"] !== undefined) {
+    src["portalTimeZone"] = src["portal_time_zone"];
+  }
+  if (src["enabled"] === undefined && src["geoFencingEnabled"] !== undefined) {
+    src["enabled"] = src["geoFencingEnabled"];
+  }
+  if (src["geoFencingEnabled"] === undefined && src["enabled"] !== undefined) {
+    src["geoFencingEnabled"] = src["enabled"];
+  }
+  return src;
+}
+
+export async function getCompanySettingsForAuth() {
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const stateRows = await db
+    .select()
+    .from(schema.portalState)
+    .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+    .limit(1);
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const companySettings = await loadCompanySettingsFromPostgres(existing.officeGeofence);
+  const config = mergeOfficeGeofenceWithCompanySettings(existing.officeGeofence, companySettings);
+
+  return {
+    ok: true as const,
+    settings: companySettings,
+    config,
+    geoFencingEnabled: companySettings.geoFencingEnabled,
+    fixedShiftEnabled: companySettings.fixedShiftEnabled,
+  };
+}
+
+export async function saveCompanySettingsForAuth(
+  context: { userId: string; role: User["role"] },
+  rawInput: unknown,
+) {
+  const normalized = normalizeSettingsInputKeys(rawInput);
+  const patch = CompanySettingsPatchSchema.parse(normalized);
+
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  const { createEmptyPortalState } = await import("./seed.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const stateRows = await db
+    .select()
+    .from(schema.portalState)
+    .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+    .limit(1);
+  const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const prevSettings = await loadCompanySettingsFromPostgres(existing.officeGeofence);
+  const baseGeofence = mergeOfficeGeofenceWithCompanySettings(
+    existing.officeGeofence,
+    prevSettings,
+  );
+  const baseOffices = getConfiguredOffices(baseGeofence);
+  const firstOffice = baseOffices[0]!;
+  const resolvedRadius =
+    patch.radiusMeters ??
+    patch.officeRadiusMeters ??
+    baseGeofence.radiusMeters ??
+    firstOffice.radiusMeters;
+  const resolvedOffices =
+    patch.offices ??
+    baseOffices.map((o, idx) =>
+      idx === 0
+        ? {
+            ...o,
+            name: patch.officeName ?? o.name,
+            latitude: patch.latitude ?? o.latitude,
+            longitude: patch.longitude ?? o.longitude,
+            radiusMeters: resolvedRadius,
+          }
+        : o,
+    );
+
+  const nextGeoFencing = patch.geoFencingEnabled ?? patch.enabled ?? prevSettings.geoFencingEnabled;
+  const nextFixedShift = patch.fixedShiftEnabled ?? prevSettings.fixedShiftEnabled;
+
+  return saveOfficeGeofenceConfigForAuth(context, {
+    enabled: nextGeoFencing,
+    geoFencingEnabled: nextGeoFencing,
+    fixedShiftEnabled: nextFixedShift,
+    applyToAllUsers: patch.applyToAllUsers,
+    officeName: patch.officeName ?? baseGeofence.officeName ?? firstOffice.name,
+    latitude: patch.latitude ?? baseGeofence.latitude ?? firstOffice.latitude,
+    longitude: patch.longitude ?? baseGeofence.longitude ?? firstOffice.longitude,
+    radiusMeters: resolvedRadius,
+    offices: resolvedOffices,
+    shiftStartTime: patch.shiftStartTime ?? baseGeofence.shiftStartTime ?? "09:30",
+    shiftEndTime: patch.shiftEndTime ?? baseGeofence.shiftEndTime ?? "18:30",
+    lateCarryoverEnabled: patch.lateCarryoverEnabled ?? baseGeofence.lateCarryoverEnabled ?? true,
+    autoLogoutEnabled: patch.autoLogoutEnabled ?? baseGeofence.autoLogoutEnabled ?? true,
+    autoLogoutGraceMinutes:
+      patch.autoLogoutGraceMinutes ?? baseGeofence.autoLogoutGraceMinutes ?? 30,
+    portalTimeZone: patch.portalTimeZone ?? baseGeofence.portalTimeZone ?? "Asia/Kolkata",
+  });
+}
+
 export async function saveOfficeGeofenceConfigForAuth(
   context: { userId: string; role: User["role"] },
   rawInput: unknown,
 ) {
-  const data = OfficeGeofenceSchema.parse(rawInput);
+  const data = OfficeGeofenceSchema.parse(normalizeSettingsInputKeys(rawInput));
   const { assertRateLimit } = await import("./rate-limit.server.ts");
   assertRateLimit(`geofence-config:${context.userId}`, { limit: 30, windowMs: 60_000 });
 
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
-  const { stripCredentialsFromUsers, toPublicUser } = await import("./auth.server.ts");
+  const { initializeDatabaseOnStartup, stripCredentialsFromUsers, toPublicUser } =
+    await import("./auth.server.ts");
   const { createEmptyPortalState } = await import("./seed.ts");
 
-  const [stateRows, userRows] = await Promise.all([
+  await initializeDatabaseOnStartup();
+
+  const [stateRows, initialUserRows] = await Promise.all([
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
     db.select().from(schema.users),
   ]);
 
   const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
+  const prevSettings = await loadCompanySettingsFromPostgres(existing.officeGeofence);
   const { assertModuleAccess } = await import("./permissions.server.ts");
   await assertModuleAccess(context.userId, context.role, "settings_integrations", "edit");
 
@@ -3877,21 +4216,110 @@ export async function saveOfficeGeofenceConfigForAuth(
   }));
 
   const primaryOffice = normalizedOffices[0]!;
-  const shiftStartTime = data.shiftStartTime ?? existing.officeGeofence?.shiftStartTime ?? "09:30";
-  const shiftEndTime = data.shiftEndTime ?? existing.officeGeofence?.shiftEndTime ?? "18:30";
+  const nextGeoFencingEnabled =
+    data.geoFencingEnabled ?? data.enabled ?? prevSettings.geoFencingEnabled;
+  const nextFixedShiftEnabled = data.fixedShiftEnabled ?? prevSettings.fixedShiftEnabled;
+  const shiftStartTime =
+    data.shiftStartTime ??
+    existing.officeGeofence?.shiftStartTime ??
+    prevSettings.shiftStartTime ??
+    "09:30";
+  const shiftEndTime =
+    data.shiftEndTime ??
+    existing.officeGeofence?.shiftEndTime ??
+    prevSettings.shiftEndTime ??
+    "18:30";
   const lateCarryoverEnabled =
-    data.lateCarryoverEnabled ?? existing.officeGeofence?.lateCarryoverEnabled ?? true;
+    data.lateCarryoverEnabled ??
+    existing.officeGeofence?.lateCarryoverEnabled ??
+    prevSettings.lateCarryoverEnabled ??
+    true;
   const autoLogoutEnabled =
-    data.autoLogoutEnabled ?? existing.officeGeofence?.autoLogoutEnabled ?? true;
+    data.autoLogoutEnabled ??
+    existing.officeGeofence?.autoLogoutEnabled ??
+    prevSettings.autoLogoutEnabled ??
+    true;
   const rawGrace =
-    data.autoLogoutGraceMinutes ?? existing.officeGeofence?.autoLogoutGraceMinutes ?? 30;
+    data.autoLogoutGraceMinutes ??
+    existing.officeGeofence?.autoLogoutGraceMinutes ??
+    prevSettings.autoLogoutGraceMinutes ??
+    30;
   const autoLogoutGraceMinutes = Math.max(0, Math.min(480, Math.round(rawGrace)));
   const portalTimeZone = resolvePortalTimeZone(
-    data.portalTimeZone ?? existing.officeGeofence?.portalTimeZone,
+    data.portalTimeZone ?? existing.officeGeofence?.portalTimeZone ?? prevSettings.portalTimeZone,
   );
 
+  await db
+    .insert(schema.companySettings)
+    .values({
+      id: "default",
+      geoFencingEnabled: nextGeoFencingEnabled,
+      fixedShiftEnabled: nextFixedShiftEnabled,
+      officeRadiusMeters: primaryOffice.radiusMeters,
+      shiftStartTime,
+      shiftEndTime,
+      portalTimeZone,
+      lateCarryoverEnabled,
+      autoLogoutEnabled,
+      autoLogoutGraceMinutes,
+      updatedAt: new Date(now),
+      updatedBy: context.userId,
+    })
+    .onConflictDoUpdate({
+      target: schema.companySettings.id,
+      set: {
+        geoFencingEnabled: nextGeoFencingEnabled,
+        fixedShiftEnabled: nextFixedShiftEnabled,
+        officeRadiusMeters: primaryOffice.radiusMeters,
+        shiftStartTime,
+        shiftEndTime,
+        portalTimeZone,
+        lateCarryoverEnabled,
+        autoLogoutEnabled,
+        autoLogoutGraceMinutes,
+        updatedAt: new Date(now),
+        updatedBy: context.userId,
+      },
+    });
+
+  let userRows = initialUserRows;
+  if (data.applyToAllUsers !== false) {
+    const geoChanged = nextGeoFencingEnabled !== prevSettings.geoFencingEnabled;
+    const fixedChanged = nextFixedShiftEnabled !== prevSettings.fixedShiftEnabled;
+    const forceAll = data.applyToAllUsers === true;
+    const userPatch: Partial<typeof schema.users.$inferInsert> = {};
+    if (geoChanged || forceAll) {
+      userPatch.geoFencingEnabled = nextGeoFencingEnabled;
+      userPatch.geoFenceMandatory = nextGeoFencingEnabled;
+    }
+    if (fixedChanged || forceAll) {
+      userPatch.fixedShiftEnabled = nextFixedShiftEnabled;
+      userPatch.fixedShift = nextFixedShiftEnabled;
+    }
+    if (Object.keys(userPatch).length > 0) {
+      await db.update(schema.users).set(userPatch);
+      userRows = await db.select().from(schema.users);
+    }
+  }
+
+  const nextCompanySettings: CompanySettingsConfig = {
+    geoFencingEnabled: nextGeoFencingEnabled,
+    fixedShiftEnabled: nextFixedShiftEnabled,
+    officeRadiusMeters: primaryOffice.radiusMeters,
+    shiftStartTime,
+    shiftEndTime,
+    portalTimeZone,
+    lateCarryoverEnabled,
+    autoLogoutEnabled,
+    autoLogoutGraceMinutes,
+    updatedAt: now,
+    updatedBy: context.userId,
+  };
+
   const updatedConfig: OfficeGeofenceConfig = {
-    enabled: data.enabled,
+    enabled: nextGeoFencingEnabled,
+    geoFencingEnabled: nextGeoFencingEnabled,
+    fixedShiftEnabled: nextFixedShiftEnabled,
     officeName: primaryOffice.name,
     latitude: primaryOffice.latitude,
     longitude: primaryOffice.longitude,
@@ -3911,7 +4339,7 @@ export async function saveOfficeGeofenceConfigForAuth(
     id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     actorId: context.userId,
     action: "office_geofence_updated",
-    detail: `Configured ${normalizedOffices.length} office location(s) (primary "${updatedConfig.officeName}"), shift ${shiftStartTime}–${shiftEndTime} (${portalTimeZone}), auto-logout ${autoLogoutEnabled ? `${autoLogoutGraceMinutes}m grace` : "Off"}, geofence ${updatedConfig.enabled ? "Enabled" : "Disabled"}.`,
+    detail: `Configured ${normalizedOffices.length} office location(s) (primary "${updatedConfig.officeName}"), Geo-Fencing ${nextGeoFencingEnabled ? "Enabled" : "Disabled"}, Fixed Shift ${nextFixedShiftEnabled ? `${shiftStartTime}–${shiftEndTime}` : "Off (Flexible 9h/day)"}, (${portalTimeZone}), auto-logout ${autoLogoutEnabled ? `${autoLogoutGraceMinutes}m grace` : "Off"}.`,
     at: now,
   };
 
@@ -3919,6 +4347,7 @@ export async function saveOfficeGeofenceConfigForAuth(
     ...existing,
     users: stripCredentialsFromUsers(userRows.map(toPublicUser)),
     officeGeofence: updatedConfig,
+    companySettings: nextCompanySettings,
     audit: [auditEntry, ...(existing.audit ?? [])].slice(0, 5000),
     sessionUserId: null,
   };
@@ -3934,10 +4363,16 @@ export async function saveOfficeGeofenceConfigForAuth(
   const { publishBroadcast } = await import("./realtime.server.ts");
   publishBroadcast("portal:updated", {
     actorId: context.userId,
-    areas: ["settings"],
+    areas: ["settings", "users"],
   });
 
-  return { ok: true as const, config: updatedConfig };
+  return {
+    ok: true as const,
+    config: updatedConfig,
+    settings: nextCompanySettings,
+    geoFencingEnabled: nextGeoFencingEnabled,
+    fixedShiftEnabled: nextFixedShiftEnabled,
+  };
 }
 
 export async function punchInWithGeofenceForAuth(
@@ -3964,23 +4399,28 @@ export async function punchInWithGeofenceForAuth(
   ]);
 
   const existing = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
-  const [authoritativeAttendance, authoritativeEodReports] = await Promise.all([
+  const [authoritativeAttendance, authoritativeEodReports, companySettings] = await Promise.all([
     loadAuthoritativeAttendanceFromPostgres(existing.attendance),
     loadAuthoritativeEodReportsFromPostgres(existing.eodReports),
+    loadCompanySettingsFromPostgres(existing.officeGeofence),
   ]);
-  const rawConfig: OfficeGeofenceConfig = existing.officeGeofence ?? {
-    ...DEFAULT_OFFICE_GEOFENCE,
-  };
+  const rawConfig = mergeOfficeGeofenceWithCompanySettings(
+    existing.officeGeofence,
+    companySettings,
+  );
   const portalTimeZone = resolvePortalTimeZone(rawConfig.portalTimeZone);
   const callingUser = userRows.find((u) => u.id === context.userId);
+  const publicCallingUser = callingUser ? toPublicUser(callingUser) : null;
   const userWorkMode: "WFO" | "WFH" = callingUser?.workMode === "WFH" ? "WFH" : "WFO";
-  const userRequiresGeofence =
-    callingUser?.geoFenceMandatory !== false && callingUser?.workMode !== "WFH";
+  const userRequiresGeofence = isGeoFencingEnabled(publicCallingUser, rawConfig);
+  const isFixedShift = isFixedShiftEnabled(publicCallingUser, rawConfig);
   const config: OfficeGeofenceConfig = {
     ...DEFAULT_OFFICE_GEOFENCE,
     ...rawConfig,
     portalTimeZone,
-    enabled: Boolean(rawConfig.enabled) && userRequiresGeofence,
+    enabled: userRequiresGeofence,
+    geoFencingEnabled: userRequiresGeofence,
+    fixedShiftEnabled: isFixedShift,
     shiftStartTime:
       callingUser?.shiftStartTime ||
       rawConfig.shiftStartTime ||
@@ -4051,6 +4491,13 @@ export async function punchInWithGeofenceForAuth(
     );
   }
 
+  const userShiftForCalc = {
+    shiftStartTime: callingUser?.shiftStartTime ?? null,
+    shiftEndTime: callingUser?.shiftEndTime ?? null,
+    fixedShift: isFixedShift,
+    fixedShiftEnabled: isFixedShift,
+  };
+
   if (
     existingIdx >= 0 &&
     (existingAttendance[existingIdx]?.punchIn ?? existingAttendance[existingIdx]?.punch_in_time) &&
@@ -4058,10 +4505,19 @@ export async function punchInWithGeofenceForAuth(
   ) {
     const rawRec = existingAttendance[existingIdx]!;
     const effectivePunchIn = (rawRec.punchIn ?? rawRec.punch_in_time)!;
-    const computedSchedule = calculateShiftScheduleForPunchIn(new Date(effectivePunchIn), config);
-    const resolvedLateMinutes =
-      typeof rawRec.lateMinutes === "number" ? rawRec.lateMinutes : computedSchedule.lateMinutes;
-    const resolvedRequiredLogoutAt = rawRec.requiredLogoutAt ?? computedSchedule.requiredLogoutAt;
+    const computedSchedule = calculateShiftScheduleForPunchIn(
+      new Date(effectivePunchIn),
+      config,
+      userShiftForCalc,
+    );
+    const resolvedLateMinutes = !isFixedShift
+      ? 0
+      : typeof rawRec.lateMinutes === "number"
+        ? rawRec.lateMinutes
+        : computedSchedule.lateMinutes;
+    const resolvedRequiredLogoutAt = !isFixedShift
+      ? null
+      : (rawRec.requiredLogoutAt ?? computedSchedule.requiredLogoutAt);
     const existingRec: AttendanceRecord = {
       ...rawRec,
       date: formatDateKeyInZone(new Date(effectivePunchIn), "Asia/Kolkata") || rawRec.date,
@@ -4073,6 +4529,7 @@ export async function punchInWithGeofenceForAuth(
       punch_out_at: null,
       lateMinutes: resolvedLateMinutes,
       requiredLogoutAt: resolvedRequiredLogoutAt,
+      ...(isFixedShift ? {} : { status: "in_progress" }),
     };
     const punchInMs = Date.parse(effectivePunchIn);
     const elapsedMs = Number.isFinite(punchInMs) ? Math.max(0, Date.now() - punchInMs) : 0;
@@ -4149,8 +4606,12 @@ export async function punchInWithGeofenceForAuth(
     };
   }
 
-  const shiftSchedule = calculateShiftScheduleForPunchIn(nowDate, config);
-  const initialPunchStatus: AttendanceStatus = shiftSchedule.lateMinutes > 0 ? "late" : "present";
+  const shiftSchedule = calculateShiftScheduleForPunchIn(nowDate, config, userShiftForCalc);
+  const initialPunchStatus: AttendanceStatus = !isFixedShift
+    ? "in_progress"
+    : shiftSchedule.lateMinutes > 0
+      ? "late"
+      : "present";
 
   let savedRecord: AttendanceRecord;
   if (existingIdx >= 0) {
@@ -4266,6 +4727,9 @@ export async function punchInWithGeofenceForAuth(
     officeName: evaluation.officeName,
     lateMinutes: shiftSchedule.lateMinutes,
     requiredLogoutAt: shiftSchedule.requiredLogoutAt,
+    fixedShift: isFixedShift,
+    fixedShiftEnabled: isFixedShift,
+    geoFencingEnabled: userRequiresGeofence,
     record: savedRecord,
     attendance: savedRecord,
     activePunchIn: {
@@ -4379,6 +4843,10 @@ export async function punchOutForAuth(
     computedHours = rawHours;
 
     const callingUserRow = userRows.find((u) => u.id === context.userId);
+    const isFixedShift = isFixedShiftEnabled(
+      callingUserRow ? toPublicUser(callingUserRow) : null,
+      existing.companySettings ?? existing.officeGeofence,
+    );
     const rawConfig = existing.officeGeofence ?? { ...DEFAULT_OFFICE_GEOFENCE };
     const effectiveConfig: OfficeGeofenceConfig = {
       ...DEFAULT_OFFICE_GEOFENCE,
@@ -4396,10 +4864,16 @@ export async function punchOutForAuth(
         "18:30",
     };
     const fallbackSchedule = Number.isFinite(punchInMs)
-      ? calculateShiftScheduleForPunchIn(new Date(punchInMs), effectiveConfig)
+      ? calculateShiftScheduleForPunchIn(new Date(punchInMs), effectiveConfig, {
+          shiftStartTime: callingUserRow?.shiftStartTime ?? null,
+          shiftEndTime: callingUserRow?.shiftEndTime ?? null,
+          fixedShift: isFixedShift,
+          fixedShiftEnabled: isFixedShift,
+        })
       : null;
-    const resolvedLateMinutes =
-      typeof prevRec.lateMinutes === "number"
+    const resolvedLateMinutes = !isFixedShift
+      ? 0
+      : typeof prevRec.lateMinutes === "number"
         ? prevRec.lateMinutes
         : (fallbackSchedule?.lateMinutes ?? 0);
 
@@ -4414,8 +4888,16 @@ export async function punchOutForAuth(
       punch_out_at: effectivePunchOut,
       hours: rawHours,
       lateMinutes: resolvedLateMinutes,
-      requiredLogoutAt: prevRec.requiredLogoutAt ?? fallbackSchedule?.requiredLogoutAt ?? null,
-      status: rawHours >= 9 || resolvedLateMinutes <= 0 ? "present" : "late",
+      requiredLogoutAt: !isFixedShift
+        ? null
+        : (prevRec.requiredLogoutAt ?? fallbackSchedule?.requiredLogoutAt ?? null),
+      status: !isFixedShift
+        ? rawHours >= 9
+          ? "present"
+          : "in_progress"
+        : rawHours >= 9 || resolvedLateMinutes <= 0
+          ? "present"
+          : "late",
     };
     existingAttendance[openIdx] = updatedRecord;
     await upsertAttendanceToPostgresTable([updatedRecord]);
@@ -4662,6 +5144,11 @@ export async function submitEodReportForAuth(
   await upsertEodReportsToPostgresTable([savedEod]);
 
   // Ensure an authoritative non-absent attendance record exists in PostgreSQL for (userId, targetDate)
+  const eodCallingUser = publicUsers.find((u) => u.id === context.userId);
+  const eodUserFixedShift = isFixedShiftEnabled(
+    eodCallingUser,
+    existing.companySettings ?? existing.officeGeofence,
+  );
   const nextAttendance = [...authoritativeAttendance];
   const attIdx = nextAttendance.findIndex(
     (a) => a.userId === context.userId && a.date === targetDate,
@@ -4674,10 +5161,13 @@ export async function submitEodReportForAuth(
       prevAtt.punch_out_time ??
       prevAtt.autoLogoutAt ??
       (targetDate === todayIst ? nowIso : `${targetDate}T18:24:00.000Z`);
+    const resolvedOutDate = toSafeDate(resolvedOut);
     const resolvedIn =
       prevAtt.punchIn ??
       prevAtt.punch_in_time ??
-      new Date(Date.parse(resolvedOut) - resolvedHours * 3_600_000).toISOString();
+      toSafeIsoStringOrNow(
+        resolvedOutDate ? resolvedOutDate.getTime() - resolvedHours * 3_600_000 : null,
+      );
     const repairedAtt: AttendanceRecord = {
       ...prevAtt,
       date: targetDate,
@@ -4686,8 +5176,12 @@ export async function submitEodReportForAuth(
       punch_in_time: resolvedIn,
       punch_out_time: resolvedOut,
       hours: resolvedHours,
-      status:
-        resolvedHours >= 9 || prevAtt.status === "present" || (prevAtt.lateMinutes ?? 0) <= 0
+      ...(eodUserFixedShift ? {} : { lateMinutes: 0, requiredLogoutAt: null }),
+      status: !eodUserFixedShift
+        ? resolvedHours >= 9 || prevAtt.status === "present"
+          ? "present"
+          : "in_progress"
+        : resolvedHours >= 9 || prevAtt.status === "present" || (prevAtt.lateMinutes ?? 0) <= 0
           ? "present"
           : "late",
     };
@@ -4705,7 +5199,8 @@ export async function submitEodReportForAuth(
       punch_in_time: resolvedIn,
       punch_out_time: resolvedOut,
       hours: defaultHours,
-      status: defaultHours >= 9 ? "present" : "late",
+      status: defaultHours >= 9 ? "present" : eodUserFixedShift ? "late" : "in_progress",
+      ...(eodUserFixedShift ? {} : { lateMinutes: 0, requiredLogoutAt: null }),
       autoLoggedOut: false,
       autoLogoutAt: null,
     };
@@ -4891,6 +5386,8 @@ const VaultItemInputSchema = z
     secretValue: z.string().max(128_000).optional(),
     url: z.string().max(2000).optional(),
     notes: z.string().max(10_000).optional(),
+    passcode: z.string().max(256).nullable().optional(),
+    sharedWithUserIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
     creatorId: z.string().max(128).optional(),
     createdBy: z.string().max(128).optional(),
     recipientId: z.string().max(128).nullable().optional().default(null),
@@ -4940,7 +5437,8 @@ export async function listVaultItemsForAuth(context: { userId: string; role: Use
     (v) =>
       v.creatorId === callerId ||
       v.recipientId === callerId ||
-      (v.visibility === "open" && !v.recipientId),
+      (v.sharedWithUserIds ?? []).includes(callerId) ||
+      (v.visibility === "open" && !v.recipientId && (v.sharedWithUserIds ?? []).length === 0),
   );
 
   return { ok: true as const, success: true as const, vaultItems: visible, items: visible };
@@ -4982,16 +5480,76 @@ export async function upsertVaultItemForAuth(
     db.select().from(schema.portalState).where(eq(schema.portalState.id, PORTAL_STATE_ID)).limit(1),
   ]);
 
-  const existingRow = existingRows[0] ? pgRowToVaultItem(existingRows[0]) : undefined;
-  let candidate: VaultItem;
+  const existingPgRow = existingRows[0];
+  const existingRow = existingPgRow ? pgRowToVaultItem(existingPgRow) : undefined;
 
-  if (existingRow) {
+  const incomingShared = Array.isArray(rawItem.sharedWithUserIds)
+    ? rawItem.sharedWithUserIds.filter(
+        (x): x is string => typeof x === "string" && x.trim().length > 0,
+      )
+    : [];
+  const incomingRecipient =
+    rawItem.recipientId && String(rawItem.recipientId).trim()
+      ? String(rawItem.recipientId).trim()
+      : null;
+  const normalizedSharedIds = Array.from(
+    new Set([
+      ...incomingShared.map((x) => x.trim()),
+      ...(incomingRecipient ? [incomingRecipient] : []),
+    ]),
+  ).filter((uid) => uid !== callerId);
+  const primaryRecipientId = incomingRecipient ?? normalizedSharedIds[0] ?? null;
+
+  let candidate: VaultItem & {
+    companyId?: string;
+    username?: string;
+    secretValue?: string;
+    url?: string;
+    notes?: string;
+    passcode?: string | null;
+  };
+  let recipientsToDeliver: string[] = [];
+
+  if (existingRow && existingPgRow) {
+    const existingSharedSet = new Set([
+      ...(existingRow.sharedWithUserIds ?? []),
+      ...(existingRow.recipientId ? [existingRow.recipientId] : []),
+    ]);
+
     if (existingRow.creatorId === callerId || context.role === "super_admin") {
+      const nextPasscode =
+        typeof rawItem.passcode === "string" && rawItem.passcode.trim().length > 0
+          ? rawItem.passcode
+          : (existingPgRow.passcode ?? null);
+      const passcodeChanged =
+        typeof rawItem.passcode === "string" &&
+        rawItem.passcode.trim().length > 0 &&
+        rawItem.passcode !== existingPgRow.passcode;
+
+      const nextSharedIds =
+        normalizedSharedIds.length > 0 || rawItem.sharedWithUserIds !== undefined
+          ? normalizedSharedIds
+          : Array.from(existingSharedSet).filter((uid) => uid !== existingRow.creatorId);
+      const nextRecipientId =
+        rawItem.recipientId !== undefined
+          ? primaryRecipientId
+          : (existingRow.recipientId ?? nextSharedIds[0] ?? null);
+
+      recipientsToDeliver = passcodeChanged
+        ? nextSharedIds.filter((uid) => uid !== callerId)
+        : nextSharedIds.filter((uid) => uid !== callerId && !existingSharedSet.has(uid));
+
       candidate = {
         ...existingRow,
         title: rawItem.title.trim(),
         category: rawItem.category,
-        recipientId: rawItem.recipientId ?? null,
+        recipientId: nextRecipientId,
+        sharedWithUserIds: nextSharedIds,
+        passcode: nextPasscode,
+        username: rawItem.username ?? existingPgRow.username ?? "",
+        secretValue: rawItem.secretValue ?? existingPgRow.secretValue ?? "",
+        url: rawItem.url ?? existingPgRow.url ?? "",
+        notes: rawItem.notes ?? existingPgRow.notes ?? "",
         visibility: normalizedVisibility,
         passwordProtected: Boolean(rawItem.passwordProtected),
         encryptedPayload: rawItem.encryptedPayload || existingRow.encryptedPayload,
@@ -5000,9 +5558,14 @@ export async function upsertVaultItemForAuth(
         checkedByRecipient: Boolean(rawItem.checkedByRecipient),
         unlockedAt: rawItem.unlockedAt ?? existingRow.unlockedAt ?? null,
       };
-    } else if (existingRow.recipientId === callerId) {
+    } else if (existingSharedSet.has(callerId)) {
       candidate = {
         ...existingRow,
+        passcode: existingPgRow.passcode ?? null,
+        username: existingPgRow.username ?? "",
+        secretValue: existingPgRow.secretValue ?? "",
+        url: existingPgRow.url ?? "",
+        notes: existingPgRow.notes ?? "",
         checkedByRecipient: Boolean(rawItem.checkedByRecipient ?? existingRow.checkedByRecipient),
         unlockedAt: rawItem.unlockedAt ?? existingRow.unlockedAt ?? null,
       };
@@ -5010,90 +5573,436 @@ export async function upsertVaultItemForAuth(
       throw new Error("Forbidden: You can only modify vault items created by or shared with you.");
     }
   } else {
+    const cleanPasscode =
+      typeof rawItem.passcode === "string" && rawItem.passcode.trim().length > 0
+        ? rawItem.passcode
+        : null;
+    recipientsToDeliver = normalizedSharedIds.filter((uid) => uid !== callerId);
     candidate = {
       id: itemId,
       title: rawItem.title.trim(),
       category: rawItem.category,
       creatorId: callerId,
-      recipientId: rawItem.recipientId ?? null,
+      recipientId: primaryRecipientId,
+      sharedWithUserIds: normalizedSharedIds,
+      passcode: cleanPasscode,
+      username: rawItem.username ?? "",
+      secretValue: rawItem.secretValue ?? "",
+      url: rawItem.url ?? "",
+      notes: rawItem.notes ?? "",
       visibility: normalizedVisibility,
       passwordProtected: Boolean(rawItem.passwordProtected),
       encryptedPayload: rawItem.encryptedPayload ?? "",
       iv: rawItem.iv ?? "",
       salt: rawItem.salt ?? "",
       checkedByRecipient: Boolean(rawItem.checkedByRecipient),
-      createdAt: rawItem.createdAt || new Date().toISOString(),
-      unlockedAt: rawItem.unlockedAt ?? null,
+      createdAt: toSafeIsoStringOrNow(rawItem.createdAt),
+      unlockedAt: rawItem.unlockedAt ? toSafeIsoString(rawItem.unlockedAt) : null,
     };
   }
 
   const pgValues = vaultItemToPgValues({
     ...candidate,
     ...(rawItem.companyId ? { companyId: rawItem.companyId } : {}),
-    ...(rawItem.username ? { username: rawItem.username } : {}),
-    ...(rawItem.secretValue ? { secretValue: rawItem.secretValue } : {}),
-    ...(rawItem.url ? { url: rawItem.url } : {}),
-    ...(rawItem.notes ? { notes: rawItem.notes } : {}),
   });
-  const [persistedRow] = await db
-    .insert(schema.vaultItems)
-    .values(pgValues)
-    .onConflictDoUpdate({
-      target: schema.vaultItems.id,
-      set: {
-        companyId: pgValues.companyId,
-        title: pgValues.title,
-        category: pgValues.category,
-        username: pgValues.username,
-        secretValue: pgValues.secretValue,
-        url: pgValues.url,
-        notes: pgValues.notes,
-        creatorId: pgValues.creatorId,
-        createdBy: pgValues.createdBy,
-        recipientId: pgValues.recipientId,
-        visibility: pgValues.visibility,
-        passwordProtected: pgValues.passwordProtected,
-        encryptedPayload: pgValues.encryptedPayload,
-        iv: pgValues.iv,
-        salt: pgValues.salt,
-        checkedByRecipient: pgValues.checkedByRecipient,
-        createdAt: pgValues.createdAt,
-        unlockedAt: pgValues.unlockedAt,
-      },
-    })
-    .returning();
 
-  const savedItem = persistedRow ? pgRowToVaultItem(persistedRow) : candidate;
+  const deliveredEvents: Array<{
+    recipientId: string;
+    conversation: Conversation;
+    message: Message;
+    notification: AppNotification;
+  }> = [];
 
-  // Keep portal_state snapshot in sync
+  const savedItem = await db.transaction(async (tx) => {
+    const [persistedRow] = await tx
+      .insert(schema.vaultItems)
+      .values(pgValues)
+      .onConflictDoUpdate({
+        target: schema.vaultItems.id,
+        set: {
+          companyId: pgValues.companyId,
+          title: pgValues.title,
+          category: pgValues.category,
+          username: pgValues.username,
+          secretValue: pgValues.secretValue,
+          url: pgValues.url,
+          notes: pgValues.notes,
+          passcode: pgValues.passcode,
+          sharedWithUserIds: pgValues.sharedWithUserIds,
+          creatorId: pgValues.creatorId,
+          createdBy: pgValues.createdBy,
+          recipientId: pgValues.recipientId,
+          visibility: pgValues.visibility,
+          passwordProtected: pgValues.passwordProtected,
+          encryptedPayload: pgValues.encryptedPayload,
+          iv: pgValues.iv,
+          salt: pgValues.salt,
+          checkedByRecipient: pgValues.checkedByRecipient,
+          createdAt: pgValues.createdAt,
+          unlockedAt: pgValues.unlockedAt,
+        },
+      })
+      .returning();
+
+    const itemResult = persistedRow ? pgRowToVaultItem(persistedRow) : pgRowToVaultItem(pgValues);
+
+    if (recipientsToDeliver.length > 0) {
+      const [userRows, convRows] = await Promise.all([
+        tx
+          .select({
+            id: schema.users.id,
+            fullName: schema.users.fullName,
+            active: schema.users.active,
+          })
+          .from(schema.users),
+        tx.select().from(schema.conversations),
+      ]);
+
+      const userById = new Map(userRows.map((u) => [u.id, u]));
+      const creatorName = userById.get(callerId)?.fullName ?? "A teammate";
+      const nowDate = toSafeDateOrNow(new Date());
+      const nowIso = toSafeIsoStringOrNow(nowDate);
+      const effectivePasscode = pgValues.passcode;
+
+      for (const rid of recipientsToDeliver) {
+        const targetUser = userById.get(rid);
+        if (!targetUser) continue;
+
+        const existingDirect = convRows.find(
+          (c) =>
+            c.kind === "direct" &&
+            Array.isArray(c.participantIds) &&
+            c.participantIds.length === 2 &&
+            c.participantIds.includes(callerId) &&
+            c.participantIds.includes(rid),
+        );
+
+        let convObj: Conversation;
+        if (existingDirect) {
+          await tx
+            .update(schema.conversations)
+            .set({ updatedAt: nowIso })
+            .where(eq(schema.conversations.id, existingDirect.id));
+          convObj = {
+            id: existingDirect.id,
+            name: existingDirect.name,
+            kind: "direct",
+            participantIds: Array.isArray(existingDirect.participantIds)
+              ? existingDirect.participantIds
+              : [callerId, rid],
+            topic: existingDirect.topic ?? null,
+            createdBy: existingDirect.createdBy ?? null,
+            createdAt: toSafeIsoString(existingDirect.createdAt),
+            updatedAt: nowIso,
+          };
+        } else {
+          const newConvId = `conv-${cryptoMod.randomUUID().slice(0, 12)}`;
+          convObj = {
+            id: newConvId,
+            name: targetUser.fullName,
+            kind: "direct",
+            participantIds: [callerId, rid],
+            topic: null,
+            createdBy: callerId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          await tx.insert(schema.conversations).values({
+            id: convObj.id,
+            name: convObj.name,
+            kind: "direct",
+            participantIds: convObj.participantIds,
+            topic: null,
+            createdBy: callerId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+
+        const dmBody = effectivePasscode
+          ? [
+              `🔐 Vault Item Shared: ${itemResult.title}`,
+              `Category: ${itemResult.category}`,
+              `Passcode: ${effectivePasscode}`,
+              "",
+              `Open in Vault: /vault?check=${itemResult.id}`,
+            ].join("\n")
+          : [
+              `🔐 Vault Item Shared: ${itemResult.title}`,
+              `Category: ${itemResult.category}`,
+              "",
+              `Open in Vault: /vault?check=${itemResult.id}`,
+            ].join("\n");
+
+        const msgId = `msg-${cryptoMod.randomUUID().slice(0, 12)}`;
+        const [insertedMsg] = await tx
+          .insert(schema.messages)
+          .values({
+            id: msgId,
+            companyId: pgValues.companyId,
+            conversationId: convObj.id,
+            senderId: callerId,
+            recipientId: rid,
+            channelId: convObj.id,
+            body: dmBody,
+            at: nowIso,
+            createdAt: nowDate,
+            readBy: [callerId],
+            isRead: false,
+            attachment: null,
+            attachments: [],
+          })
+          .returning();
+
+        const messageObj: Message = {
+          id: insertedMsg?.id ?? msgId,
+          conversationId: convObj.id,
+          senderId: callerId,
+          body: dmBody,
+          at: toSafeIsoStringOrNow(insertedMsg?.at ?? nowIso),
+          readBy: [callerId],
+        };
+
+        const notifId = `notif-${cryptoMod.randomUUID().slice(0, 12)}`;
+        const notifObj: AppNotification = {
+          id: notifId,
+          userId: rid,
+          title: "Vault Item Shared",
+          body: effectivePasscode
+            ? `${creatorName} shared a Vault item '${itemResult.title}' with you. Check your Direct Messages for the passcode.`
+            : `${creatorName} shared a Vault item '${itemResult.title}' with you.`,
+          at: nowIso,
+          read: false,
+          href: `/vault?check=${itemResult.id}`,
+          eventType: "other",
+        };
+
+        await tx.insert(schema.notifications).values({
+          id: notifObj.id,
+          userId: notifObj.userId,
+          title: notifObj.title,
+          body: notifObj.body,
+          at: notifObj.at,
+          read: false,
+          href: notifObj.href ?? null,
+        });
+
+        deliveredEvents.push({
+          recipientId: rid,
+          conversation: convObj,
+          message: messageObj,
+          notification: notifObj,
+        });
+      }
+    }
+
+    return itemResult;
+  });
+
+  // Keep portal_state snapshot in sync (vaultItems + notifications)
   try {
     const current = (stateRows[0]?.data as AppState | undefined) ?? createEmptyPortalState();
     const list = Array.isArray(current.vaultItems) ? [...current.vaultItems] : [];
     const idx = list.findIndex((x) => x.id === savedItem.id);
     if (idx >= 0) list[idx] = savedItem;
     else list.unshift(savedItem);
+
+    const newNotifications = deliveredEvents.map((ev) => ev.notification);
+    const existingNotifs = Array.isArray(current.notifications) ? current.notifications : [];
+    const existingNotifIds = new Set(existingNotifs.map((n) => n.id));
+    const mergedNotifications = [
+      ...newNotifications.filter((n) => !existingNotifIds.has(n.id)),
+      ...existingNotifs,
+    ].slice(0, 5000);
+
     await db
       .insert(schema.portalState)
-      .values({ id: PORTAL_STATE_ID, data: { ...current, vaultItems: list } })
+      .values({
+        id: PORTAL_STATE_ID,
+        data: { ...current, vaultItems: list, notifications: mergedNotifications },
+      })
       .onConflictDoUpdate({
         target: schema.portalState.id,
-        set: { data: { ...current, vaultItems: list }, updatedAt: new Date() },
+        set: {
+          data: { ...current, vaultItems: list, notifications: mergedNotifications },
+          updatedAt: new Date(),
+        },
       });
   } catch (err) {
     console.warn("[Workpulse Vault] Non-fatal portal_state snapshot sync error:", err);
   }
 
   try {
-    const { publishBroadcast } = await import("./realtime.server.ts");
+    const { publishBroadcast, publishToUsers } = await import("./realtime.server.ts");
+    for (const ev of deliveredEvents) {
+      publishToUsers([callerId, ev.recipientId], "conversation:upsert", {
+        conversation: ev.conversation,
+      });
+      publishToUsers([callerId, ev.recipientId], "message:new", {
+        message: ev.message,
+        conversation: ev.conversation,
+      });
+      publishToUsers([ev.recipientId], "notification:new", {
+        notification: ev.notification,
+      });
+    }
     publishBroadcast("portal:updated", {
       actorId: callerId,
-      areas: ["vault"],
+      areas: deliveredEvents.length > 0 ? ["vault", "messages", "notifications"] : ["vault"],
     });
   } catch {
     /* ignore */
   }
 
-  return { ok: true as const, success: true as const, vaultItem: savedItem, item: savedItem };
+  return {
+    ok: true as const,
+    success: true as const,
+    vaultItem: savedItem,
+    item: savedItem,
+    deliveredRecipientsCount: deliveredEvents.length,
+  };
+}
+
+const UnlockVaultPayloadSchema = z.object({
+  passcode: z.string().min(1, "Enter the vault passcode.").max(256),
+  markChecked: z.boolean().optional().default(true),
+});
+
+export async function unlockVaultItemForAuth(
+  context: { userId: string; role: User["role"] },
+  itemId: string,
+  rawInput: unknown,
+) {
+  const cleanId = itemId.trim();
+  if (!cleanId) {
+    throw new Error("Missing vault item ID.");
+  }
+
+  const parsed = UnlockVaultPayloadSchema.parse(rawInput);
+
+  const { assertRateLimit } = await import("./rate-limit.server.ts");
+  assertRateLimit(`unlock-vault:${context.userId}:${cleanId}`, {
+    limit: 30,
+    windowMs: 60_000,
+  });
+
+  const { and, eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup } = await import("./auth.server.ts");
+  const { getEffectivePermissionsForUser } = await import("./permissions.server.ts");
+
+  await initializeDatabaseOnStartup();
+
+  const perms = await getEffectivePermissionsForUser(context.userId, context.role);
+  if (context.role !== "super_admin" && !perms.vault?.view) {
+    throw new Error("Forbidden: You do not have permission to access Vault items.");
+  }
+
+  const rows = await db
+    .select()
+    .from(schema.vaultItems)
+    .where(eq(schema.vaultItems.id, cleanId))
+    .limit(1);
+  const row = rows[0];
+  if (!row) {
+    throw new Error("Vault item not found.");
+  }
+
+  const item = pgRowToVaultItem(row);
+  const callerId = context.userId;
+  const isRecipient =
+    item.recipientId === callerId || (item.sharedWithUserIds ?? []).includes(callerId);
+  const hasAccess =
+    item.creatorId === callerId ||
+    isRecipient ||
+    (item.visibility === "open" &&
+      !item.recipientId &&
+      (item.sharedWithUserIds ?? []).length === 0) ||
+    context.role === "super_admin";
+
+  if (!hasAccess) {
+    throw new Error("Forbidden: You do not have access to this vault item.");
+  }
+
+  const storedPasscode =
+    typeof row.passcode === "string" && row.passcode.length > 0 ? row.passcode : null;
+  if (storedPasscode) {
+    const candidate = parsed.passcode;
+    const matches = candidate === storedPasscode || candidate.trim() === storedPasscode.trim();
+    if (!matches) {
+      throw new Error(
+        "Forbidden: Incorrect passcode. Check your Direct Messages for the exact passcode.",
+      );
+    }
+  }
+
+  const nowIso = toSafeIsoStringOrNow(new Date());
+  let updatedItem = item;
+  if (parsed.markChecked && isRecipient && !item.checkedByRecipient && storedPasscode) {
+    const [updatedRow] = await db
+      .update(schema.vaultItems)
+      .set({ checkedByRecipient: true, unlockedAt: nowIso })
+      .where(eq(schema.vaultItems.id, cleanId))
+      .returning();
+    if (updatedRow) {
+      updatedItem = pgRowToVaultItem(updatedRow);
+    }
+  }
+
+  // Mark related Vault notifications as read for this recipient
+  if (isRecipient && storedPasscode) {
+    const hrefMatch = `/vault?check=${cleanId}`;
+    await db
+      .update(schema.notifications)
+      .set({ read: true })
+      .where(
+        and(eq(schema.notifications.userId, callerId), eq(schema.notifications.href, hrefMatch)),
+      )
+      .catch(() => undefined);
+
+    try {
+      const stateRows = await db
+        .select()
+        .from(schema.portalState)
+        .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+        .limit(1);
+      const current = stateRows[0]?.data as AppState | undefined;
+      if (current) {
+        const nextVaults = (current.vaultItems ?? []).map((v) =>
+          v.id === cleanId ? updatedItem : v,
+        );
+        const nextNotifs = (current.notifications ?? []).map((n) =>
+          n.userId === callerId && n.href === hrefMatch ? { ...n, read: true } : n,
+        );
+        await db
+          .update(schema.portalState)
+          .set({
+            data: { ...current, vaultItems: nextVaults, notifications: nextNotifs },
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.portalState.id, PORTAL_STATE_ID));
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
+
+  return {
+    ok: true as const,
+    success: true as const,
+    verified: Boolean(storedPasscode),
+    verifyClientSide: !storedPasscode,
+    vaultItem: updatedItem,
+    unlockedData: storedPasscode
+      ? {
+          username: row.username ?? "",
+          secretValue: row.secretValue ?? "",
+          url: row.url ?? "",
+          notes: row.notes ?? "",
+        }
+      : null,
+  };
 }
 
 export async function deleteVaultItemForAuth(
@@ -5283,8 +6192,7 @@ export async function upsertLeadForAuth(
     source: (rawLead.source || existingRow?.source || "Manual entry").trim(),
     uploadedById:
       existingRow?.uploadedById || rawLead.uploadedById || rawLead.createdBy || callerId,
-    uploadedAt:
-      existingRow?.uploadedAt || rawLead.uploadedAt || new Date().toISOString().slice(0, 10),
+    uploadedAt: existingRow?.uploadedAt || toSafeDateKey(rawLead.uploadedAt),
     visibility: rawLead.visibility ?? existingRow?.visibility ?? "public",
     locked: Boolean(rawLead.locked ?? existingRow?.locked ?? false),
     records: typeof rawLead.records === "number" ? rawLead.records : (existingRow?.records ?? 0),
@@ -5445,7 +6353,10 @@ const TicketCommentSchema = z.object({
   id: z.string().min(1).max(128),
   authorId: z.string().min(1).max(128),
   body: z.string().min(1).max(10_000),
-  at: z.string().max(64),
+  at: z
+    .union([z.string(), z.number(), z.date()])
+    .optional()
+    .transform((v) => toSafeIsoStringOrNow(v)),
   internal: z.boolean().optional().default(false),
 });
 
@@ -5466,8 +6377,8 @@ const TicketInputSchema = z
     createdBy: z.string().max(128).optional(),
     ownerId: z.string().max(128).nullable().optional().default(null),
     assignedTo: z.string().max(128).nullable().optional(),
-    createdAt: z.string().max(64).optional(),
-    updatedAt: z.string().max(64).optional(),
+    createdAt: z.union([z.string(), z.number(), z.date()]).optional(),
+    updatedAt: z.union([z.string(), z.number(), z.date()]).optional(),
     comments: z.array(TicketCommentSchema).max(500).optional().default([]),
   })
   .passthrough();
@@ -5623,7 +6534,11 @@ export async function upsertTicketForAuth(
       (isPrivileged ? rawTicket.createdById || rawTicket.createdBy || callerId : callerId),
     ownerId: isPrivileged ? resolvedOwner : (existingRow?.ownerId ?? resolvedOwner ?? null),
     createdAt:
-      existingRow?.createdAt || rawTicket.createdAt || new Date().toISOString().slice(0, 10),
+      existingRow?.createdAt ||
+      (typeof rawTicket.createdAt === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(rawTicket.createdAt.trim())
+        ? rawTicket.createdAt.trim()
+        : toSafeIsoStringOrNow(rawTicket.createdAt)),
     comments: resolvedComments,
   };
 
@@ -5631,6 +6546,7 @@ export async function upsertTicketForAuth(
     ...candidate,
     ...(rawTicket.companyId ? { companyId: rawTicket.companyId } : {}),
     ...(Array.isArray(rawTicket.attachments) ? { attachments: rawTicket.attachments } : {}),
+    ...(rawTicket.updatedAt !== undefined ? { updatedAt: toSafeDate(rawTicket.updatedAt) } : {}),
   });
   const updateSet = {
     companyId: pgValues.companyId,

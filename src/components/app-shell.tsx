@@ -47,7 +47,12 @@ import {
   unlockReminderAudio,
 } from "@/lib/reminder-sound";
 import { resolveEffectiveLogoSrc } from "@/lib/branding";
-import { formatDistanceMeters, formatMinutesDuration, formatShiftTime12h } from "@/lib/geofence";
+import {
+  formatDistanceMeters,
+  formatMinutesDuration,
+  formatShiftTime12h,
+  isFixedShiftEnabled,
+} from "@/lib/geofence";
 import { usePunchOutGuard } from "@/hooks/use-punch-out";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -704,7 +709,9 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
     }
 
     const lateNote =
-      res.lateMinutes && res.lateMinutes > 0
+      isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence) &&
+      res.lateMinutes &&
+      res.lateMinutes > 0
         ? ` You are late by ${formatMinutesDuration(res.lateMinutes)} (shift starts ${formatShiftTime12h(me?.shiftStartTime || state.officeGeofence?.shiftStartTime)}).`
         : "";
     toast.success(
@@ -715,6 +722,7 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
   };
 
   if (isPunchedIn) {
+    const isFlexibleShift = !isFixedShiftEnabled(me, state.companySettings ?? state.officeGeofence);
     return (
       <div className="flex items-center gap-2">
         <Link
@@ -726,14 +734,21 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
             <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
           </span>
           <span>Punched in • {fmtTime(effectivePunchInIso)}</span>
-          {logoutConstraint.lateMinutes > 0 && (
+          {isFlexibleShift ? (
+            <span
+              className="border-l border-emerald-500/30 pl-1.5 text-[11px] font-medium text-teal-700 dark:text-teal-300"
+              title={`Flexible Shift • 9h/day Target (Punched in at ${fmtTime(effectivePunchInIso)})`}
+            >
+              Flexible • 9h/day
+            </span>
+          ) : logoutConstraint.lateMinutes > 0 ? (
             <span
               className="border-l border-emerald-500/30 pl-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 tabular-nums"
               title={`You are late by ${formatMinutesDuration(logoutConstraint.lateMinutes)} (Punched in at ${fmtTime(effectivePunchInIso)})`}
             >
               Late by {formatMinutesDuration(logoutConstraint.lateMinutes)}
             </span>
-          )}
+          ) : null}
         </Link>
         {canEditAttendance && (
           <Button
@@ -742,7 +757,7 @@ function HeaderPunchStatus({ onOpenEod }: { onOpenEod: () => void }) {
             onClick={handlePunchOutClick}
             className="h-8 gap-1 text-xs border-border"
             title={
-              logoutConstraint.lateMinutes > 0
+              !isFlexibleShift && logoutConstraint.lateMinutes > 0
                 ? `Punch out and submit End-of-Day report (Late by ${formatMinutesDuration(logoutConstraint.lateMinutes)})`
                 : canPunchOut && canPunchOutByTasks
                   ? "Punch out and submit End-of-Day report"

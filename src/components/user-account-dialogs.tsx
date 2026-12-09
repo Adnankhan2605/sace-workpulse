@@ -48,6 +48,7 @@ import {
   type User,
   type WorkMode,
 } from "@/lib/types";
+import { isFixedShiftEnabled, isGeoFencingEnabled } from "@/lib/geofence";
 import { cn } from "@/lib/utils";
 
 const SHORT_DAY_LABEL: Record<string, string> = {
@@ -61,25 +62,25 @@ const SHORT_DAY_LABEL: Record<string, string> = {
 };
 
 export interface SchedulePolicyDraft {
-  shiftTimingEnabled: boolean;
+  fixedShiftEnabled: boolean;
   shiftStartTime: string;
   shiftEndTime: string;
   weekOffs: string[];
   casualBalance: number;
   sickBalance: number;
   workMode: WorkMode;
-  geoFenceMandatory: boolean;
+  geoFencingEnabled: boolean;
 }
 
 const DEFAULT_SCHEDULE_POLICY_DRAFT: SchedulePolicyDraft = {
-  shiftTimingEnabled: true,
+  fixedShiftEnabled: false,
   shiftStartTime: "09:30",
   shiftEndTime: "18:30",
   weekOffs: ["Sunday"],
   casualBalance: 12,
   sickBalance: 12,
   workMode: "WFO",
-  geoFenceMandatory: true,
+  geoFencingEnabled: true,
 };
 
 export function UserPolicyBadge({
@@ -88,32 +89,42 @@ export function UserPolicyBadge({
 }: {
   user: Pick<
     User,
-    "shiftStartTime" | "shiftEndTime" | "weekOffs" | "workMode" | "geoFenceMandatory"
+    | "shiftStartTime"
+    | "shiftEndTime"
+    | "fixedShift"
+    | "fixedShiftEnabled"
+    | "weekOffs"
+    | "workMode"
+    | "geoFenceMandatory"
+    | "geoFencingEnabled"
   >;
   className?: string;
 }) {
+  const isFixed = isFixedShiftEnabled(user);
+  const isFlexible = !isFixed;
   const scheduleSet = isUserScheduleConfigured(user);
   const workMode: WorkMode = user.workMode ?? "WFO";
-  const geoMandatory = user.geoFenceMandatory ?? true;
+  const geoEnabled = user.geoFencingEnabled ?? user.geoFenceMandatory ?? true;
 
-  if (!scheduleSet && workMode === "WFO" && geoMandatory) {
+  if (!isFlexible && !scheduleSet && workMode === "WFO" && geoEnabled) {
     return (
       <span
         className={cn(
           "inline-flex items-center gap-1 rounded-md border border-border bg-muted/60 px-2 py-0.5 text-[11px] font-medium text-muted-foreground whitespace-nowrap",
           className,
         )}
-        title="Schedule & attendance policy skipped during creation — using safe system defaults (09:30–18:30, WFO, Geofence On)."
+        title="Fixed Shift (09:30–18:30), WFO, Geo-Fencing On."
       >
         Default Policy
       </span>
     );
   }
 
-  const timeRange =
-    user.shiftStartTime || user.shiftEndTime
+  const timeRange = isFlexible
+    ? "Flexible Shift • 9h/day Target"
+    : user.shiftStartTime || user.shiftEndTime
       ? `${user.shiftStartTime || "09:30"}–${user.shiftEndTime || "18:30"}`
-      : "Flexible Timing";
+      : "09:30–18:30";
 
   const weekOffSummary =
     Array.isArray(user.weekOffs) && user.weekOffs.length > 0
@@ -133,7 +144,7 @@ export function UserPolicyBadge({
       <span aria-hidden="true">·</span>
       <span>{workMode}</span>
       <span aria-hidden="true">·</span>
-      <span>{geoMandatory ? "Geofence On" : "Geofence Off"}</span>
+      <span>{geoEnabled ? "Geo-Fencing On" : "Geo-Fencing Off"}</span>
     </span>
   );
 }
@@ -312,10 +323,12 @@ export function SchedulePolicyEditorFields({
   value,
   onChange,
   idPrefix = "policy",
+  officeRadiusMeters = 100,
 }: {
   value: SchedulePolicyDraft;
   onChange: React.Dispatch<React.SetStateAction<SchedulePolicyDraft>>;
   idPrefix?: string;
+  officeRadiusMeters?: number;
 }) {
   const toggleDay = (day: string) => {
     onChange((prev) => {
@@ -329,63 +342,58 @@ export function SchedulePolicyEditorFields({
 
   return (
     <div className="space-y-4">
+      <div className="flex items-start justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3">
+        <div className="min-w-0 space-y-0.5">
+          <Label
+            htmlFor={`${idPrefix}-geo-fencing`}
+            className="text-xs font-semibold text-foreground flex items-center gap-1.5"
+          >
+            <MapPin className="h-3.5 w-3.5 text-[#8A007E]" />
+            Geo-Fencing (Office Location Check)
+          </Label>
+          <p className="text-[11px] text-muted-foreground leading-relaxed">
+            Require employees to be within the configured office radius ({officeRadiusMeters}m) when
+            punching in.
+          </p>
+        </div>
+        <Switch
+          id={`${idPrefix}-geo-fencing`}
+          checked={value.geoFencingEnabled}
+          onCheckedChange={(checked) => onChange((p) => ({ ...p, geoFencingEnabled: checked }))}
+          aria-label="Geo-Fencing (Office Location Check)"
+        />
+      </div>
+
       <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <Label className="text-xs font-semibold text-foreground">Fixed Shift Timing</Label>
-            <p className="text-[11px] text-muted-foreground">
-              {value.shiftTimingEnabled
-                ? "Set fixed login and logout times for this employee"
-                : "Skipped — flexible hours with no fixed shift timing"}
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <Label
+              htmlFor={`${idPrefix}-fixed-shift`}
+              className="text-xs font-semibold text-foreground"
+            >
+              Fixed Shift Schedule (9:30 AM Start)
+            </Label>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              Enforce fixed shift start timing ({value.shiftStartTime || "09:30"}) and late-arrival
+              tracking. When OFF, employees can punch in/out anytime toward a 9-hour daily target.
             </p>
           </div>
-          <div
-            role="group"
-            aria-label="Fixed shift timing"
-            className="inline-grid grid-cols-2 rounded-lg border border-border bg-background p-0.5 shrink-0"
-          >
-            <button
-              type="button"
-              onClick={() =>
-                onChange((p) => ({
-                  ...p,
-                  shiftTimingEnabled: true,
-                  shiftStartTime: p.shiftStartTime || "09:30",
-                  shiftEndTime: p.shiftEndTime || "18:30",
-                }))
-              }
-              aria-pressed={value.shiftTimingEnabled}
-              className={cn(
-                "rounded-md px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap",
-                value.shiftTimingEnabled
-                  ? "bg-[#5B00A3] text-white shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              On
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onChange((p) => ({
-                  ...p,
-                  shiftTimingEnabled: false,
-                }))
-              }
-              aria-pressed={!value.shiftTimingEnabled}
-              className={cn(
-                "rounded-md px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap",
-                !value.shiftTimingEnabled
-                  ? "bg-[#5B00A3] text-white shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              Off
-            </button>
-          </div>
+          <Switch
+            id={`${idPrefix}-fixed-shift`}
+            checked={value.fixedShiftEnabled}
+            onCheckedChange={(checked) =>
+              onChange((p) => ({
+                ...p,
+                fixedShiftEnabled: checked,
+                shiftStartTime: p.shiftStartTime || "09:30",
+                shiftEndTime: p.shiftEndTime || "18:30",
+              }))
+            }
+            aria-label="Fixed Shift Schedule"
+          />
         </div>
 
-        {value.shiftTimingEnabled && (
+        {value.fixedShiftEnabled && (
           <div className="grid gap-3 sm:grid-cols-2 border-t border-border/60 pt-3">
             <div className="space-y-1.5">
               <Label htmlFor={`${idPrefix}-shift-start`} className="text-xs font-medium">
@@ -481,53 +489,33 @@ export function SchedulePolicyEditorFields({
         </div>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 sm:items-end">
-        <div className="space-y-1.5">
-          <Label className="text-xs font-medium">Work Mode</Label>
-          <div className="grid grid-cols-3 rounded-lg border border-border bg-muted/40 p-1">
-            {WORK_MODE_VALUES.map((mode) => {
-              const selected = value.workMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() =>
-                    onChange((p) => ({
-                      ...p,
-                      workMode: mode,
-                      geoFenceMandatory: mode === "WFH" ? false : p.geoFenceMandatory,
-                    }))
-                  }
-                  aria-pressed={selected}
-                  className={cn(
-                    "rounded-md py-1.5 text-xs font-semibold transition-colors",
-                    selected
-                      ? "bg-[#5B00A3] text-white shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {mode}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background px-3 py-2">
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-              <MapPin className="h-3.5 w-3.5 text-[#8A007E]" />
-              Mandatory Geofence
-            </p>
-            <p className="text-[11px] text-muted-foreground truncate">
-              {value.geoFenceMandatory ? "Require office GPS radius" : "Allow remote punch-in"}
-            </p>
-          </div>
-          <Switch
-            checked={value.geoFenceMandatory}
-            onCheckedChange={(checked) => onChange((p) => ({ ...p, geoFenceMandatory: checked }))}
-            aria-label="Mandatory Office Geofence Check-In"
-          />
+      <div className="space-y-1.5">
+        <Label className="text-xs font-medium">Work Mode</Label>
+        <div className="grid grid-cols-3 rounded-lg border border-border bg-muted/40 p-1">
+          {WORK_MODE_VALUES.map((mode) => {
+            const selected = value.workMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                onClick={() =>
+                  onChange((p) => ({
+                    ...p,
+                    workMode: mode,
+                  }))
+                }
+                aria-pressed={selected}
+                className={cn(
+                  "rounded-md py-1.5 text-xs font-semibold transition-colors",
+                  selected
+                    ? "bg-[#5B00A3] text-white shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {mode}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -583,7 +571,19 @@ export function CreateUserForm({
       : {}) as Record<string, ReportingAdminAuthority>,
   }));
 
-  const [policy, setPolicy] = React.useState<SchedulePolicyDraft>(DEFAULT_SCHEDULE_POLICY_DRAFT);
+  const companyGeoDefault =
+    state.companySettings?.geoFencingEnabled ??
+    state.officeGeofence?.geoFencingEnabled ??
+    state.officeGeofence?.enabled ??
+    true;
+  const companyFixedDefault =
+    state.companySettings?.fixedShiftEnabled ?? state.officeGeofence?.fixedShiftEnabled ?? false;
+
+  const [policy, setPolicy] = React.useState<SchedulePolicyDraft>(() => ({
+    ...DEFAULT_SCHEDULE_POLICY_DRAFT,
+    geoFencingEnabled: companyGeoDefault,
+    fixedShiftEnabled: companyFixedDefault,
+  }));
 
   const submitAccount = async (skipSchedule: boolean) => {
     const fullName = core.fullName.trim();
@@ -649,13 +649,16 @@ export function CreateUserForm({
       ...(skipSchedule
         ? {}
         : {
-            shiftStartTime: policy.shiftTimingEnabled ? policy.shiftStartTime.trim() || null : null,
-            shiftEndTime: policy.shiftTimingEnabled ? policy.shiftEndTime.trim() || null : null,
+            fixedShift: policy.fixedShiftEnabled,
+            fixedShiftEnabled: policy.fixedShiftEnabled,
+            shiftStartTime: policy.fixedShiftEnabled ? policy.shiftStartTime.trim() || null : null,
+            shiftEndTime: policy.fixedShiftEnabled ? policy.shiftEndTime.trim() || null : null,
             weekOffs: policy.weekOffs,
             casualBalance: policy.casualBalance,
             sickBalance: policy.sickBalance,
             workMode: policy.workMode,
-            geoFenceMandatory: policy.geoFenceMandatory,
+            geoFenceMandatory: policy.geoFencingEnabled,
+            geoFencingEnabled: policy.geoFencingEnabled,
           }),
     });
     setBusyMode(null);
@@ -672,8 +675,8 @@ export function CreateUserForm({
       }${
         skipSchedule
           ? " · default policy"
-          : policy.shiftTimingEnabled
-            ? " · custom schedule"
+          : policy.fixedShiftEnabled
+            ? " · fixed shift schedule"
             : " · flexible shift timing"
       }`,
     );
@@ -695,7 +698,11 @@ export function CreateUserForm({
       reportingAdminIds: !isSuperAdmin && me?.id ? [me.id] : [],
       reportingAdminAuthorities: !isSuperAdmin && me?.id ? { [me.id]: "assign_and_monitor" } : {},
     });
-    setPolicy(DEFAULT_SCHEDULE_POLICY_DRAFT);
+    setPolicy({
+      ...DEFAULT_SCHEDULE_POLICY_DRAFT,
+      geoFencingEnabled: companyGeoDefault,
+      fixedShiftEnabled: companyFixedDefault,
+    });
     setScheduleExpanded(false);
     onCreated?.(res.user);
   };
@@ -880,6 +887,7 @@ export function CreateUserForm({
               value={policy}
               onChange={setPolicy}
               idPrefix={`${idPrefix}-sched`}
+              officeRadiusMeters={state.officeGeofence?.radiusMeters ?? 100}
             />
           </div>
         )}
@@ -972,9 +980,12 @@ export type EditablePolicyUser = Pick<
   | "sickBalance"
   | "shiftStartTime"
   | "shiftEndTime"
+  | "fixedShift"
+  | "fixedShiftEnabled"
   | "weekOffs"
   | "workMode"
   | "geoFenceMandatory"
+  | "geoFencingEnabled"
 >;
 
 export function EditUserPolicyDialog({
@@ -988,18 +999,22 @@ export function EditUserPolicyDialog({
   onOpenChange: (open: boolean) => void;
   onSaved?: () => void;
 }) {
-  const { saveUser, log } = useApp();
+  const { state, saveUser, log } = useApp();
   const [saving, setSaving] = React.useState(false);
   const [policy, setPolicy] = React.useState<SchedulePolicyDraft>(DEFAULT_SCHEDULE_POLICY_DRAFT);
 
   React.useEffect(() => {
     if (!user) return;
-    const hasShiftTiming = Boolean(
-      (typeof user.shiftStartTime === "string" && user.shiftStartTime.trim().length > 0) ||
-      (typeof user.shiftEndTime === "string" && user.shiftEndTime.trim().length > 0),
+    const isFixed = isFixedShiftEnabled(user, state.companySettings ?? state.officeGeofence);
+    const isGeo = isGeoFencingEnabled(
+      {
+        geoFencingEnabled: user.geoFencingEnabled,
+        geoFenceMandatory: user.geoFenceMandatory,
+      },
+      state.companySettings ?? state.officeGeofence,
     );
     setPolicy({
-      shiftTimingEnabled: hasShiftTiming,
+      fixedShiftEnabled: isFixed,
       shiftStartTime: user.shiftStartTime ?? "09:30",
       shiftEndTime: user.shiftEndTime ?? "18:30",
       weekOffs:
@@ -1007,9 +1022,9 @@ export function EditUserPolicyDialog({
       casualBalance: Number(user.casualBalance ?? 12),
       sickBalance: Number(user.sickBalance ?? 12),
       workMode: user.workMode ?? "WFO",
-      geoFenceMandatory: user.geoFenceMandatory ?? true,
+      geoFencingEnabled: isGeo,
     });
-  }, [user]);
+  }, [user, state.companySettings, state.officeGeofence]);
 
   if (!user) return null;
 
@@ -1018,17 +1033,20 @@ export function EditUserPolicyDialog({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    const nextStart = policy.shiftTimingEnabled ? policy.shiftStartTime.trim() || null : null;
-    const nextEnd = policy.shiftTimingEnabled ? policy.shiftEndTime.trim() || null : null;
+    const nextStart = policy.fixedShiftEnabled ? policy.shiftStartTime.trim() || null : null;
+    const nextEnd = policy.fixedShiftEnabled ? policy.shiftEndTime.trim() || null : null;
     const res = await saveUser({
       userId: user.id,
+      fixedShift: policy.fixedShiftEnabled,
+      fixedShiftEnabled: policy.fixedShiftEnabled,
       shiftStartTime: nextStart,
       shiftEndTime: nextEnd,
       weekOffs: policy.weekOffs,
       casualBalance: policy.casualBalance,
       sickBalance: policy.sickBalance,
       workMode: policy.workMode,
-      geoFenceMandatory: policy.geoFenceMandatory,
+      geoFenceMandatory: policy.geoFencingEnabled,
+      geoFencingEnabled: policy.geoFencingEnabled,
     });
     setSaving(false);
 
@@ -1037,12 +1055,12 @@ export function EditUserPolicyDialog({
       return;
     }
 
-    const timingSummary = policy.shiftTimingEnabled
+    const timingSummary = policy.fixedShiftEnabled
       ? `${nextStart || "09:30"}–${nextEnd || "18:30"}`
-      : "Flexible timing";
+      : "Flexible Shift • 9h/day Target";
     log(
       "policy_updated",
-      `${user.fullName}: ${timingSummary}, ${policy.workMode}, Geofence ${policy.geoFenceMandatory ? "On" : "Off"}`,
+      `${user.fullName}: ${timingSummary}, ${policy.workMode}, Geo-Fencing ${policy.geoFencingEnabled ? "On" : "Off"}`,
     );
     toast.success(`Updated schedule & policy for ${user.fullName}.`);
     onOpenChange(false);
@@ -1050,22 +1068,32 @@ export function EditUserPolicyDialog({
   };
 
   const handleResetToDefault = async () => {
+    const defaultGeo =
+      state.companySettings?.geoFencingEnabled ??
+      state.officeGeofence?.geoFencingEnabled ??
+      state.officeGeofence?.enabled ??
+      true;
+    const defaultFixed =
+      state.companySettings?.fixedShiftEnabled ?? state.officeGeofence?.fixedShiftEnabled ?? false;
     setSaving(true);
     const res = await saveUser({
       userId: user.id,
+      fixedShift: defaultFixed,
+      fixedShiftEnabled: defaultFixed,
       shiftStartTime: null,
       shiftEndTime: null,
       weekOffs: null,
       workMode: "WFO",
-      geoFenceMandatory: true,
+      geoFenceMandatory: defaultGeo,
+      geoFencingEnabled: defaultGeo,
     });
     setSaving(false);
     if (!res.ok) {
       toast.error(res.error ?? "Could not reset policy.");
       return;
     }
-    log("policy_reset", `${user.fullName}: Reset to Default Policy`);
-    toast.success(`${user.fullName} set back to Default Policy.`);
+    log("policy_reset", `${user.fullName}: Reset to Company Default Policy`);
+    toast.success(`${user.fullName} set back to Company Default Policy.`);
     onOpenChange(false);
     onSaved?.();
   };
@@ -1088,6 +1116,7 @@ export function EditUserPolicyDialog({
             value={policy}
             onChange={setPolicy}
             idPrefix={`edit-policy-${user.id}`}
+            officeRadiusMeters={state.officeGeofence?.radiusMeters ?? 100}
           />
           <DialogFooter className="gap-2 sm:justify-between">
             <Button

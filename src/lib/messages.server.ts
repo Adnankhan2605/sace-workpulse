@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { assertPersistentStorageReady, db } from "../db/index.ts";
 import * as schema from "../db/schema.ts";
+import { toSafeDateOrNow, toSafeIsoString, toSafeIsoStringOrNow } from "./date-utils.ts";
 import { assertModuleAccess } from "./permissions.server.ts";
 import { assertRateLimit } from "./rate-limit.server.ts";
 import { publishBroadcast, publishToUsers } from "./realtime.server.ts";
@@ -83,8 +84,8 @@ function toConversation(row: typeof schema.conversations.$inferSelect): Conversa
     participantIds,
     topic: row.topic ?? null,
     createdBy: row.createdBy ?? null,
-    createdAt: row.createdAt ?? null,
-    updatedAt: row.updatedAt ?? null,
+    createdAt: toSafeIsoString(row.createdAt),
+    updatedAt: toSafeIsoString(row.updatedAt),
   };
 }
 
@@ -96,12 +97,14 @@ function toMessage(row: typeof schema.messages.$inferSelect): Message {
     row.attachment && typeof row.attachment === "object"
       ? (row.attachment as MessageAttachment)
       : null;
+  const normalizedAt =
+    toSafeIsoString(row.at) ?? toSafeIsoString(row.createdAt) ?? new Date().toISOString();
   return {
     id: row.id,
     conversationId: row.conversationId,
     senderId: row.senderId,
     body: row.body,
-    at: row.at,
+    at: normalizedAt,
     readBy,
     ...(attachment ? { attachment } : {}),
   };
@@ -194,6 +197,7 @@ export async function migratePortalMessagesToTables(): Promise<void> {
             : [m.senderId],
         ),
       );
+      const resolvedAt = toSafeIsoStringOrNow(m.at || nowIso);
       await db
         .insert(schema.messages)
         .values({
@@ -201,7 +205,8 @@ export async function migratePortalMessagesToTables(): Promise<void> {
           conversationId: m.conversationId,
           senderId: m.senderId,
           body: m.body ?? "",
-          at: m.at || nowIso,
+          at: resolvedAt,
+          createdAt: toSafeDateOrNow(resolvedAt),
           readBy,
           attachment: m.attachment ?? null,
         })
@@ -245,6 +250,7 @@ export async function migratePortalMessagesToTables(): Promise<void> {
           senderId: seedUser,
           body: "Welcome to Workpulse Inbox & Messaging! Keep track of all departmental channels and direct messages right here.",
           at: nowIso,
+          createdAt: toSafeDateOrNow(nowIso),
           readBy: [seedUser],
           attachment: null,
         })
@@ -312,7 +318,8 @@ export async function sendMessageRecord(
     throw new Error("Forbidden: You are not a participant in this conversation.");
   }
 
-  const nowIso = new Date().toISOString();
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
   const messageId = data.id?.trim() || newMsgId();
   const directRecipient =
     conv.kind === "direct"
@@ -331,7 +338,7 @@ export async function sendMessageRecord(
       channelId: channelIdVal,
       body,
       at: nowIso,
-      createdAt: nowIso,
+      createdAt: nowDate,
       readBy: [caller.userId],
       isRead: false,
       attachment: attachment ?? null,
@@ -540,6 +547,7 @@ export async function createGroupChannelRecord(
     senderId: welcomeMessage.senderId,
     body: welcomeMessage.body,
     at: welcomeMessage.at,
+    createdAt: toSafeDateOrNow(nowIso),
     readBy: welcomeMessage.readBy,
     attachment: null,
   });
@@ -618,6 +626,7 @@ export async function createAnnouncementRecord(
     senderId: message.senderId,
     body: message.body,
     at: message.at,
+    createdAt: toSafeDateOrNow(nowIso),
     readBy: message.readBy,
     attachment: null,
   });
@@ -705,6 +714,7 @@ export async function addChannelMemberRecord(
     senderId: systemMessage.senderId,
     body: systemMessage.body,
     at: systemMessage.at,
+    createdAt: toSafeDateOrNow(nowIso),
     readBy: systemMessage.readBy,
     attachment: null,
   });

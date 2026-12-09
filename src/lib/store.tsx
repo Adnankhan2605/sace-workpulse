@@ -5,8 +5,15 @@ import { logoutPortal } from "./auth.functions";
 import { supabase } from "@/integrations/supabase/client";
 import { DEFAULT_ADMIN_PERMS, dateKey } from "./seed";
 import { DEFAULT_PORTAL_BRANDING, applyPortalBrandingToDocument } from "./branding";
-import { DEFAULT_OFFICE_GEOFENCE, evaluateGeofence, requestCurrentPosition } from "./geofence";
+import {
+  DEFAULT_OFFICE_GEOFENCE,
+  evaluateGeofence,
+  isFixedShiftEnabled,
+  isGeoFencingEnabled,
+  requestCurrentPosition,
+} from "./geofence";
 import { clearPortalClientStorage } from "./security";
+import { toSafeIsoString, toSafeIsoStringOrNow } from "./date-utils";
 import { getClientSessionToken, setClientSessionToken } from "./portal-session-client";
 import {
   saveAdminPerms as saveAdminPermsFn,
@@ -153,7 +160,26 @@ interface Ctx {
   ) => Promise<Result & { task?: Task }>;
   refreshTasks: (explicitToken?: string) => Promise<Task[] | null>;
   refreshVaultItems: (explicitToken?: string) => Promise<VaultItem[] | null>;
-  saveVaultItem: (item: VaultItem) => Promise<Result & { item?: VaultItem }>;
+  saveVaultItem: (
+    item: VaultItem,
+  ) => Promise<Result & { item?: VaultItem; deliveredRecipientsCount?: number }>;
+  unlockVaultItem: (
+    id: string,
+    passcode: string,
+    markChecked?: boolean,
+  ) => Promise<
+    Result & {
+      verified?: boolean;
+      verifyClientSide?: boolean;
+      vaultItem?: VaultItem;
+      unlockedData?: {
+        username: string;
+        secretValue: string;
+        url: string;
+        notes: string;
+      } | null;
+    }
+  >;
   deleteVaultItem: (id: string) => Promise<Result>;
   refreshLeads: (explicitToken?: string) => Promise<LeadDataset[] | null>;
   saveLead: (lead: LeadDataset) => Promise<Result & { lead?: LeadDataset }>;
@@ -171,7 +197,9 @@ interface Ctx {
     clientDateKey?: string;
     eodReport?: Partial<EodReport>;
   }) => Promise<Result & { record?: AttendanceRecord | null; eodReport?: EodReport | null }>;
-  saveOfficeGeofence: (config: OfficeGeofenceConfig) => Promise<Result>;
+  saveOfficeGeofence: (
+    config: OfficeGeofenceConfig & { applyToAllUsers?: boolean },
+  ) => Promise<Result>;
   branding: PortalBrandingConfig;
   savePortalBranding: (config: PortalBrandingConfig) => Promise<Result>;
   createAccount: (input: CreateAccountInput) => Promise<Result & { user?: User }>;
@@ -255,14 +283,17 @@ declare global {
 
 const AppCtx = (globalThis.__saceAppCtx ??= React.createContext<Ctx | null>(null));
 
-function errMessage(e: unknown, fallback: string) {
-  const raw = e instanceof Error ? e.message : String(e ?? "");
-  const cleaned = raw.replace(/^Error:\s*/i, "").trim();
-  return cleaned || fallback;
-}
-
 const RUNTIME_LEAK_RE =
-  /is not defined|ES module scope|ReferenceError|TypeError|SyntaxError|RangeError|ENOENT|ECONNREFUSED|ETIMEDOUT|EACCES|HTTPError|Cannot read properties|Unexpected token|JSON\.parse/i;
+  /is not defined|is not a function|ES module scope|ReferenceError|TypeError|SyntaxError|RangeError|ENOENT|ECONNREFUSED|ETIMEDOUT|EACCES|HTTPError|Cannot read properties|Unexpected token|JSON\.parse/i;
+
+function errMessage(e: unknown, fallback: string) {
+  const raw = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+  const cleaned = raw.replace(/^Error:\s*/i, "").trim();
+  if (!cleaned || cleaned.length > 240 || RUNTIME_LEAK_RE.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
 
 function sanitizeAuthBannerError(
   raw: unknown,
@@ -349,38 +380,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [bootActivePunchIn]);
 
   const upsertConversationInState = React.useCallback((conv: Conversation) => {
+    const normalizedConv: Conversation = {
+      ...conv,
+      createdAt: toSafeIsoString(conv.createdAt),
+      updatedAt: toSafeIsoString(conv.updatedAt),
+    };
     setState((prev) => {
-      const idx = prev.conversations.findIndex((c) => c.id === conv.id);
+      const idx = prev.conversations.findIndex((c) => c.id === normalizedConv.id);
       const nextConvs =
         idx >= 0
-          ? prev.conversations.map((c, i) => (i === idx ? { ...c, ...conv } : c))
-          : [conv, ...prev.conversations];
+          ? prev.conversations.map((c, i) => (i === idx ? { ...c, ...normalizedConv } : c))
+          : [normalizedConv, ...prev.conversations];
       return { ...prev, conversations: nextConvs };
     });
   }, []);
 
   const upsertMessageInState = React.useCallback((msg: Message, conv?: Conversation) => {
+    const normalizedMsg: Message = {
+      ...msg,
+      at: toSafeIsoStringOrNow(msg.at),
+    };
+    const normalizedConv: Conversation | undefined = conv
+      ? {
+          ...conv,
+          createdAt: toSafeIsoString(conv.createdAt),
+          updatedAt: toSafeIsoString(conv.updatedAt),
+        }
+      : undefined;
     setState((prev) => {
-      const exists = prev.messages.some((m) => m.id === msg.id);
+      const exists = prev.messages.some((m) => m.id === normalizedMsg.id);
       const nextMessages = exists
         ? prev.messages.map((m) =>
-            m.id === msg.id
+            m.id === normalizedMsg.id
               ? {
                   ...m,
-                  ...msg,
-                  readBy: Array.from(new Set([...(m.readBy ?? []), ...(msg.readBy ?? [])])),
+                  ...normalizedMsg,
+                  readBy: Array.from(
+                    new Set([...(m.readBy ?? []), ...(normalizedMsg.readBy ?? [])]),
+                  ),
                 }
               : m,
           )
-        : [...prev.messages, msg];
+        : [...prev.messages, normalizedMsg];
 
       let nextConversations = prev.conversations;
-      if (conv) {
-        const idx = prev.conversations.findIndex((c) => c.id === conv.id);
+      if (normalizedConv) {
+        const idx = prev.conversations.findIndex((c) => c.id === normalizedConv.id);
         nextConversations =
           idx >= 0
-            ? prev.conversations.map((c, i) => (i === idx ? { ...c, ...conv } : c))
-            : [conv, ...prev.conversations];
+            ? prev.conversations.map((c, i) => (i === idx ? { ...c, ...normalizedConv } : c))
+            : [normalizedConv, ...prev.conversations];
       }
 
       return {
@@ -1474,7 +1523,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const persistSingleVaultItemToServer = React.useCallback(
-    async (item: VaultItem): Promise<Result & { item?: VaultItem }> => {
+    async (
+      item: VaultItem,
+    ): Promise<Result & { item?: VaultItem; deliveredRecipientsCount?: number }> => {
       const token = (getClientSessionToken() ?? "").trim();
       try {
         const response = await fetch("/api/vault", {
@@ -1492,6 +1543,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           success?: boolean;
           item?: VaultItem;
           vaultItem?: VaultItem;
+          deliveredRecipientsCount?: number;
           error?: string;
         } | null;
         const confirmedItem = res?.item ?? res?.vaultItem;
@@ -1505,7 +1557,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               : [confirmedItem, ...list];
             return { ...prev, vaultItems: nextVaults };
           });
-          return { ok: true, item: confirmedItem };
+          return {
+            ok: true,
+            item: confirmedItem,
+            deliveredRecipientsCount: res.deliveredRecipientsCount ?? 0,
+          };
         }
         console.error("[Workpulse Vault API] Failed to persist vault item:", response.status, res);
         return {
@@ -1521,6 +1577,91 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [],
+  );
+
+  const unlockVaultItemOnServer = React.useCallback(
+    async (
+      id: string,
+      passcode: string,
+      markChecked = true,
+    ): Promise<
+      Result & {
+        verified?: boolean;
+        verifyClientSide?: boolean;
+        vaultItem?: VaultItem;
+        unlockedData?: {
+          username: string;
+          secretValue: string;
+          url: string;
+          notes: string;
+        } | null;
+      }
+    > => {
+      const token = (getClientSessionToken() ?? "").trim();
+      try {
+        const response = await fetch(`/api/vault/${encodeURIComponent(id)}/unlock`, {
+          method: "POST",
+          cache: "no-store",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-sace-session": token } : {}),
+          },
+          body: JSON.stringify({ passcode, markChecked }),
+        });
+        const res = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          verified?: boolean;
+          verifyClientSide?: boolean;
+          vaultItem?: VaultItem;
+          unlockedData?: {
+            username: string;
+            secretValue: string;
+            url: string;
+            notes: string;
+          } | null;
+          error?: string;
+        } | null;
+
+        if (!response.ok || !res?.ok) {
+          return {
+            ok: false,
+            error:
+              res?.error ||
+              "Incorrect passcode. Check your Direct Messages for the exact vault passcode.",
+          };
+        }
+
+        const updatedVault = res.vaultItem;
+        if (updatedVault) {
+          setState((prev) => ({
+            ...prev,
+            vaultItems: (prev.vaultItems ?? []).map((v) =>
+              v.id === updatedVault.id ? updatedVault : v,
+            ),
+            notifications: (prev.notifications ?? []).map((n) =>
+              n.userId === sessionUserId && n.href === `/vault?check=${updatedVault.id}`
+                ? { ...n, read: true }
+                : n,
+            ),
+          }));
+        }
+
+        return {
+          ok: true,
+          verified: Boolean(res.verified),
+          verifyClientSide: Boolean(res.verifyClientSide),
+          vaultItem: updatedVault,
+          unlockedData: res.unlockedData ?? null,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: errMessage(err, "Network error unlocking vault item."),
+        };
+      }
+    },
+    [sessionUserId],
   );
 
   const deleteSingleVaultItemFromServer = React.useCallback(async (id: string): Promise<Result> => {
@@ -1687,7 +1828,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         console.error("[Workpulse Tickets API] Failed to persist ticket:", response.status, res);
         return {
           ok: false,
-          error: res?.error || "Failed to save support ticket to database. Please try again.",
+          error:
+            errMessage(
+              res?.error,
+              "Failed to save support ticket to database. Please try again.",
+            ) || "Failed to save support ticket to database. Please try again.",
         };
       } catch (err) {
         console.error("[Workpulse Tickets API] Network error persisting ticket:", err);
@@ -2183,7 +2328,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const ticketsCount = Math.max(actionableTickets, unreadTicketNotifs);
 
     const uncheckedVaults = (merged.vaultItems ?? []).filter(
-      (v) => v.recipientId === me.id && !v.checkedByRecipient,
+      (v) =>
+        (v.recipientId === me.id || (v.sharedWithUserIds ?? []).includes(me.id)) &&
+        !v.checkedByRecipient,
     ).length;
     const unreadVaultNotifs = merged.notifications.filter(
       (n) => n.userId === me.id && !n.read && n.href?.startsWith("/vault"),
@@ -2361,9 +2508,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const result = await savePromise;
       if (result.ok) {
         void refreshVaultItems();
+        if ((result.deliveredRecipientsCount ?? 0) > 0) {
+          void refreshMessages();
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("workpulse:portal-updated", {
+                detail: { actorId: me?.id, areas: ["vault", "messages", "notifications"] },
+              }),
+            );
+          }
+        }
       }
       return result;
     },
+    unlockVaultItem: unlockVaultItemOnServer,
     deleteVaultItem: async (id: string) => {
       const delPromise = deleteSingleVaultItemFromServer(id);
       pendingSaveRef.current = pendingSaveRef.current
@@ -2631,8 +2789,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       const activeConfig = state.officeGeofence ?? DEFAULT_OFFICE_GEOFENCE;
-      const userBypassesGeofence =
-        !activeConfig.enabled || me?.workMode === "WFH" || me?.geoFenceMandatory === false;
+      const userBypassesGeofence = !isGeoFencingEnabled(me, activeConfig);
       const isEmbeddedPreviewIframe =
         typeof window !== "undefined" &&
         (() => {
@@ -2939,24 +3096,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     saveOfficeGeofence: async (config) => {
       try {
         const token = (getClientSessionToken() ?? "").trim();
-        const response = await fetch("/api/settings/geofence", {
-          method: "POST",
+        const response = await fetch("/api/settings", {
+          method: "PUT",
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
             ...(token ? { "x-sace-session": token } : {}),
           },
-          body: JSON.stringify(config),
+          body: JSON.stringify({
+            ...config,
+            geoFencingEnabled: config.geoFencingEnabled ?? config.enabled,
+            fixedShiftEnabled: config.fixedShiftEnabled ?? false,
+          }),
         });
         const res = (await response.json().catch(() => null)) as {
           ok?: boolean;
           config?: OfficeGeofenceConfig;
+          settings?: AppState["companySettings"];
           error?: string;
         } | null;
         if (response.ok && res?.ok) {
-          if (res.config) {
-            setState((prev) => ({ ...prev, officeGeofence: res.config! }));
-          }
+          setState((prev) => ({
+            ...prev,
+            ...(res.config ? { officeGeofence: res.config } : {}),
+            ...(res.settings ? { companySettings: res.settings } : {}),
+          }));
           await loadScopedState();
           return { ok: true };
         }
@@ -3210,6 +3374,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return false;
       });
 
+      const isFlexibleShift = !isFixedShiftEnabled(
+        targetUser,
+        merged.companySettings ?? merged.officeGeofence,
+      );
+
       const rec =
         matchingRecords.find(
           (a) =>
@@ -3224,6 +3393,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             Boolean(a.autoLoggedOut) ||
             (a.hours ?? 0) > 0 ||
             a.status === "present" ||
+            a.status === "in_progress" ||
             a.status === "late",
         ) ??
         matchingRecords[0];
@@ -3251,6 +3421,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           Boolean(rec?.autoLoggedOut) ||
           (rec?.hours ?? 0) > 0 ||
           rec?.status === "present" ||
+          rec?.status === "in_progress" ||
           rec?.status === "late" ||
           Boolean(matchingEod);
 
@@ -3283,6 +3454,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             actualHours = REQUIRED_SHIFT_HOURS;
           }
 
+          if (isFlexibleShift) {
+            // Flexible Shift: never mark as Late based on punch-in clock time;
+            // show In Progress / Active while open or < 9h, and Present once >= 9h logged.
+            if (actualHours >= REQUIRED_SHIFT_HOURS) {
+              return "present";
+            }
+            return "in_progress";
+          }
+
           const lateMins = typeof rec?.lateMinutes === "number" ? rec.lateMinutes : 0;
           const isOnTimePunchIn = Boolean(pIn) && lateMins <= 0;
 
@@ -3303,7 +3483,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       if (key > todayStr) return "week_off";
 
-      // If today is an active workday and the user has logged in today (before punching in), mark as Late / In-Progress rather than Absent
+      // If today is an active workday and the user has logged in today (before punching in), mark as In-Progress (flexible) or Late / In-Progress (fixed) rather than Absent
       if (key === todayStr && targetUser) {
         const lastLoginKey = targetUser.lastLoginAt
           ? dateKey(new Date(targetUser.lastLoginAt))
@@ -3312,7 +3492,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ? dateKey(new Date(targetUser.lastActiveAt))
           : null;
         if (lastLoginKey === todayStr || lastActiveKey === todayStr) {
-          return "late";
+          return isFlexibleShift ? "in_progress" : "late";
         }
       }
 
@@ -3366,7 +3546,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           error?: string;
         };
         if (!response.ok || !res.ok || !res.message) {
-          return { ok: false, error: res.error || "Could not send message." };
+          return { ok: false, error: errMessage(res.error, "Could not send message.") };
         }
         upsertMessageInState(res.message, res.conversation);
         return { ok: true, message: res.message, conversation: res.conversation };
