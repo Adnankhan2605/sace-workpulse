@@ -25,7 +25,7 @@ import { MomEditor } from "@/components/mom-editor";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { createBlankMomTemplate, parseJsonResponseSafe } from "@/lib/mom";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import { toSafeDateKey } from "@/lib/format";
 import { useApp } from "@/lib/store";
 import type { MomBrandAsset, MomDocument, ScheduledMeeting } from "@/lib/types";
@@ -72,12 +72,11 @@ export function MeetingsWorkspacePage() {
     if (!ready || !me) return;
     setLoading(true);
     try {
-      const token = getClientSessionToken();
       const res = await fetch("/api/meetings/workspace", {
         method: "GET",
         credentials: "include",
         cache: "no-store",
-        ...(token ? { headers: { "x-sace-session": token } } : {}),
+        headers: getPortalAuthHeaders(),
       });
       const payload = await parseJsonResponseSafe<{
         ok?: boolean;
@@ -177,13 +176,12 @@ export function MeetingsWorkspacePage() {
   }, [documents, filterTab, searchQuery, me?.id]);
 
   const handleSaveDoc = async (nextDoc: MomDocument) => {
-    const token = getClientSessionToken();
     const res = await fetch("/api/mom/documents", {
       method: "POST",
       credentials: "include",
       headers: {
         "Content-Type": "application/json",
-        ...(token ? { "x-sace-session": token } : {}),
+        ...getPortalAuthHeaders(),
       },
       body: JSON.stringify(nextDoc),
     });
@@ -207,11 +205,10 @@ export function MeetingsWorkspacePage() {
 
   const handleDeleteDoc = async (docId: string) => {
     try {
-      const token = getClientSessionToken();
       const res = await fetch(`/api/mom/documents/${encodeURIComponent(docId)}`, {
         method: "DELETE",
         credentials: "include",
-        ...(token ? { headers: { "x-sace-session": token } } : {}),
+        headers: getPortalAuthHeaders(),
       });
       const payload = await parseJsonResponseSafe<{ ok?: boolean; error?: string }>(
         res,
@@ -230,11 +227,10 @@ export function MeetingsWorkspacePage() {
 
   const handleDeleteMeeting = async (meetingId: string) => {
     try {
-      const token = getClientSessionToken();
       const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
         method: "DELETE",
         credentials: "include",
-        ...(token ? { headers: { "x-sace-session": token } } : {}),
+        headers: getPortalAuthHeaders(),
       });
       const payload = await parseJsonResponseSafe<{ ok?: boolean; error?: string }>(
         res,

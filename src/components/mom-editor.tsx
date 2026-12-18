@@ -72,7 +72,7 @@ import {
   exportMomAsWord,
   printMomDocument,
 } from "@/lib/mom-export";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import type {
   MomActionItem,
   MomBrandAsset,
@@ -280,13 +280,12 @@ export function MomEditor({
     setUploadingKind(kind);
     try {
       const base64Data = await fileToBase64(file);
-      const token = getClientSessionToken();
       const res = await fetch("/api/mom/assets", {
         method: "POST",
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...getPortalAuthHeaders(),
         },
         body: JSON.stringify({
           base64Data,
@@ -336,11 +335,10 @@ export function MomEditor({
 
   const handleDeleteBrandAsset = async (asset: MomBrandAsset) => {
     try {
-      const token = getClientSessionToken();
       const res = await fetch(`/api/mom/assets/${encodeURIComponent(asset.id)}`, {
         method: "DELETE",
         credentials: "include",
-        ...(token ? { headers: { "x-sace-session": token } } : {}),
+        headers: getPortalAuthHeaders(),
       });
       const payload = await parseJsonResponseSafe<{ ok?: boolean; error?: string }>(
         res,

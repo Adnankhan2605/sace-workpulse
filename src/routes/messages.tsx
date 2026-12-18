@@ -45,7 +45,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { useApp, newId, dateKey } from "@/lib/store";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import { fmtDate, fmtTime, toSafeDate } from "@/lib/format";
 import type {
   Conversation,
@@ -304,14 +304,11 @@ function MessagesPage() {
 
   const refreshDirectoryPresence = React.useCallback(async () => {
     try {
-      const token = (getClientSessionToken() ?? "").trim();
       const response = await fetch("/api/messages/users", {
         method: "GET",
         cache: "no-store",
         credentials: "include",
-        headers: {
-          ...(token ? { "x-sace-session": token } : {}),
-        },
+        headers: getPortalAuthHeaders(),
       });
       if (!response.ok) return;
       const res = (await response.json().catch(() => null)) as {
@@ -740,10 +737,10 @@ function MessagesPage() {
       try {
         const formData = new FormData();
         formData.append("file", attachmentToUpload.file);
-        const token = getClientSessionToken();
         const res = await fetch("/api/messages/upload", {
           method: "POST",
-          headers: token ? { "x-sace-session": token } : {},
+          credentials: "include",
+          headers: getPortalAuthHeaders(),
           body: formData,
         });
         const payload = (await res.json().catch(() => null)) as {

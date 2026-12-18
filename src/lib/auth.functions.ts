@@ -19,7 +19,9 @@ export const loginPortal = createServerFn({ method: "POST" })
         };
       }
 
-      const { authenticatePortalLogin, setSessionCookie } = await import("./auth.server.ts");
+      const { authenticatePortalLogin, ensureSessionSecretLoaded, setSessionCookie } =
+        await import("./auth.server.ts");
+      await ensureSessionSecretLoaded();
       let req: Request | null = null;
       try {
         req = getRequest() ?? null;
@@ -36,6 +38,7 @@ export const loginPortal = createServerFn({ method: "POST" })
       return {
         ok: true as const,
         user: result.user,
+        token: result.sessionToken,
         sessionToken: result.sessionToken,
       };
     } catch (err) {

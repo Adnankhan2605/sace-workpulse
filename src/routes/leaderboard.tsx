@@ -34,7 +34,7 @@ import {
 } from "@/components/ui/select";
 import { useApp, newId } from "@/lib/store";
 import { monthKey } from "@/lib/format";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import {
   isTaskCompletedStatus,
   isTaskWaitingForApprovalStatus,
@@ -95,14 +95,11 @@ function LeaderboardPage() {
   const fetchLeaderboard = React.useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
     try {
-      const token = (getClientSessionToken() ?? "").trim();
       const response = await fetch("/api/leaderboard", {
         method: "GET",
         cache: "no-store",
         credentials: "include",
-        headers: {
-          ...(token ? { "x-sace-session": token } : {}),
-        },
+        headers: getPortalAuthHeaders(),
       });
       if (!response.ok) return;
       const res = (await response.json().catch(() => null)) as {

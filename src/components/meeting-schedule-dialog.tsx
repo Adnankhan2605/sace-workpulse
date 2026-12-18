@@ -24,7 +24,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { parseJsonResponseSafe } from "@/lib/mom";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import type { Battalion, ScheduledMeeting, User } from "@/lib/types";
 
 interface MeetingScheduleDialogProps {
@@ -191,14 +191,13 @@ export function MeetingScheduleDialog({
 
     setSubmitting(true);
     try {
-      const token = getClientSessionToken();
       const res = await fetch("/api/meetings", {
         method: "POST",
         credentials: "include",
         cache: "no-store",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...getPortalAuthHeaders(),
         },
         body: JSON.stringify({
           name: trimmedName,

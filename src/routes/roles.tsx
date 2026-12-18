@@ -70,7 +70,7 @@ import {
   type ModulePermission,
   type ModulePermissionsMap,
 } from "@/lib/permissions";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import {
   canRoleHaveReportingAdmins,
   getDisplayAuthorityBadgeValue,
@@ -833,13 +833,10 @@ function ModuleAccessMatrix() {
     (async () => {
       setLoading(true);
       try {
-        const token = getClientSessionToken();
         const response = await fetch("/api/permissions", {
           method: "GET",
           credentials: "include",
-          headers: {
-            ...(token ? { "x-sace-session": token } : {}),
-          },
+          headers: getPortalAuthHeaders(),
         });
         const payload = (await response.json()) as PermissionsApiPayload;
         if (!alive) return;
@@ -920,12 +917,11 @@ function ModuleAccessMatrix() {
     if (!isSuperAdmin || saving) return;
     setSaving(true);
     try {
-      const token = getClientSessionToken();
       const body =
         scope === "role"
           ? {
               scope: "role" as const,
-              rolePermissions: draftRolePerms,
+              permissions: draftRolePerms,
             }
           : {
               scope: "user" as const,
@@ -938,7 +934,7 @@ function ModuleAccessMatrix() {
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...getPortalAuthHeaders(),
         },
         body: JSON.stringify(body),
       });
@@ -978,13 +974,12 @@ function ModuleAccessMatrix() {
     if (!isSuperAdmin || !selectedUser || saving) return;
     setSaving(true);
     try {
-      const token = getClientSessionToken();
       const response = await fetch("/api/permissions", {
         method: "PUT",
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...getPortalAuthHeaders(),
         },
         body: JSON.stringify({
           scope: "user",

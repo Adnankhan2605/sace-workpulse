@@ -14,7 +14,11 @@ import {
 } from "./geofence";
 import { clearPortalClientStorage } from "./security";
 import { toSafeIsoString, toSafeIsoStringOrNow } from "./date-utils";
-import { getClientSessionToken, setClientSessionToken } from "./portal-session-client";
+import {
+  getClientSessionToken,
+  getPortalAuthHeaders,
+  setClientSessionToken,
+} from "./portal-session-client";
 import {
   saveAdminPerms as saveAdminPermsFn,
   type CreateAccountInput,
@@ -137,6 +141,8 @@ interface Ctx {
     taskIds?: string[];
   }) => Promise<Result & { eodReport?: EodReport; pendingPreviousEod?: PendingPreviousEod }>;
   ready: boolean;
+  isAuthLoading: boolean;
+  isAuthenticated: boolean;
   dbConnected: boolean;
   syncToCloud: () => Promise<void>;
   login: (identifier: string, password: string) => Promise<Result>;
@@ -316,6 +322,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ...DEFAULT_PORTAL_BRANDING,
   }));
   const [sessionUserId, setSessionUserId] = React.useState<string | null>(null);
+  const [authUserRecord, setAuthUserRecord] = React.useState<User | null>(null);
   const [modulePermissions, setModulePermissions] = React.useState<ModulePermissionsMap>(() => ({
     ...DEFAULT_MEMBER_MODULE_PERMISSIONS,
   }));
@@ -343,13 +350,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshPermissions = React.useCallback(async () => {
     try {
-      const token = getClientSessionToken();
       const response = await fetch("/api/auth/me", {
         method: "GET",
         credentials: "include",
-        headers: {
-          ...(token ? { "x-sace-session": token } : {}),
-        },
+        headers: getPortalAuthHeaders(),
       });
       if (!response.ok) return;
       const payload = (await response.json()) as {
@@ -358,6 +362,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         permissions?: ModulePermissionsMap;
         pendingPreviousEod?: PendingPreviousEod | null;
       };
+      if (payload.ok && payload.user) {
+        setAuthUserRecord(payload.user);
+        authUserRef.current = payload.user;
+      }
       if (payload.ok && payload.user && payload.permissions) {
         setModulePermissions(
           resolveEffectivePermissions(payload.user.role, payload.permissions, null),
@@ -373,10 +381,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const sessionUserIdRef = React.useRef<string | null>(null);
   const meRef = React.useRef<User | null>(null);
+  const authUserRef = React.useRef<User | null>(null);
   const bootActivePunchInRef = React.useRef<ActivePunchIn | null>(null);
   React.useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
   }, [sessionUserId]);
+  React.useEffect(() => {
+    authUserRef.current = authUserRecord;
+  }, [authUserRecord]);
   React.useEffect(() => {
     bootActivePunchInRef.current = bootActivePunchIn;
   }, [bootActivePunchIn]);
@@ -474,16 +486,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         /* already logged by save handler */
       });
       const seqBeforeFetch = clientMutationSeqRef.current;
-      const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
       let res: { ok?: boolean; data?: AppState; error?: string } | null = null;
       try {
         const httpRes = await fetch("/api/portal/state", {
           method: "GET",
           cache: "no-store",
           credentials: "include",
-          headers: {
-            ...(token ? { "x-sace-session": token } : {}),
-          },
+          headers: getPortalAuthHeaders(explicitToken),
         });
         if (httpRes.ok) {
           res = (await httpRes.json()) as { ok?: boolean; data?: AppState; error?: string };
@@ -655,7 +664,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (!activeId || remoteUsers.some((u) => u.id === activeId)) {
             return remoteUsers;
           }
-          const preservedSelf = prev.find((u) => u.id === activeId);
+          const preservedSelf =
+            prev.find((u) => u.id === activeId) ?? authUserRef.current ?? meRef.current;
           return preservedSelf ? [...remoteUsers, preservedSelf] : remoteUsers;
         });
         setPerms(remote.adminPerms ?? DEFAULT_ADMIN_PERMS);
@@ -676,13 +686,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const syncToCloud = React.useCallback(async () => {
     if (!sessionUserId) return;
     try {
-      const token = (getClientSessionToken() ?? "").trim();
       const response = await fetch("/api/portal/state", {
         method: "POST",
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...getPortalAuthHeaders(),
         },
         body: JSON.stringify({
           state: {
@@ -731,9 +740,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             method: "GET",
             cache: "no-store",
             credentials: "include",
-            headers: {
-              ...(token ? { "x-sace-session": token } : {}),
-            },
+            headers: getPortalAuthHeaders(token),
           }),
           getPublicPortalBranding().catch(() => null),
         ]);
@@ -743,13 +750,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (meRes.status === 401) {
-          setClientSessionToken(null);
-          setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
-          clearPortalClientStorage();
+          // Only clear session state if no newer login succeeded while /api/auth/me was in-flight
+          if (!sessionUserIdRef.current) {
+            setClientSessionToken(null);
+            setAuthUserRecord(null);
+            authUserRef.current = null;
+            setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
+            clearPortalClientStorage();
+          }
           return;
         }
 
         if (!meRes.ok) {
+          // Transient 5xx error: preserve stored token instead of wiping session
           setDbConnected(false);
           return;
         }
@@ -765,6 +778,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         if (payload.ok && payload.user) {
           const authUser = payload.user;
+          setAuthUserRecord(authUser);
+          authUserRef.current = authUser;
           setUsers((prev) =>
             prev.some((u) => u.id === authUser.id)
               ? prev.map((u) => (u.id === authUser.id ? authUser : u))
@@ -802,13 +817,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
           sessionUserIdRef.current = authUser.id;
           setSessionUserId(authUser.id);
-          await loadScopedState();
-        } else {
+          await loadScopedState(token ?? undefined);
+        } else if (!sessionUserIdRef.current) {
           setClientSessionToken(null);
+          setAuthUserRecord(null);
+          authUserRef.current = null;
           setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
           clearPortalClientStorage();
         }
       } catch {
+        // Network failure: keep any cached session token rather than logging out
         setDbConnected(false);
       } finally {
         if (alive) setReady(true);
@@ -836,13 +854,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     if (!sessionUserId || typeof window === "undefined") return;
     const sendHeartbeat = () => {
-      const token = getClientSessionToken();
       void fetch("/api/auth/ping", {
         method: "POST",
         credentials: "include",
-        headers: {
-          ...(token ? { "x-sace-session": token } : {}),
-        },
+        headers: getPortalAuthHeaders(),
       }).catch(() => {
         /* ignore transient heartbeat error */
       });
@@ -1105,12 +1120,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
           toast.info(summaryMsg, { duration: 8000 });
           loadedFromServerRef.current = false;
+          const logoutHeaders = getPortalAuthHeaders();
           setClientSessionToken(null);
-          void fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {
+          setAuthUserRecord(null);
+          authUserRef.current = null;
+          void fetch("/api/auth/logout", {
+            method: "POST",
+            credentials: "include",
+            headers: logoutHeaders,
+          }).catch(() => {
             /* ignore */
           });
           clearPortalClientStorage(sessionUserId);
           setBootActivePunchIn(null);
+          sessionUserIdRef.current = null;
           setSessionUserId(null);
           setUsers([]);
           setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
@@ -1167,7 +1190,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({
             state: {
@@ -1226,7 +1249,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAccounts = React.useCallback(async () => {
     if (!sessionUserId) return;
-    const token = (getClientSessionToken() ?? "").trim();
     const [, , usersPayload] = await Promise.all([
       loadScopedState(),
       refreshPermissions(),
@@ -1234,19 +1256,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         method: "GET",
         cache: "no-store",
         credentials: "include",
-        headers: {
-          ...(token ? { "x-sace-session": token } : {}),
-        },
+        headers: getPortalAuthHeaders(),
       })
         .then((r) => (r.ok ? (r.json() as Promise<{ ok?: boolean; users?: User[] }>) : null))
         .catch(() => null),
     ]);
     if (usersPayload?.ok && Array.isArray(usersPayload.users) && usersPayload.users.length > 0) {
       const latestUsers = usersPayload.users;
-      setUsers(latestUsers);
+      const activeId = sessionUserIdRef.current;
+      const mergeWithPreservedSelf = (existingUsers: User[]) => {
+        if (!activeId || latestUsers.some((u) => u.id === activeId)) {
+          return latestUsers;
+        }
+        const preservedSelf =
+          existingUsers.find((u) => u.id === activeId) ?? authUserRef.current ?? meRef.current;
+        return preservedSelf ? [...latestUsers, preservedSelf] : latestUsers;
+      };
+      setUsers((prev) => mergeWithPreservedSelf(prev));
       setState((prev) => ({
         ...prev,
-        users: latestUsers,
+        users: mergeWithPreservedSelf(prev.users ?? []),
       }));
     }
   }, [sessionUserId, loadScopedState, refreshPermissions]);
@@ -1259,7 +1288,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         cache: "no-store",
         credentials: "include",
         headers: {
-          ...(token ? { "x-sace-session": token } : {}),
+          ...(token ? getPortalAuthHeaders(token) : {}),
         },
       });
       if (!response.ok) return null;
@@ -1293,7 +1322,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ task }),
         });
@@ -1352,7 +1381,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(input),
         });
@@ -1399,7 +1428,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           cache: "no-store",
           credentials: "include",
           headers: {
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
         });
         if (!response.ok) return null;
@@ -1435,7 +1464,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           cache: "no-store",
           credentials: "include",
           headers: {
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
         });
         if (!response.ok) return null;
@@ -1469,7 +1498,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           cache: "no-store",
           credentials: "include",
           headers: {
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
         });
         if (!response.ok) return null;
@@ -1507,7 +1536,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           cache: "no-store",
           credentials: "include",
           headers: {
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
         });
         if (!response.ok) return null;
@@ -1546,7 +1575,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ item }),
         });
@@ -1617,7 +1646,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ passcode, markChecked }),
         });
@@ -1685,7 +1714,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...(token ? getPortalAuthHeaders(token) : {}),
         },
         body: JSON.stringify({ id }),
       });
@@ -1724,7 +1753,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ lead }),
         });
@@ -1772,7 +1801,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...(token ? getPortalAuthHeaders(token) : {}),
         },
         body: JSON.stringify({ id }),
       });
@@ -1811,7 +1840,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ ticket }),
         });
@@ -1866,7 +1895,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "x-sace-session": token } : {}),
+          ...(token ? getPortalAuthHeaders(token) : {}),
         },
         body: JSON.stringify({ id }),
       });
@@ -2016,7 +2045,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [state.users, users]);
 
   const merged: AppState = { ...state, users: allUsers, adminPerms, sessionUserId };
-  const me = allUsers.find((u) => u.id === sessionUserId) ?? null;
+  const me =
+    allUsers.find((u) => u.id === sessionUserId) ??
+    (sessionUserId && authUserRecord?.id === sessionUserId ? authUserRecord : null);
   meRef.current = me;
 
   const activePunchIn = React.useMemo<ActivePunchIn | null>(() => {
@@ -2394,7 +2425,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(input),
         });
@@ -2474,6 +2505,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     },
     ready,
+    isAuthLoading: !ready,
+    isAuthenticated: Boolean(sessionUserId && me),
     dbConnected,
     syncToCloud,
     update,
@@ -2618,6 +2651,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ok?: boolean;
           user?: User;
           permissions?: ModulePermissionsMap;
+          token?: string;
           sessionToken?: string;
           pendingPreviousEod?: PendingPreviousEod | null;
           error?: string;
@@ -2627,6 +2661,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ok?: boolean;
             user?: User;
             permissions?: ModulePermissionsMap;
+            token?: string;
             sessionToken?: string;
             pendingPreviousEod?: PendingPreviousEod | null;
             error?: string;
@@ -2647,6 +2682,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         const authUser = res.user;
+        const resolvedToken = (res.token ?? res.sessionToken ?? "").trim() || null;
         if (typeof window !== "undefined") {
           try {
             window.sessionStorage.removeItem("sace_vision_dismissed");
@@ -2655,13 +2691,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             /* ignore */
           }
         }
-        // Persist signed session token for header auth fallback (iframe-safe) & seed user synchronously
-        setClientSessionToken(res.sessionToken ?? null);
+        // Persist signed session token for Bearer / x-sace-session fallback (iframe-safe) & seed user synchronously
+        setClientSessionToken(resolvedToken);
+        setAuthUserRecord(authUser);
+        authUserRef.current = authUser;
         setUsers((prev) =>
           prev.some((u) => u.id === authUser.id)
             ? prev.map((u) => (u.id === authUser.id ? authUser : u))
             : [...prev, authUser],
         );
+        setState((prev) => ({
+          ...prev,
+          sessionUserId: authUser.id,
+          users: prev.users.some((u) => u.id === authUser.id)
+            ? prev.users.map((u) => (u.id === authUser.id ? authUser : u))
+            : [...prev.users, authUser],
+        }));
         if (res.permissions) {
           setModulePermissions(resolveEffectivePermissions(authUser.role, res.permissions, null));
         } else {
@@ -2678,7 +2723,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSessionUserId(authUser.id);
         setReady(true);
 
-        await loadScopedState(res.sessionToken);
+        await loadScopedState(resolvedToken ?? undefined);
 
         return { ok: true };
       } catch {
@@ -2703,6 +2748,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ok?: boolean;
           user?: User;
           permissions?: ModulePermissionsMap;
+          token?: string;
           sessionToken?: string;
           error?: string;
         } | null = null;
@@ -2711,6 +2757,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ok?: boolean;
             user?: User;
             permissions?: ModulePermissionsMap;
+            token?: string;
             sessionToken?: string;
             error?: string;
           };
@@ -2729,12 +2776,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         const authUser = res.user;
-        setClientSessionToken(res.sessionToken ?? null);
+        const resolvedToken = (res.token ?? res.sessionToken ?? "").trim() || null;
+        setClientSessionToken(resolvedToken);
+        setAuthUserRecord(authUser);
+        authUserRef.current = authUser;
         setUsers((prev) =>
           prev.some((u) => u.id === authUser.id)
             ? prev.map((u) => (u.id === authUser.id ? authUser : u))
             : [...prev, authUser],
         );
+        setState((prev) => ({
+          ...prev,
+          sessionUserId: authUser.id,
+          users: prev.users.some((u) => u.id === authUser.id)
+            ? prev.users.map((u) => (u.id === authUser.id ? authUser : u))
+            : [...prev.users, authUser],
+        }));
         setModulePermissions(
           res.permissions
             ? resolveEffectivePermissions(authUser.role, res.permissions, null)
@@ -2744,7 +2801,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSessionUserId(authUser.id);
         setReady(true);
 
-        await loadScopedState(res.sessionToken);
+        await loadScopedState(resolvedToken ?? undefined);
         return { ok: true };
       } catch {
         return {
@@ -2762,9 +2819,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         /* ignore */
       }
       loadedFromServerRef.current = false;
+      const logoutHeaders = getPortalAuthHeaders();
       setClientSessionToken(null);
+      setAuthUserRecord(null);
+      authUserRef.current = null;
       try {
-        await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+        await fetch("/api/auth/logout", {
+          method: "POST",
+          credentials: "include",
+          headers: logoutHeaders,
+        });
       } catch {
         try {
           await logoutPortal();
@@ -2785,6 +2849,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setBootActivePunchIn(null);
       setBootPendingPreviousEod(null);
       setPreviousEodModalOpen(false);
+      sessionUserIdRef.current = null;
       setSessionUserId(null);
       setUsers([]);
       setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
@@ -2832,7 +2897,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({
             latitude: coords.latitude,
@@ -3017,7 +3082,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({
             clientDateKey: todayClientKey,
@@ -3113,7 +3178,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({
             ...config,
@@ -3157,7 +3222,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(config),
         });
@@ -3191,7 +3256,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(input),
         });
@@ -3236,7 +3301,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(input),
         });
@@ -3284,7 +3349,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           method: "DELETE",
           credentials: "include",
           headers: {
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
         });
         const res = (await response.json()) as { ok?: boolean; error?: string };
@@ -3547,7 +3612,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(input),
         });
@@ -3574,7 +3639,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ kind: "direct", targetUserId }),
         });
@@ -3601,7 +3666,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ kind: "group", ...input }),
         });
@@ -3629,7 +3694,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify({ kind: "announcement", ...input }),
         });
@@ -3659,7 +3724,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             credentials: "include",
             headers: {
               "Content-Type": "application/json",
-              ...(token ? { "x-sace-session": token } : {}),
+              ...(token ? getPortalAuthHeaders(token) : {}),
             },
             body: JSON.stringify({ userId }),
           },
@@ -3707,7 +3772,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...(token ? getPortalAuthHeaders(token) : {}),
           },
           body: JSON.stringify(input),
         });
@@ -3721,11 +3786,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     reset: () => {
       setClientSessionToken(null);
+      setAuthUserRecord(null);
+      authUserRef.current = null;
       clearPortalClientStorage(sessionUserId);
       loadedFromServerRef.current = false;
       setState(createEmptyState());
       setUsers([]);
       setModulePermissions({ ...DEFAULT_MEMBER_MODULE_PERMISSIONS });
+      sessionUserIdRef.current = null;
       setSessionUserId(null);
     },
   };

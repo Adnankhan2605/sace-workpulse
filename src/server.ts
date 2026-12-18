@@ -451,7 +451,10 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
   if (request.method !== "GET") {
     const originHeader = request.headers.get("origin");
     const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    const hasSessionHeader = Boolean(
+      request.headers.get("x-sace-session") ||
+      /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+    );
     if (originHeader && hostHeader && !hasSessionHeader) {
       try {
         if (new URL(originHeader).host !== hostHeader) {
@@ -870,7 +873,10 @@ async function handleUsersApi(request: Request): Promise<Response | null> {
   if (request.method !== "GET") {
     const originHeader = request.headers.get("origin");
     const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    const hasSessionHeader = Boolean(
+      request.headers.get("x-sace-session") ||
+      /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+    );
     if (originHeader && hostHeader && !hasSessionHeader) {
       try {
         if (new URL(originHeader).host !== hostHeader) {
@@ -992,7 +998,10 @@ async function handleProfileApi(request: Request): Promise<Response | null> {
 
   const originHeader = request.headers.get("origin");
   const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-  const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+  const hasSessionHeader = Boolean(
+    request.headers.get("x-sace-session") ||
+    /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+  );
   if (originHeader && hostHeader && !hasSessionHeader) {
     try {
       if (new URL(originHeader).host !== hostHeader) {
@@ -1268,7 +1277,10 @@ async function handleSmtpApi(request: Request): Promise<Response | null> {
   if (request.method !== "GET") {
     const originHeader = request.headers.get("origin");
     const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    const hasSessionHeader = Boolean(
+      request.headers.get("x-sace-session") ||
+      /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+    );
     if (originHeader && hostHeader && !hasSessionHeader) {
       try {
         if (new URL(originHeader).host !== hostHeader) {
@@ -1408,7 +1420,10 @@ async function handleOwnerApi(request: Request): Promise<Response | null> {
   if (request.method !== "GET") {
     const originHeader = request.headers.get("origin");
     const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    const hasSessionHeader = Boolean(
+      request.headers.get("x-sace-session") ||
+      /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+    );
     if (originHeader && hostHeader && !hasSessionHeader) {
       try {
         if (new URL(originHeader).host !== hostHeader) {
@@ -1545,7 +1560,10 @@ async function handlePermissionsApi(request: Request): Promise<Response | null> 
   if (request.method !== "GET") {
     const originHeader = request.headers.get("origin");
     const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    const hasSessionHeader = Boolean(
+      request.headers.get("x-sace-session") ||
+      /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+    );
     if (originHeader && hostHeader && !hasSessionHeader) {
       try {
         if (new URL(originHeader).host !== hostHeader) {
@@ -1643,7 +1661,10 @@ async function handleNotesApi(request: Request): Promise<Response | null> {
   if (request.method !== "GET") {
     const originHeader = request.headers.get("origin");
     const hostHeader = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-    const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+    const hasSessionHeader = Boolean(
+      request.headers.get("x-sace-session") ||
+      /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+    );
     if (originHeader && hostHeader && !hasSessionHeader) {
       try {
         if (new URL(originHeader).host !== hostHeader) {
@@ -1826,7 +1847,13 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       const permissions = await getEffectivePermissionsForUser(result.user.id, result.user.role);
 
       return json(
-        { ok: true, user: result.user, permissions, sessionToken: result.sessionToken },
+        {
+          ok: true,
+          user: result.user,
+          permissions,
+          token: result.sessionToken,
+          sessionToken: result.sessionToken,
+        },
         201,
         {
           "set-cookie": buildSessionSetCookieHeader(result.sessionToken, request),
@@ -1863,6 +1890,7 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
           ok: true,
           user: result.user,
           permissions,
+          token: result.sessionToken,
           sessionToken: result.sessionToken,
           activePunchIn: attendanceStatus.activePunchIn,
           todayRecord: attendanceStatus.todayRecord,
@@ -1979,7 +2007,10 @@ async function handleAuthApi(request: Request): Promise<Response | null> {
       const originHeader = request.headers.get("origin");
       const hostHeader =
         request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-      const hasSessionHeader = Boolean(request.headers.get("x-sace-session"));
+      const hasSessionHeader = Boolean(
+        request.headers.get("x-sace-session") ||
+        /^Bearer\s+\S+/i.test(request.headers.get("authorization") ?? ""),
+      );
       if (originHeader && hostHeader && !hasSessionHeader) {
         try {
           if (new URL(originHeader).host !== hostHeader) {

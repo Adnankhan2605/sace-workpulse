@@ -33,7 +33,7 @@ import {
   formatFileBytes,
   parseJsonResponseSafe,
 } from "@/lib/mom";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import type { MomDocument } from "@/lib/types";
 
 interface MomCreateDialogProps {
@@ -141,13 +141,12 @@ export function MomCreateDialog({
 
       try {
         const base64Data = await fileToBase64(file);
-        const token = getClientSessionToken();
         const res = await fetch("/api/mom/generate", {
           method: "POST",
           credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            ...(token ? { "x-sace-session": token } : {}),
+            ...getPortalAuthHeaders(),
           },
           body: JSON.stringify({
             base64Data,

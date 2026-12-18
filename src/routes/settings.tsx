@@ -26,7 +26,7 @@ import { AppShell, Initials, PageHeader, roleLabel } from "@/components/app-shel
 import { PortalBrandingSettings } from "@/components/portal-branding-settings";
 import { SmtpIntegrationSettings } from "@/components/smtp-integration-settings";
 import { WorkpulseManualDialog } from "@/components/workpulse-manual-dialog";
-import { getClientSessionToken } from "@/lib/portal-session-client";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import { downloadWorkpulseManualPdf } from "@/lib/workpulse-manual";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -137,13 +137,10 @@ function SettingsPage() {
   const refreshDbHealth = React.useCallback(async () => {
     setDbHealthLoading(true);
     try {
-      const token = getClientSessionToken();
       const res = await fetch("/api/db/health", {
         method: "GET",
         credentials: "include",
-        headers: {
-          ...(token ? { "x-sace-session": token } : {}),
-        },
+        headers: getPortalAuthHeaders(),
       });
       if (res.ok) {
         const data = (await res.json()) as {

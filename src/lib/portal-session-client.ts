@@ -51,16 +51,24 @@ export function setClientSessionToken(token: string | null): void {
   }
 }
 
+export function getPortalAuthHeaders(explicitToken?: string | null): Record<string, string> {
+  const token = (explicitToken ?? getClientSessionToken() ?? "").trim();
+  if (!token) return {};
+  return {
+    Authorization: `Bearer ${token}`,
+    "x-sace-session": token,
+  };
+}
+
 /**
- * Attaches the server-signed portal session token as a request header on
- * TanStack Start serverFn RPCs so authentication works reliably inside
- * cross-site preview iframes even when third-party cookies are blocked.
+ * Attaches the server-signed portal session token as Authorization Bearer and
+ * x-sace-session headers on TanStack Start serverFn RPCs so authentication works
+ * reliably inside cross-site preview iframes even when third-party cookies are blocked.
  */
 export const attachPortalSession = createMiddleware({ type: "function" }).client(
   async ({ next }) => {
-    const token = getClientSessionToken();
     return next({
-      headers: token ? { "x-sace-session": token } : {},
+      headers: getPortalAuthHeaders(),
     });
   },
 );

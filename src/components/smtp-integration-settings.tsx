@@ -61,6 +61,7 @@ async function smtpApiFetch<T>(path: string, init: RequestInit = {}): Promise<T>
     headers.set("content-type", "application/json");
   }
   if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
     headers.set("x-sace-session", token);
   }
 

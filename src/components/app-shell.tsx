@@ -892,6 +892,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     me,
     ready,
+    isAuthLoading,
+    isAuthenticated,
     can,
     canViewModule,
     canEditModule,
@@ -947,15 +949,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   React.useEffect(() => {
-    if (ready && me === null) navigate({ to: "/login", replace: true });
-  }, [ready, me, navigate]);
+    if (!isAuthLoading && ready && !isAuthenticated) {
+      void navigate({ to: "/login", replace: true });
+    }
+  }, [isAuthLoading, ready, isAuthenticated, navigate]);
 
-  if (!ready || !me) {
+  if (isAuthLoading || !ready || !isAuthenticated || !me) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background">
         <Loader2 className="h-6 w-6 animate-spin text-[#5B00A3]" />
         <p className="text-sm font-medium text-muted-foreground">
-          {!ready ? "Verifying session…" : "Redirecting to sign in…"}
+          {isAuthLoading || !ready ? "Verifying session…" : "Redirecting to sign in…"}
         </p>
       </div>
     );

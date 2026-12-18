@@ -41,15 +41,26 @@ declare global {
   var _workpulseSessionUserCache: Map<string, { atMs: number; user: User; role: Role }> | undefined;
 }
 
+function resolveConfiguredSessionSecret(): string | null {
+  const candidates = [process.env["AUTH_SESSION_SECRET"], process.env["JWT_SECRET"]];
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed && trimmed.length >= 32) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
 function getSessionSecret(): string {
-  const configured = process.env["AUTH_SESSION_SECRET"];
-  if (configured && configured.length >= 32) {
+  const configured = resolveConfiguredSessionSecret();
+  if (configured) {
     return configured;
   }
   if (!global._ephemeralSessionSecret) {
     if (process.env["NODE_ENV"] === "production") {
       console.warn(
-        "[SACE Auth] AUTH_SESSION_SECRET is not set (>= 32 chars). Using ephemeral in-memory secret.",
+        "[SACE Auth] AUTH_SESSION_SECRET / JWT_SECRET is not set (>= 32 chars). Using ephemeral in-memory secret.",
       );
     }
     global._ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
@@ -58,8 +69,8 @@ function getSessionSecret(): string {
 }
 
 export async function ensureSessionSecretLoaded(): Promise<string> {
-  const configured = process.env["AUTH_SESSION_SECRET"];
-  if (configured && configured.length >= 32) {
+  const configured = resolveConfiguredSessionSecret();
+  if (configured) {
     return configured;
   }
   if (global._ephemeralSessionSecret) {
@@ -194,14 +205,19 @@ export function verifySignedToken(token: string): string | null {
 }
 
 function isHttpsFromRequest(req?: Request | null): boolean {
-  const proto = req?.headers?.get("x-forwarded-proto") ?? "";
-  const forwarded = req?.headers?.get("forwarded") ?? "";
-  const origin = req?.headers?.get("origin") ?? "";
-  const referer = req?.headers?.get("referer") ?? "";
+  const proto = (req?.headers?.get("x-forwarded-proto") ?? "").toLowerCase();
+  const forwarded = (req?.headers?.get("forwarded") ?? "").toLowerCase();
+  const ssl = (req?.headers?.get("x-forwarded-ssl") ?? "").toLowerCase();
+  const cfVisitor = (req?.headers?.get("cf-visitor") ?? "").toLowerCase();
+  const origin = (req?.headers?.get("origin") ?? "").toLowerCase();
+  const referer = (req?.headers?.get("referer") ?? "").toLowerCase();
+  const urlLower = (req?.url ?? "").toLowerCase();
   return Boolean(
     proto.includes("https") ||
-    forwarded.toLowerCase().includes("proto=https") ||
-    req?.url?.startsWith("https://") ||
+    forwarded.includes("proto=https") ||
+    ssl === "on" ||
+    cfVisitor.includes("https") ||
+    urlLower.startsWith("https://") ||
     origin.startsWith("https://") ||
     referer.startsWith("https://"),
   );
@@ -1796,6 +1812,9 @@ export async function resolveAuthenticatedUserFromRequest(req?: Request | null):
   user: User;
 } | null> {
   const sessionHeader = req?.headers?.get("x-sace-session")?.trim() ?? "";
+  const authHeaderRaw = req?.headers?.get("authorization")?.trim() ?? "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeaderRaw);
+  const bearerToken = bearerMatch?.[1]?.trim() ?? "";
   let streamQueryToken = "";
   if (req?.url) {
     try {
@@ -1813,7 +1832,11 @@ export async function resolveAuthenticatedUserFromRequest(req?: Request | null):
     for (const part of cookieHeader.split(";")) {
       const idx = part.indexOf("=");
       if (idx > 0 && part.slice(0, idx).trim() === SESSION_COOKIE_NAME) {
-        cookieToken = decodeURIComponent(part.slice(idx + 1).trim());
+        try {
+          cookieToken = decodeURIComponent(part.slice(idx + 1).trim());
+        } catch {
+          cookieToken = part.slice(idx + 1).trim();
+        }
         break;
       }
     }
@@ -1830,10 +1853,12 @@ export async function resolveAuthenticatedUserFromRequest(req?: Request | null):
     return null;
   }
 
-  // 1. Check x-sace-session signed header, signed HttpOnly portal session cookie, or SSE stream token.
+  // 1. Check Authorization Bearer signed token, x-sace-session signed header, signed HttpOnly portal session cookie, or SSE stream token.
   // Iterate through all distinct non-empty candidates so a stale cookie never blocks a valid header token.
   const candidateTokens = Array.from(
-    new Set([sessionHeader, cookieToken, startCookie, streamQueryToken].filter(Boolean)),
+    new Set(
+      [bearerToken, sessionHeader, cookieToken, startCookie, streamQueryToken].filter(Boolean),
+    ),
   );
   if (candidateTokens.length > 0) {
     await ensureSessionSecretLoaded();

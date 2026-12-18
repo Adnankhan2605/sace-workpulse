@@ -17,17 +17,17 @@ export const Route = createFileRoute("/")({
 });
 
 function RootRedirect() {
-  const { me, ready } = useApp();
+  const { isAuthenticated, isAuthLoading, ready } = useApp();
   const navigate = useNavigate();
 
   React.useEffect(() => {
-    if (!ready) return;
-    if (me) {
+    if (isAuthLoading || !ready) return;
+    if (isAuthenticated) {
       void navigate({ to: "/dashboard", replace: true });
     } else {
       void navigate({ to: "/login", replace: true });
     }
-  }, [ready, me, navigate]);
+  }, [isAuthLoading, ready, isAuthenticated, navigate]);
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background">

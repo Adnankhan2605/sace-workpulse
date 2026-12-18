@@ -9,6 +9,7 @@ import {
   type PortalNote,
 } from "@/lib/notes-client";
 import { initGlobalAudioUnlock, playReminderSound } from "@/lib/reminder-sound";
+import { getPortalAuthHeaders } from "@/lib/portal-session-client";
 import { useApp } from "@/lib/store";
 
 /**
@@ -46,6 +47,7 @@ export function ReminderWatcher() {
         method: "POST",
         credentials: "include",
         cache: "no-store",
+        headers: getPortalAuthHeaders(),
       });
     } catch {
       // ignore transient meeting reminder sweep errors

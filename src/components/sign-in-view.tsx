@@ -9,7 +9,7 @@ import { SaceLogo } from "@/components/sace-logo";
 import { Loader2, Lock, ShieldCheck, User } from "lucide-react";
 
 export function SignInView() {
-  const { login, setupInitialAdmin, me, ready, branding } = useApp();
+  const { login, setupInitialAdmin, isAuthenticated, isAuthLoading, ready, branding } = useApp();
   const navigate = useNavigate();
   const [identifier, setIdentifier] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -25,10 +25,10 @@ export function SignInView() {
   const [busy, setBusy] = React.useState(false);
 
   React.useEffect(() => {
-    if (ready && me) {
+    if (!isAuthLoading && ready && isAuthenticated && !busy) {
       void navigate({ to: "/dashboard", replace: true });
     }
-  }, [ready, me, navigate]);
+  }, [isAuthLoading, ready, isAuthenticated, busy, navigate]);
 
   React.useEffect(() => {
     let active = true;
@@ -101,12 +101,12 @@ export function SignInView() {
     }
   };
 
-  if (!ready || me) {
+  if (isAuthLoading || !ready || isAuthenticated) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background">
         <Loader2 className="h-6 w-6 animate-spin text-[#5B00A3]" />
         <p className="text-sm font-medium text-muted-foreground">
-          {!ready ? "Verifying session…" : "Redirecting to Workpulse…"}
+          {isAuthLoading || !ready ? "Verifying session…" : "Redirecting to Workpulse…"}
         </p>
       </div>
     );
