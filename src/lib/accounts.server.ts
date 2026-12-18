@@ -56,12 +56,38 @@ async function syncUsersToPortalState(): Promise<void> {
 }
 
 export async function listUsersRecord(caller: CallerContext): Promise<User[]> {
-  const { loadAuthoritativeUsersFromPostgres } = await import("./auth.server.ts");
-  const publicUsers = stripCredentialsFromUsers(await loadAuthoritativeUsersFromPostgres());
+  const [
+    { loadAuthoritativeUsersFromPostgres },
+    { computeLivePresenceByUserId, loadAuthoritativeAttendanceFromPostgres },
+  ] = await Promise.all([import("./auth.server.ts"), import("./portal-state.server.ts")]);
+
+  const [publicUsers, allAttendance, stateRows] = await Promise.all([
+    loadAuthoritativeUsersFromPostgres().then(stripCredentialsFromUsers),
+    loadAuthoritativeAttendanceFromPostgres().catch(() => []),
+    db
+      .select({ data: schema.portalState.data })
+      .from(schema.portalState)
+      .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+      .limit(1)
+      .catch(() => []),
+  ]);
+
+  const rawState = stateRows[0]?.data as Partial<AppState> | undefined;
+  const livePresenceByUserId = computeLivePresenceByUserId(
+    publicUsers,
+    allAttendance,
+    rawState?.userPresence,
+  );
+
+  const withPresence = publicUsers.map((u) => ({
+    ...u,
+    livePresence: livePresenceByUserId[u.id],
+  }));
+
   if (caller.role === "super_admin" || caller.role === "admin") {
-    return publicUsers;
+    return withPresence;
   }
-  return publicUsers.map((u) => {
+  return withPresence.map((u) => {
     if (u.id === caller.userId) return u;
     return {
       ...u,

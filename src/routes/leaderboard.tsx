@@ -74,6 +74,17 @@ const AWARD_TYPES = [
   "Innovation Award",
 ];
 
+function sortLeaderboardEntries(entries: LeaderboardEntry[]): LeaderboardEntry[] {
+  return [...entries].sort((a, b) => {
+    if (b.tasksDone !== a.tasksDone) return b.tasksDone - a.tasksDone;
+    if (b.daysPresent !== a.daysPresent) return b.daysPresent - a.daysPresent;
+    const hoursDiff = (b.totalActiveHours ?? 0) - (a.totalActiveHours ?? 0);
+    if (Math.abs(hoursDiff) > 0.001) return hoursDiff;
+    if (b.score !== a.score) return b.score - a.score;
+    return a.fullName.localeCompare(b.fullName);
+  });
+}
+
 function LeaderboardPage() {
   const { state, can, canEditModule } = useApp();
   const canNominate = can("manage_recognition") && canEditModule("dashboard");
@@ -97,10 +108,16 @@ function LeaderboardPage() {
       const res = (await response.json().catch(() => null)) as {
         ok?: boolean;
         leaderboard?: LeaderboardEntry[];
+        entries?: LeaderboardEntry[];
         awards?: RecognitionAward[];
       } | null;
-      if (res?.ok && Array.isArray(res.leaderboard)) {
-        setServerEntries(res.leaderboard);
+      const nextEntries = Array.isArray(res?.leaderboard)
+        ? res.leaderboard
+        : Array.isArray(res?.entries)
+          ? res.entries
+          : null;
+      if (res?.ok && nextEntries) {
+        setServerEntries(nextEntries);
         if (Array.isArray(res.awards)) {
           setServerAwards(res.awards);
         }
@@ -129,14 +146,24 @@ function LeaderboardPage() {
   }, [fetchLeaderboard]);
 
   const fallbackEntries = React.useMemo<LeaderboardEntry[]>(() => {
-    return state.users
+    const list = state.users
       .filter((u) => u.active && u.id !== "u-superadmin" && u.email !== "superadmin@sace.com")
       .map((u) => {
         const userTasks = state.tasks.filter((t) => t.assigneeId === u.id);
         const tasksDone = userTasks.filter((t) => isTaskCompletedStatus(t.status)).length;
+        const waitingApprovalCount = userTasks.filter((t) =>
+          isTaskWaitingForApprovalStatus(t.status),
+        ).length;
         const distinctPresentDates = new Set<string>();
+        let totalActiveHours = 0;
         for (const a of state.attendance) {
           if (a.userId !== u.id || !a.date) continue;
+          const isNonWorking =
+            a.status === "absent" ||
+            a.status === "week_off" ||
+            a.status === "casual_leave" ||
+            a.status === "sick_leave" ||
+            a.status === "holiday";
           const isPresentDay =
             Boolean(a.punchIn) ||
             (typeof a.hours === "number" && a.hours > 0) ||
@@ -144,6 +171,9 @@ function LeaderboardPage() {
             a.status === "late";
           if (isPresentDay) {
             distinctPresentDates.add(a.date);
+          }
+          if (!isNonWorking && typeof a.hours === "number" && a.hours > 0) {
+            totalActiveHours += a.hours;
           }
         }
         const daysPresent = distinctPresentDates.size;
@@ -163,55 +193,55 @@ function LeaderboardPage() {
           daysPresent,
           tasksDone,
           totalTasks: userTasks.length,
+          waitingApprovalCount,
+          totalActiveHours: Math.round(totalActiveHours * 100) / 100,
           awardsCount,
           score,
         };
-      })
-      .sort(
-        (a, b) =>
-          b.score - a.score ||
-          b.tasksDone - a.tasksDone ||
-          b.daysPresent - a.daysPresent ||
-          a.fullName.localeCompare(b.fullName),
-      );
+      });
+    return sortLeaderboardEntries(list);
   }, [state.users, state.tasks, state.attendance, state.awards]);
 
   const rows = React.useMemo<LeaderboardEntry[]>(() => {
-    if (!serverEntries || serverEntries.length === 0) {
+    const authoritativeEntries =
+      serverEntries && serverEntries.length > 0
+        ? serverEntries
+        : Array.isArray(state.leaderboard) && state.leaderboard.length > 0
+          ? state.leaderboard
+          : null;
+
+    if (!authoritativeEntries || authoritativeEntries.length === 0) {
       return fallbackEntries;
     }
+
     const mergedById = new Map<string, LeaderboardEntry>();
-    for (const entry of serverEntries) {
-      mergedById.set(entry.userId, entry);
+    for (const entry of authoritativeEntries) {
+      const latestUser = state.users.find((u) => u.id === entry.userId);
+      mergedById.set(
+        entry.userId,
+        latestUser
+          ? {
+              ...entry,
+              fullName: latestUser.fullName,
+              designation: latestUser.designation,
+              department: latestUser.department,
+              avatarColor: latestUser.avatarColor,
+              avatarUrl: latestUser.avatarUrl,
+              departmentHeadId: latestUser.departmentHeadId ?? entry.departmentHeadId ?? null,
+              isDepartmentHead: Boolean(latestUser.isDepartmentHead ?? entry.isDepartmentHead),
+            }
+          : entry,
+      );
     }
+
     for (const fb of fallbackEntries) {
-      const existing = mergedById.get(fb.userId);
-      if (!existing) {
+      if (!mergedById.has(fb.userId)) {
         mergedById.set(fb.userId, fb);
-      } else {
-        const latestUser = state.users.find((u) => u.id === fb.userId);
-        if (latestUser) {
-          mergedById.set(fb.userId, {
-            ...existing,
-            fullName: latestUser.fullName,
-            designation: latestUser.designation,
-            department: latestUser.department,
-            avatarColor: latestUser.avatarColor,
-            avatarUrl: latestUser.avatarUrl,
-            departmentHeadId: latestUser.departmentHeadId ?? existing.departmentHeadId ?? null,
-            isDepartmentHead: Boolean(latestUser.isDepartmentHead ?? existing.isDepartmentHead),
-          });
-        }
       }
     }
-    return Array.from(mergedById.values()).sort(
-      (a, b) =>
-        b.score - a.score ||
-        b.tasksDone - a.tasksDone ||
-        b.daysPresent - a.daysPresent ||
-        a.fullName.localeCompare(b.fullName),
-    );
-  }, [serverEntries, fallbackEntries, state.users]);
+
+    return sortLeaderboardEntries(Array.from(mergedById.values()));
+  }, [serverEntries, state.leaderboard, fallbackEntries, state.users]);
 
   const waitingApprovalByUserId = React.useMemo(() => {
     const map = new Map<string, number>();
@@ -352,11 +382,15 @@ function LeaderboardPage() {
                             / {r.totalTasks}
                           </span>
                         </span>
-                        {(waitingApprovalByUserId.get(r.userId) ?? 0) > 0 && (
-                          <span className="inline-flex items-center rounded-lg border border-purple-500/25 bg-purple-500/10 px-2 py-0.5 text-[11px] font-medium text-purple-700 dark:text-purple-300 tabular-nums">
-                            {waitingApprovalByUserId.get(r.userId)} Waiting for Approval
-                          </span>
-                        )}
+                        {(() => {
+                          const waitingCount =
+                            r.waitingApprovalCount ?? waitingApprovalByUserId.get(r.userId) ?? 0;
+                          return waitingCount > 0 ? (
+                            <span className="inline-flex items-center rounded-lg border border-purple-500/25 bg-purple-500/10 px-2 py-0.5 text-[11px] font-medium text-purple-700 dark:text-purple-300 tabular-nums">
+                              {waitingCount} Waiting for Approval
+                            </span>
+                          ) : null;
+                        })()}
                       </div>
                     </td>
                     <td className="px-5 py-3 tabular-nums">{r.awardsCount}</td>

@@ -50,6 +50,16 @@ export interface User {
   isDepartmentHead?: boolean;
   lastLoginAt?: string | null;
   lastActiveAt?: string | null;
+  livePresence?: UserLivePresenceSummary;
+}
+
+export interface UserLivePresenceSummary {
+  isActive: boolean;
+  isPunchedIn: boolean;
+  hasRecentHeartbeat: boolean;
+  statusLabel: string;
+  hasCustomStatus: boolean;
+  lastActiveAt: string | null;
 }
 
 export interface LeaderboardEntry {
@@ -66,6 +76,8 @@ export interface LeaderboardEntry {
   daysPresent: number;
   tasksDone: number;
   totalTasks: number;
+  waitingApprovalCount?: number;
+  totalActiveHours?: number;
   awardsCount: number;
   score: number;
 }
@@ -667,6 +679,8 @@ export interface AppState {
   companySettings?: CompanySettingsConfig;
   branding?: PortalBrandingConfig;
   userPresence?: Record<string, UserPresence>;
+  livePresenceByUserId?: Record<string, UserLivePresenceSummary>;
+  leaderboard?: LeaderboardEntry[];
   battalions?: Battalion[];
   momDocuments?: MomDocument[];
   momBrandAssets?: MomBrandAsset[];

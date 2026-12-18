@@ -18,6 +18,7 @@ import {
 } from "./geofence.ts";
 import { getUserReportingAdminIds, isMonitorOnlyForViewer } from "./reporting.ts";
 import { getTodaysAssignedTasks, getTodaysCompletedTasks } from "./eod-helpers.ts";
+import { isPresenceExpired } from "./battalion.ts";
 import {
   toSafeDate,
   toSafeDateKey,
@@ -26,37 +27,41 @@ import {
   toSafeIsoStringOrNow,
 } from "./date-utils.ts";
 import type { ModulePermissionsMap } from "./permissions.ts";
-import type {
-  AppNotification,
-  AppState,
-  AttendanceRecord,
-  AttendanceStatus,
-  AuditLog,
-  CompanyHoliday,
-  CompanySettingsConfig,
-  Conversation,
-  EodReport,
-  GeofenceStatus,
-  LeadDataset,
-  LeaderboardEntry,
-  LeaveRequest,
-  Message,
-  MonthlyReview,
-  OfficeGeofenceConfig,
-  PendingPreviousEod,
-  Perm,
-  PortalBrandingConfig,
-  RecognitionAward,
-  Task,
-  TaskProof,
-  TaskProofStatus,
-  Ticket,
-  TicketCategory,
-  TicketStatus,
-  User,
-  VaultCategory,
-  VaultItem,
-  VaultVisibility,
+import {
+  isTaskCompletedStatus,
+  isTaskWaitingForApprovalStatus,
+  type AppNotification,
+  type AppState,
+  type AttendanceRecord,
+  type AttendanceStatus,
+  type AuditLog,
+  type CompanyHoliday,
+  type CompanySettingsConfig,
+  type Conversation,
+  type EodReport,
+  type GeofenceStatus,
+  type LeadDataset,
+  type LeaderboardEntry,
+  type LeaveRequest,
+  type Message,
+  type MonthlyReview,
+  type OfficeGeofenceConfig,
+  type PendingPreviousEod,
+  type Perm,
+  type PortalBrandingConfig,
+  type RecognitionAward,
+  type Task,
+  type TaskProof,
+  type TaskProofStatus,
+  type Ticket,
+  type TicketCategory,
+  type TicketStatus,
+  type User,
+  type UserLivePresenceSummary,
+  type UserPresence,
+  type VaultCategory,
+  type VaultItem,
+  type VaultVisibility,
 } from "./types.ts";
 
 export const PORTAL_STATE_ID = "current_state";
@@ -2178,12 +2183,176 @@ export const PortalBrandingSchema = z.object({
   fontFamily: z.enum(BRAND_FONT_OPTIONS),
 });
 
-function scopeStateForCaller(
+const LIVE_HEARTBEAT_WINDOW_MS = 5 * 60 * 1000;
+
+function isHiddenSystemAccount(u: Pick<User, "id" | "email" | "username">): boolean {
+  const email = (u.email || "").trim().toLowerCase();
+  const username = (u.username || "").trim().toLowerCase();
+  return (
+    u.id === "u-superadmin" || email === "superadmin@sace.com" || username === "superadmin@sace.com"
+  );
+}
+
+function hasOpenAttendancePunch(a: AttendanceRecord): boolean {
+  const punchInVal = a.punchIn ?? a.punch_in_time ?? a.punch_in_at ?? null;
+  const punchOutVal = a.punchOut ?? a.punch_out_time ?? a.punch_out_at ?? a.autoLogoutAt ?? null;
+  return Boolean(punchInVal) && !punchOutVal;
+}
+
+function hasCompletedAttendancePunch(a: AttendanceRecord): boolean {
+  const punchOutVal = a.punchOut ?? a.punch_out_time ?? a.punch_out_at ?? a.autoLogoutAt ?? null;
+  return Boolean(punchOutVal);
+}
+
+export function computeLivePresenceByUserId(
+  allUsers: User[],
+  allAttendance: AttendanceRecord[],
+  userPresenceMap?: Record<string, UserPresence>,
+  nowMs = Date.now(),
+): Record<string, UserLivePresenceSummary> {
+  const todayIstKey = formatDateKeyInZone(new Date(nowMs), "Asia/Kolkata");
+  const result: Record<string, UserLivePresenceSummary> = {};
+
+  for (const u of allUsers) {
+    const todayRecords = allAttendance.filter((a) => a.userId === u.id && a.date === todayIstKey);
+    const isPunchedIn = todayRecords.some(hasOpenAttendancePunch);
+    const hasPunchedOutToday = !isPunchedIn && todayRecords.some(hasCompletedAttendancePunch);
+
+    const lastActiveAt = toSafeIsoString(u.lastActiveAt);
+    const lastActiveMs = lastActiveAt ? Date.parse(lastActiveAt) : Number.NaN;
+    const hasRecentHeartbeat =
+      Number.isFinite(lastActiveMs) &&
+      lastActiveMs <= nowMs + 60_000 &&
+      nowMs - lastActiveMs <= LIVE_HEARTBEAT_WINDOW_MS;
+
+    // A user is Active if they currently have an open shift today OR an active session heartbeat
+    // within the last 5 minutes (unless they have already punched out today without punching back in).
+    const isActive = isPunchedIn || (!hasPunchedOutToday && hasRecentHeartbeat);
+
+    const customPresence = userPresenceMap?.[u.id];
+    const hasUnexpiredPresence = Boolean(
+      customPresence?.status && !isPresenceExpired(customPresence, nowMs),
+    );
+    const customLabel =
+      hasUnexpiredPresence && customPresence ? String(customPresence.status).trim() : "";
+    const isNonDefaultCustomStatus = Boolean(
+      customLabel && (customPresence?.isCustomStatus || customLabel !== "On Desk"),
+    );
+
+    const hasCustomStatus = isActive && isNonDefaultCustomStatus;
+    const statusLabel = isActive ? (hasCustomStatus ? customLabel : "Active") : "Off Duty";
+
+    result[u.id] = {
+      isActive,
+      isPunchedIn,
+      hasRecentHeartbeat,
+      statusLabel,
+      hasCustomStatus,
+      lastActiveAt,
+    };
+  }
+
+  return result;
+}
+
+export function computeCompanyLeaderboardData(input: {
+  allUsers: User[];
+  allTasks: Task[];
+  allAttendance: AttendanceRecord[];
+  allAwards: RecognitionAward[];
+  nowMs?: number;
+}): LeaderboardEntry[] {
+  const nowMs = input.nowMs ?? Date.now();
+  const activeUsers = input.allUsers.filter((u) => u.active && !isHiddenSystemAccount(u));
+
+  const entries: LeaderboardEntry[] = activeUsers.map((u) => {
+    const presentDateSet = new Set<string>();
+    let totalActiveHours = 0;
+
+    for (const a of input.allAttendance) {
+      if (a.userId !== u.id || !a.date) continue;
+      const isNonWorking =
+        a.status === "absent" ||
+        a.status === "week_off" ||
+        a.status === "casual_leave" ||
+        a.status === "sick_leave" ||
+        a.status === "holiday";
+      const punchInVal = a.punchIn ?? a.punch_in_time ?? a.punch_in_at ?? null;
+      const punchOutVal =
+        a.punchOut ?? a.punch_out_time ?? a.punch_out_at ?? a.autoLogoutAt ?? null;
+      const recordedHours = Number(a.hours);
+      const hasPunchedIn =
+        Boolean(punchInVal) ||
+        a.status === "present" ||
+        a.status === "late" ||
+        (!isNonWorking && Number.isFinite(recordedHours) && recordedHours > 0);
+      if (hasPunchedIn) {
+        presentDateSet.add(a.date);
+      }
+
+      if (!isNonWorking) {
+        if (Number.isFinite(recordedHours) && recordedHours > 0) {
+          totalActiveHours += recordedHours;
+        } else if (punchInVal && !punchOutVal) {
+          const punchInMs = Date.parse(String(punchInVal));
+          if (Number.isFinite(punchInMs) && nowMs > punchInMs) {
+            totalActiveHours += Math.min(16, Math.max(0, (nowMs - punchInMs) / (1000 * 60 * 60)));
+          }
+        }
+      }
+    }
+
+    const userTasks = input.allTasks.filter((t) => t.assigneeId === u.id);
+    const tasksDone = userTasks.filter((t) => isTaskCompletedStatus(t.status)).length;
+    const waitingApprovalCount = userTasks.filter((t) =>
+      isTaskWaitingForApprovalStatus(t.status),
+    ).length;
+    const totalTasks = userTasks.length;
+    const daysPresent = presentDateSet.size;
+    const awardsCount = input.allAwards.filter((aw) => aw.userId === u.id).length;
+    const score = tasksDone * 10 + daysPresent * 3 + awardsCount * 15;
+
+    return {
+      userId: u.id,
+      fullName: u.fullName,
+      username: u.username,
+      designation: u.designation,
+      department: u.department || "General",
+      role: u.role,
+      avatarColor: u.avatarColor,
+      avatarUrl: u.avatarUrl ?? null,
+      departmentHeadId: u.departmentHeadId ?? null,
+      isDepartmentHead: Boolean(u.isDepartmentHead),
+      daysPresent,
+      tasksDone,
+      totalTasks,
+      waitingApprovalCount,
+      totalActiveHours: Math.round(totalActiveHours * 100) / 100,
+      awardsCount,
+      score,
+    };
+  });
+
+  entries.sort((a, b) => {
+    if (b.tasksDone !== a.tasksDone) return b.tasksDone - a.tasksDone;
+    if (b.daysPresent !== a.daysPresent) return b.daysPresent - a.daysPresent;
+    const hoursDiff = (b.totalActiveHours ?? 0) - (a.totalActiveHours ?? 0);
+    if (Math.abs(hoursDiff) > 0.001) return hoursDiff;
+    if (b.score !== a.score) return b.score - a.score;
+    return a.fullName.localeCompare(b.fullName);
+  });
+
+  return entries;
+}
+
+export function scopeStateForCaller(
   fullState: AppState,
   allUsers: User[],
   callerId: string,
   callerRole: User["role"],
   perms?: ModulePermissionsMap,
+  livePresenceByUserId?: Record<string, UserLivePresenceSummary>,
+  companyLeaderboard?: LeaderboardEntry[],
 ): AppState {
   const isSuperAdmin = callerRole === "super_admin";
   const isAdmin = callerRole === "admin";
@@ -2193,6 +2362,18 @@ function scopeStateForCaller(
   if (isSuperAdmin || isAdmin) {
     for (const u of allUsers) teamIds.add(u.id);
   }
+
+  const resolvedLivePresence =
+    livePresenceByUserId ??
+    computeLivePresenceByUserId(allUsers, fullState.attendance ?? [], fullState.userPresence);
+  const resolvedLeaderboard =
+    companyLeaderboard ??
+    computeCompanyLeaderboardData({
+      allUsers,
+      allTasks: fullState.tasks ?? [],
+      allAttendance: fullState.attendance ?? [],
+      allAwards: fullState.awards ?? [],
+    });
 
   const scopedUsers: User[] = allUsers.map((u) => ({
     id: u.id,
@@ -2224,6 +2405,7 @@ function scopeStateForCaller(
     isDepartmentHead: Boolean(u.isDepartmentHead),
     lastLoginAt: u.lastLoginAt ?? null,
     lastActiveAt: u.lastActiveAt ?? null,
+    livePresence: resolvedLivePresence[u.id],
   }));
 
   const visibleConvs = (fullState.conversations ?? []).filter(
@@ -2257,6 +2439,8 @@ function scopeStateForCaller(
 
   const rawResult: AppState = {
     users: scopedUsers,
+    livePresenceByUserId: resolvedLivePresence,
+    leaderboard: resolvedLeaderboard,
     attendance: isPrivileged
       ? (fullState.attendance ?? [])
       : (fullState.attendance ?? []).filter((a) => teamIds.has(a.userId)),
@@ -2320,7 +2504,10 @@ function scopeStateForCaller(
     }
     if (!perms.vault?.view) rawResult.vaultItems = [];
     if (!perms.audit?.view) rawResult.audit = [];
-    if (!perms.dashboard?.view) rawResult.leads = [];
+    if (!perms.dashboard?.view) {
+      rawResult.leads = [];
+      rawResult.leaderboard = [];
+    }
   }
 
   return rawResult;
@@ -2439,12 +2626,26 @@ export async function loadScopedPortalStateForAuth(context: {
       : {}),
   };
 
+  const livePresenceByUserId = computeLivePresenceByUserId(
+    publicUsers,
+    reconciled.records,
+    mergedRawState.userPresence,
+  );
+  const companyLeaderboard = computeCompanyLeaderboardData({
+    allUsers: publicUsers,
+    allTasks: authoritativeTasks,
+    allAttendance: reconciled.records,
+    allAwards: authoritativeAwards,
+  });
+
   const scopedData = scopeStateForCaller(
     mergedRawState,
     publicUsers,
     context.userId,
     context.role,
     perms,
+    livePresenceByUserId,
+    companyLeaderboard,
   );
 
   return {
@@ -6719,13 +6920,66 @@ export async function deleteTicketForAuth(
   return { ok: true as const, success: true as const, deletedId: cleanId };
 }
 
-export async function getLeaderboardForAuth(_context: { userId: string; role: User["role"] }) {
+export async function getMessagesDirectoryUsersForAuth(context: {
+  userId: string;
+  role: User["role"];
+}) {
   const { eq } = await import("drizzle-orm");
   const { db } = await import("../db/index.ts");
   const schema = await import("../db/schema.ts");
   const { initializeDatabaseOnStartup, loadAuthoritativeUsersFromPostgres } =
     await import("./auth.server.ts");
+  const { assertModuleAccess } = await import("./permissions.server.ts");
 
+  await assertModuleAccess(context.userId, context.role, "messages_tickets", "view");
+  await initializeDatabaseOnStartup();
+
+  const stateRows = await db
+    .select({ data: schema.portalState.data })
+    .from(schema.portalState)
+    .where(eq(schema.portalState.id, PORTAL_STATE_ID))
+    .limit(1);
+
+  const rawState = stateRows[0]?.data as Partial<AppState> | undefined;
+  const [allUsers, allAttendance] = await Promise.all([
+    loadAuthoritativeUsersFromPostgres(rawState?.users),
+    loadAuthoritativeAttendanceFromPostgres(rawState?.attendance),
+  ]);
+
+  const livePresenceByUserId = computeLivePresenceByUserId(
+    allUsers,
+    allAttendance,
+    rawState?.userPresence,
+  );
+  const isPrivileged = context.role === "super_admin" || context.role === "admin";
+
+  const users: User[] = allUsers
+    .filter((u) => u.active && !isHiddenSystemAccount(u))
+    .map((u) => ({
+      ...u,
+      casualBalance: isPrivileged || u.id === context.userId ? u.casualBalance : 0,
+      sickBalance: isPrivileged || u.id === context.userId ? u.sickBalance : 0,
+      livePresence: livePresenceByUserId[u.id],
+    }))
+    .sort((a, b) => a.fullName.localeCompare(b.fullName));
+
+  return {
+    ok: true as const,
+    success: true as const,
+    users,
+    livePresenceByUserId,
+  };
+}
+
+export async function getLeaderboardForAuth(context: { userId: string; role: User["role"] }) {
+  const { eq } = await import("drizzle-orm");
+  const { db } = await import("../db/index.ts");
+  const schema = await import("../db/schema.ts");
+  const { initializeDatabaseOnStartup, loadAuthoritativeUsersFromPostgres } =
+    await import("./auth.server.ts");
+  const { assertModuleAccess } = await import("./permissions.server.ts");
+
+  await assertModuleAccess(context.userId, context.role, "dashboard", "view");
   await initializeDatabaseOnStartup();
 
   const stateRows = await db
@@ -6743,80 +6997,17 @@ export async function getLeaderboardForAuth(_context: { userId: string; role: Us
     loadAuthoritativeAwardsFromPostgres(rawState?.awards),
   ]);
 
-  // Every active company account (excluding hidden system account superadmin@sace.com)
-  // is visible to all roles (member, admin, super_admin) on the unified Leaderboard.
-  const activeUsers = allUsers.filter((u) => {
-    if (!u.active) return false;
-    const email = (u.email || "").trim().toLowerCase();
-    const username = (u.username || "").trim().toLowerCase();
-    if (
-      u.id === "u-superadmin" ||
-      email === "superadmin@sace.com" ||
-      username === "superadmin@sace.com"
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  const entries: LeaderboardEntry[] = activeUsers.map((u) => {
-    const presentDateSet = new Set<string>();
-    for (const a of allAttendance) {
-      if (a.userId !== u.id || !a.date) continue;
-      const isNonWorking =
-        a.status === "absent" ||
-        a.status === "week_off" ||
-        a.status === "casual_leave" ||
-        a.status === "sick_leave" ||
-        a.status === "holiday";
-      const hasPunchedIn =
-        Boolean(a.punchIn) ||
-        a.status === "present" ||
-        a.status === "late" ||
-        (!isNonWorking && Number(a.hours) > 0);
-      if (hasPunchedIn) {
-        presentDateSet.add(a.date);
-      }
-    }
-
-    const userTasks = allTasks.filter((t) => t.assigneeId === u.id);
-    const tasksDone = userTasks.filter(
-      (t) => t.status === "completed" || t.status === "approved",
-    ).length;
-    const totalTasks = userTasks.length;
-    const daysPresent = presentDateSet.size;
-    const awardsCount = allAwards.filter((aw) => aw.userId === u.id).length;
-    const score = tasksDone * 10 + daysPresent * 3 + awardsCount * 15;
-
-    return {
-      userId: u.id,
-      fullName: u.fullName,
-      username: u.username,
-      designation: u.designation,
-      department: u.department || "General",
-      role: u.role,
-      avatarColor: u.avatarColor,
-      avatarUrl: u.avatarUrl ?? null,
-      departmentHeadId: u.departmentHeadId ?? null,
-      isDepartmentHead: Boolean(u.isDepartmentHead),
-      daysPresent,
-      tasksDone,
-      totalTasks,
-      awardsCount,
-      score,
-    };
-  });
-
-  entries.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (b.tasksDone !== a.tasksDone) return b.tasksDone - a.tasksDone;
-    if (b.daysPresent !== a.daysPresent) return b.daysPresent - a.daysPresent;
-    return a.fullName.localeCompare(b.fullName);
+  const entries = computeCompanyLeaderboardData({
+    allUsers,
+    allTasks,
+    allAttendance,
+    allAwards,
   });
 
   return {
     ok: true as const,
     success: true as const,
+    leaderboard: entries,
     entries,
     awards: allAwards,
   };

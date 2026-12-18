@@ -405,6 +405,7 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
   const isMessagesRoot = path === "/api/messages";
+  const isMessagesUsers = path === "/api/messages/users";
   const isMessagesRead = path === "/api/messages/read";
   const singleMessageReadMatch = path.match(/^\/api\/messages\/([^/]+)\/read$/);
   const isConvsRoot = path === "/api/conversations";
@@ -412,6 +413,7 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
 
   if (
     !isMessagesRoot &&
+    !isMessagesUsers &&
     !isMessagesRead &&
     !singleMessageReadMatch &&
     !isConvsRoot &&
@@ -470,6 +472,12 @@ async function handleMessagesApi(request: Request): Promise<Response | null> {
       const { listConversationsAndMessagesForUser } = await import("./lib/messages.server.ts");
       const data = await listConversationsAndMessagesForUser(auth.userId);
       return json({ ok: true, ...data }, 200);
+    }
+
+    if (isMessagesUsers && request.method === "GET") {
+      const { getMessagesDirectoryUsersForAuth } = await import("./lib/portal-state.server.ts");
+      const result = await getMessagesDirectoryUsersForAuth(caller);
+      return json(result, 200);
     }
 
     if (isMessagesRoot && request.method === "POST") {
@@ -2514,7 +2522,8 @@ async function handleLeaderboardApi(request: Request): Promise<Response | null> 
   } catch (err) {
     console.error("[Leaderboard API Error]", err);
     const message = err instanceof Error ? err.message : "Unable to load leaderboard.";
-    return json({ ok: false, error: message }, 500);
+    const status = message.toLowerCase().includes("forbidden") ? 403 : 500;
+    return json({ ok: false, error: message }, status);
   }
 }
 

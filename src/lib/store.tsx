@@ -66,6 +66,8 @@ import type {
 function createEmptyState(): AppState {
   return {
     users: [],
+    livePresenceByUserId: {},
+    leaderboard: [],
     attendance: [],
     tasks: [],
     leaves: [],
@@ -443,14 +445,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const upsertUserInState = React.useCallback((updatedUser: User) => {
     setUsers((prev) => {
       const idx = prev.findIndex((u) => u.id === updatedUser.id);
-      return idx >= 0 ? prev.map((u, i) => (i === idx ? updatedUser : u)) : [...prev, updatedUser];
+      if (idx < 0) return [...prev, updatedUser];
+      return prev.map((u, i) =>
+        i === idx
+          ? { ...updatedUser, livePresence: updatedUser.livePresence ?? u.livePresence }
+          : u,
+      );
     });
     setState((prev) => {
       const idx = prev.users.findIndex((u) => u.id === updatedUser.id);
+      const existing = idx >= 0 ? prev.users[idx] : undefined;
+      const mergedUser: User = {
+        ...updatedUser,
+        livePresence: updatedUser.livePresence ?? existing?.livePresence,
+      };
       const nextUsers =
         idx >= 0
-          ? prev.users.map((u, i) => (i === idx ? updatedUser : u))
-          : [...prev.users, updatedUser];
+          ? prev.users.map((u, i) => (i === idx ? mergedUser : u))
+          : [...prev.users, mergedUser];
       return { ...prev, users: nextUsers };
     });
   }, []);

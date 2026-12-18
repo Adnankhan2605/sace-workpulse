@@ -53,6 +53,7 @@ import type {
   MessageAttachment,
   MessageAttachmentKind,
   User,
+  UserLivePresenceSummary,
 } from "@/lib/types";
 import { toast } from "sonner";
 
@@ -297,16 +298,64 @@ function MessagesPage() {
   const isAdmin = me?.role === "super_admin" || me?.role === "admin";
   const canEditMessages = canEditModule("messages_tickets");
   const [copiedPasscodeId, setCopiedPasscodeId] = React.useState<string | null>(null);
+  const [directoryPresenceMap, setDirectoryPresenceMap] = React.useState<
+    Record<string, UserLivePresenceSummary>
+  >({});
+
+  const refreshDirectoryPresence = React.useCallback(async () => {
+    try {
+      const token = (getClientSessionToken() ?? "").trim();
+      const response = await fetch("/api/messages/users", {
+        method: "GET",
+        cache: "no-store",
+        credentials: "include",
+        headers: {
+          ...(token ? { "x-sace-session": token } : {}),
+        },
+      });
+      if (!response.ok) return;
+      const res = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        users?: User[];
+        livePresenceByUserId?: Record<string, UserLivePresenceSummary>;
+      } | null;
+      if (!res?.ok) return;
+      const nextMap: Record<string, UserLivePresenceSummary> = {
+        ...(res.livePresenceByUserId ?? {}),
+      };
+      if (Array.isArray(res.users)) {
+        for (const u of res.users) {
+          if (u?.id && u.livePresence) {
+            nextMap[u.id] = u.livePresence;
+          }
+        }
+      }
+      if (Object.keys(nextMap).length > 0) {
+        setDirectoryPresenceMap(nextMap);
+      }
+    } catch {
+      /* ignore transient fetch failure; fall back to state.livePresenceByUserId */
+    }
+  }, []);
 
   React.useEffect(() => {
     void refreshAccounts();
     void refreshMessages();
+    void refreshDirectoryPresence();
     const onPortalUpdated = () => {
       void refreshMessages();
+      void refreshDirectoryPresence();
+    };
+    const onUserUpdated = () => {
+      void refreshDirectoryPresence();
     };
     window.addEventListener("workpulse:portal-updated", onPortalUpdated);
-    return () => window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
-  }, [refreshAccounts, refreshMessages]);
+    window.addEventListener("workpulse:user-updated", onUserUpdated);
+    return () => {
+      window.removeEventListener("workpulse:portal-updated", onPortalUpdated);
+      window.removeEventListener("workpulse:user-updated", onUserUpdated);
+    };
+  }, [refreshAccounts, refreshMessages, refreshDirectoryPresence]);
 
   const [activeTab, setActiveTab] = React.useState<InboxFilterTab>("all");
   const [unreadOnly, setUnreadOnly] = React.useState(false);
@@ -562,9 +611,71 @@ function MessagesPage() {
     return groups;
   }, [thread]);
 
-  if (!me) return null;
-
   const todayKey = dateKey(new Date());
+
+  const getLivePresenceForUser = React.useCallback(
+    (targetUser: User | null | undefined): UserLivePresenceSummary => {
+      if (!targetUser) {
+        return {
+          isActive: false,
+          isPunchedIn: false,
+          hasRecentHeartbeat: false,
+          statusLabel: "Off Duty",
+          hasCustomStatus: false,
+          lastActiveAt: null,
+        };
+      }
+      const serverSummary =
+        directoryPresenceMap[targetUser.id] ??
+        targetUser.livePresence ??
+        state.livePresenceByUserId?.[targetUser.id];
+      if (serverSummary) {
+        return serverSummary;
+      }
+
+      const todayRecords = state.attendance.filter(
+        (a) => a.userId === targetUser.id && a.date === todayKey,
+      );
+      const isPunchedIn = todayRecords.some(
+        (a) => Boolean(a.punchIn) && !a.punchOut && !a.autoLogoutAt,
+      );
+      const hasPunchedOutToday =
+        !isPunchedIn && todayRecords.some((a) => Boolean(a.punchOut || a.autoLogoutAt));
+      const lastActiveMs = targetUser.lastActiveAt ? Date.parse(targetUser.lastActiveAt) : NaN;
+      const hasRecentHeartbeat =
+        Number.isFinite(lastActiveMs) && Date.now() - lastActiveMs <= 5 * 60 * 1000;
+      const isActive = isPunchedIn || (!hasPunchedOutToday && hasRecentHeartbeat);
+
+      const customPresence = state.userPresence?.[targetUser.id];
+      const untilMs = customPresence?.availableUntil
+        ? Date.parse(customPresence.availableUntil)
+        : NaN;
+      const unexpired =
+        !customPresence?.availableUntil || (Number.isFinite(untilMs) && untilMs > Date.now());
+      const customLabel = unexpired && customPresence?.status ? customPresence.status.trim() : "";
+      const hasCustomStatus = Boolean(
+        isActive && customLabel && (customPresence?.isCustomStatus || customLabel !== "On Desk"),
+      );
+
+      return {
+        isActive,
+        isPunchedIn,
+        hasRecentHeartbeat,
+        statusLabel: isActive ? (hasCustomStatus ? customLabel : "Active") : "Off Duty",
+        hasCustomStatus,
+        lastActiveAt: targetUser.lastActiveAt ?? null,
+      };
+    },
+    [
+      directoryPresenceMap,
+      state.livePresenceByUserId,
+      state.attendance,
+      state.userPresence,
+      todayKey,
+    ],
+  );
+
+  if (!me) return null;
 
   // Determine other participant for 1:1 direct chat
   const otherParticipantId = active?.participantIds.find((id) => id !== me.id);
@@ -573,11 +684,8 @@ function MessagesPage() {
       ? state.users.find((u) => u.id === otherParticipantId)
       : null;
 
-  const isOtherPunchedIn = otherParticipant
-    ? state.attendance.some(
-        (a) => a.userId === otherParticipant.id && a.date === todayKey && a.punchIn && !a.punchOut,
-      )
-    : false;
+  const otherParticipantPresence = getLivePresenceForUser(otherParticipant);
+  const isOtherActive = otherParticipantPresence.isActive;
 
   // Participants of the active channel/group
   const activeParticipants = (active?.participantIds || [])
@@ -942,12 +1050,8 @@ function MessagesPage() {
                       "Someone")
                   : null;
 
-                const isPunched = other
-                  ? state.attendance.some(
-                      (a) =>
-                        a.userId === other.id && a.date === todayKey && a.punchIn && !a.punchOut,
-                    )
-                  : false;
+                const otherPresence = other ? getLivePresenceForUser(other) : null;
+                const isOtherRowActive = Boolean(otherPresence?.isActive);
 
                 return (
                   <button
@@ -974,9 +1078,9 @@ function MessagesPage() {
                           <span
                             className={cn(
                               "absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full ring-2 ring-card",
-                              isPunched ? "bg-emerald-500" : "bg-muted-foreground/40",
+                              isOtherRowActive ? "bg-emerald-500" : "bg-muted-foreground/40",
                             )}
-                            title={isPunched ? "Punched in today" : "Offline / off duty"}
+                            title={otherPresence?.statusLabel ?? "Off Duty"}
                           />
                         </>
                       ) : isAnnouncement ? (
@@ -1052,7 +1156,7 @@ function MessagesPage() {
                       <span
                         className={cn(
                           "absolute bottom-0 right-0 h-3 w-3 rounded-full ring-2 ring-card",
-                          isOtherPunchedIn ? "bg-emerald-500" : "bg-muted-foreground/40",
+                          isOtherActive ? "bg-emerald-500" : "bg-muted-foreground/40",
                         )}
                       />
                     </div>
@@ -1077,7 +1181,7 @@ function MessagesPage() {
                         <span
                           className={cn(
                             "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
-                            isOtherPunchedIn
+                            isOtherActive
                               ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                               : "bg-muted text-muted-foreground",
                           )}
@@ -1085,10 +1189,10 @@ function MessagesPage() {
                           <span
                             className={cn(
                               "h-1.5 w-1.5 rounded-full",
-                              isOtherPunchedIn ? "bg-emerald-500" : "bg-muted-foreground",
+                              isOtherActive ? "bg-emerald-500" : "bg-muted-foreground",
                             )}
                           />
-                          {isOtherPunchedIn ? "Punched In Today" : "Off Duty"}
+                          {otherParticipantPresence.statusLabel}
                         </span>
                       )}
                       {active.kind === "announcement" && (
@@ -1613,9 +1717,7 @@ function MessagesPage() {
                     );
                   })
                   .map((u) => {
-                    const isPunched = state.attendance.some(
-                      (a) => a.userId === u.id && a.date === todayKey && a.punchIn && !a.punchOut,
-                    );
+                    const presence = getLivePresenceForUser(u);
                     return (
                       <button
                         key={u.id}
@@ -1624,12 +1726,20 @@ function MessagesPage() {
                         className="flex w-full items-center justify-between rounded-xl border border-transparent p-2.5 text-left transition hover:border-border hover:bg-muted/70"
                       >
                         <div className="flex items-center gap-3">
-                          <Initials
-                            name={u.fullName}
-                            color={u.avatarColor}
-                            src={u.avatarUrl}
-                            size={36}
-                          />
+                          <div className="relative">
+                            <Initials
+                              name={u.fullName}
+                              color={u.avatarColor}
+                              src={u.avatarUrl}
+                              size={36}
+                            />
+                            <span
+                              className={cn(
+                                "absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full ring-2 ring-card",
+                                presence.isActive ? "bg-emerald-500" : "bg-muted-foreground/40",
+                              )}
+                            />
+                          </div>
                           <div>
                             <div className="flex items-center gap-1.5">
                               <p className="text-xs font-semibold text-foreground">{u.fullName}</p>
@@ -1647,13 +1757,19 @@ function MessagesPage() {
                         <div className="flex items-center gap-2">
                           <span
                             className={cn(
-                              "text-[10px] px-2 py-0.5 rounded-full font-medium",
-                              isPunched
-                                ? "bg-emerald-500/10 text-emerald-600"
+                              "inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium",
+                              presence.isActive
+                                ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
                                 : "bg-muted text-muted-foreground",
                             )}
                           >
-                            {isPunched ? "Punched in" : "Active"}
+                            <span
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                presence.isActive ? "bg-emerald-500" : "bg-muted-foreground",
+                              )}
+                            />
+                            {presence.statusLabel}
                           </span>
                         </div>
                       </button>
